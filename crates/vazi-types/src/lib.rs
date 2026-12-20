@@ -709,6 +709,185 @@ pub fn validate_json(s: &str) -> Result<()> {
     Ok(())
 }
 
+/// Maximum dense-vector dimension (VECTOR(n) with n above this is
+/// rejected at DDL/coercion time rather than truncating silently).
+pub const MAX_VECTOR_DIM: usize = 8192;
+
+/// A dense embedding vector (f32 elements, pgvector-style). This is a
+/// semantic wrapper: on disk a VECTOR column uses the existing ARRAY
+/// value tag with Float32 elements, so no encoding version bump is
+/// needed and old records stay readable.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Vector(pub Vec<f32>);
+
+impl Vector {
+    pub fn new(values: Vec<f32>) -> Result<Self> {
+        if values.is_empty() {
+            return Err(VaziError::invalid("vector must not be empty"));
+        }
+        if values.len() > MAX_VECTOR_DIM {
+            return Err(VaziError::invalid(format!(
+                "vector dimension {} exceeds maximum {MAX_VECTOR_DIM}",
+                values.len()
+            )));
+        }
+        if values.iter().any(|x| !x.is_finite()) {
+            return Err(VaziError::invalid(
+                "vector elements must be finite (NaN/Infinity rejected)",
+            ));
+        }
+        Ok(Self(values))
+    }
+    /// Parse `[1, 2.5, -3]` or `{1,2.5,-3}`.
+    pub fn parse(s: &str) -> Result<Self> {
+        let t = s.trim();
+        let inner = t
+            .strip_prefix('[')
+            .and_then(|r| r.strip_suffix(']'))
+            .or_else(|| t.strip_prefix('{').and_then(|r| r.strip_suffix('}')))
+            .ok_or_else(|| VaziError::invalid(format!("invalid vector literal: {s}")))?;
+        if inner.trim().is_empty() {
+            return Err(VaziError::invalid("vector must not be empty"));
+        }
+        let mut out = Vec::new();
+        for part in inner.split(',') {
+            let x: f32 = part
+                .trim()
+                .parse()
+                .map_err(|_| VaziError::invalid(format!("invalid vector element: {part:?}")))?;
+            out.push(x);
+        }
+        Self::new(out)
+    }
+    pub fn from_value(v: &Value) -> Result<Self> {
+        match v {
+            Value::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(match item {
+                        Value::Float32(x) => *x,
+                        Value::Float64(x) => *x as f32,
+                        Value::Int16(x) => *x as f32,
+                        Value::Int32(x) => *x as f32,
+                        Value::Int64(x) => *x as f32,
+                        Value::UInt64(x) => *x as f32,
+                        Value::Decimal(d) => d
+                            .to_string()
+                            .parse::<f32>()
+                            .map_err(|_| VaziError::invalid("vector element out of f32 range"))?,
+                        Value::Text(s) => s.trim().parse::<f32>().map_err(|_| {
+                            VaziError::invalid(format!("invalid vector element: {s:?}"))
+                        })?,
+                        other => {
+                            return Err(VaziError::new(
+                                vazi_core::ErrorCode::TypeMismatch,
+                                format!("vector element must be numeric, got {other:?}"),
+                            ))
+                        }
+                    });
+                }
+                Self::new(out)
+            }
+            Value::Text(s) | Value::Json(s) => Self::parse(s),
+            other => Err(VaziError::new(
+                vazi_core::ErrorCode::TypeMismatch,
+                format!("expected vector/array, got {other:?}"),
+            )),
+        }
+    }
+    pub fn to_value(&self) -> Value {
+        Value::Array(self.0.iter().map(|x| Value::Float32(*x)).collect())
+    }
+    pub fn dim(&self) -> usize {
+        self.0.len()
+    }
+    fn check_dim(&self, other: &Vector) -> Result<()> {
+        if self.dim() != other.dim() {
+            return Err(VaziError::new(
+                vazi_core::ErrorCode::TypeMismatch,
+                format!(
+                    "vector dimension mismatch: {} vs {}",
+                    self.dim(),
+                    other.dim()
+                ),
+            ));
+        }
+        Ok(())
+    }
+    pub fn dot(&self, other: &Vector) -> Result<f64> {
+        self.check_dim(other)?;
+        Ok(self
+            .0
+            .iter()
+            .zip(&other.0)
+            .map(|(a, b)| *a as f64 * *b as f64)
+            .sum())
+    }
+    pub fn norm(&self) -> f64 {
+        self.0
+            .iter()
+            .map(|x| (*x as f64) * (*x as f64))
+            .sum::<f64>()
+            .sqrt()
+    }
+    pub fn normalized(&self) -> Result<Self> {
+        let n = self.norm();
+        if n == 0.0 {
+            return Err(VaziError::invalid("cannot normalize a zero vector"));
+        }
+        Self::new(self.0.iter().map(|x| (*x as f64 / n) as f32).collect())
+    }
+    /// Cosine similarity in [-1, 1]; zero vectors error explicitly
+    /// instead of returning a fabricated 0.
+    pub fn cosine_similarity(&self, other: &Vector) -> Result<f64> {
+        let (a, b) = (self.norm(), other.norm());
+        if a == 0.0 || b == 0.0 {
+            return Err(VaziError::invalid(
+                "cosine similarity is undefined for a zero vector",
+            ));
+        }
+        Ok((self.dot(other)? / (a * b)).clamp(-1.0, 1.0))
+    }
+    pub fn cosine_distance(&self, other: &Vector) -> Result<f64> {
+        Ok(1.0 - self.cosine_similarity(other)?)
+    }
+    pub fn l2_distance(&self, other: &Vector) -> Result<f64> {
+        self.check_dim(other)?;
+        Ok(self
+            .0
+            .iter()
+            .zip(&other.0)
+            .map(|(a, b)| {
+                let d = *a as f64 - *b as f64;
+                d * d
+            })
+            .sum::<f64>()
+            .sqrt())
+    }
+    pub fn l1_distance(&self, other: &Vector) -> Result<f64> {
+        self.check_dim(other)?;
+        Ok(self
+            .0
+            .iter()
+            .zip(&other.0)
+            .map(|(a, b)| (*a as f64 - *b as f64).abs())
+            .sum())
+    }
+}
+
+impl fmt::Display for Vector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[")?;
+        for (i, x) in self.0.iter().enumerate() {
+            if i > 0 {
+                write!(f, ",")?;
+            }
+            write!(f, "{x}")?;
+        }
+        write!(f, "]")
+    }
+}
+
 /// Declared type of a field (schema layer uses this in later phases).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DataType {
@@ -741,6 +920,11 @@ pub enum DataType {
     Weight(String),
     Temperature(String),
     Duration(String),
+    /// Dense embedding vector, optionally dimension-checked. Stored
+    /// with the existing ARRAY value tag (elements Float32), like
+    /// OBJECT/LOCALDATE at the SQL layer: the catalog type name is
+    /// what older binaries reject loudly, stored bytes stay readable.
+    Vector(Option<u32>),
 }
 
 /// A typed value. Semantic types (money/email/geo/...) are distinct from

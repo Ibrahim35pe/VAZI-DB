@@ -1475,10 +1475,18 @@ fn eval_func_opts(
         }
         return Err(VaziError::internal("corrupt deferred aggregate error"));
     }
+    // Advanced multi-model functions (vector/time-series/document)
+    // and first_by/last_by when called outside the aggregate branch
+    // below (e.g. in a window-free scalar context they error there).
+    if !crate::parser::is_aggregate_name(name) {
+        if let Some(result) = crate::advanced::eval_advanced_func(name, args, row, group, params) {
+            return result;
+        }
+    }
     match name {
         "count" | "sum" | "avg" | "min" | "max" | "string_agg" | "array_agg" | "group_concat"
         | "bool_and" | "bool_or" | "every" | "stddev" | "stddev_pop" | "stddev_samp"
-        | "variance" | "var_pop" | "var_samp" => {
+        | "variance" | "var_pop" | "var_samp" | "first_by" | "last_by" => {
             let group = group.ok_or_else(|| {
                 VaziError::invalid(format!("aggregate {name}() used outside aggregation"))
             })?;
@@ -1550,7 +1558,7 @@ fn eval_func_opts(
                 return Ok(Value::Int64(rows.len() as i64));
             }
             let arity_ok = match name {
-                "string_agg" => args.len() == 2,
+                "string_agg" | "first_by" | "last_by" => args.len() == 2,
                 "group_concat" => args.len() == 1 || args.len() == 2,
                 _ => args.len() == 1,
             };
@@ -1577,6 +1585,34 @@ fn eval_func_opts(
                 .map(|(v, _)| v.clone())
                 .collect();
             match name {
+                "first_by" | "last_by" => {
+                    // pairs are (value, key); NULL keys ignored, ties
+                    // keep the first row encountered.
+                    let mut best: Option<&(Value, Option<Value>)> = None;
+                    for pair in &pairs {
+                        let key = match &pair.1 {
+                            Some(k) if *k != Value::Null => k,
+                            _ => continue,
+                        };
+                        let replace = match best {
+                            None => true,
+                            Some((_, Some(best_key))) => {
+                                let ord = compare_values(key, best_key)?
+                                    .unwrap_or(Ordering::Equal);
+                                if name == "first_by" {
+                                    ord == Ordering::Less
+                                } else {
+                                    ord == Ordering::Greater
+                                }
+                            }
+                            Some(_) => true,
+                        };
+                        if replace {
+                            best = Some(pair);
+                        }
+                    }
+                    Ok(best.map(|(v, _)| v.clone()).unwrap_or(Value::Null))
+                }
                 "count" => Ok(Value::Int64(values.len() as i64)),
                 "sum" => {
                     if values.is_empty() {
@@ -2040,9 +2076,11 @@ fn eval_func_opts(
                 c.borrow().clone().unwrap_or_else(|| "vazi".to_string())
             })))
         }
-        "generate_series" | "unnest" => Err(VaziError::invalid(format!(
-            "{name}() is a set-returning function: use it in FROM, e.g. SELECT * FROM {name}(...)"
-        ))),
+        "generate_series" | "unnest" | "graph_traverse" | "vector_search" | "time_buckets" => {
+            Err(VaziError::invalid(format!(
+                "{name}() is a set-returning function: use it in FROM, e.g. SELECT * FROM {name}(...)"
+            )))
+        }
         "round" | "floor" | "ceil" | "ceiling" | "trunc" | "sign" | "sqrt" | "exp" | "ln"
         | "log" | "log10" | "power" | "pow" => {
             let vals: Vec<Value> = args
@@ -2607,7 +2645,16 @@ fn eval_func_opts(
                 }
             }
         }
-        other => Err(VaziError::invalid(format!("unknown function {other}()"))),
+        other => {
+            // User-defined SQL functions (CREATE FUNCTION).
+            if let Some(result) = crate::advanced::eval_udf(other, args, row, group, params) {
+                return result;
+            }
+            Err(VaziError::invalid(format!(
+                "unknown function {other}() with {} argument(s)",
+                args.len()
+            )))
+        }
     }
 }
 
@@ -3014,10 +3061,46 @@ fn const_value(expr: &Expr, params: &[Value]) -> Option<Value> {
 /// generate_series / unnest in FROM. Arguments are evaluated once with
 /// no row context (no LATERAL): column references error clearly.
 fn materialize_from_function(
+    catalog: &Catalog,
     r: &crate::parser::TableRef,
     func_args: &[Expr],
     params: &[Value],
 ) -> Result<Materialized> {
+    // graph_traverse/vector_search need db/txn access and are
+    // materialised by execute_select_core into sources before
+    // planning; reaching here means EXPLAIN (or another plan-only
+    // path), where the correct output columns with zero rows is the
+    // honest plan-time answer.
+    if matches!(r.name.as_str(), "graph_traverse" | "vector_search") {
+        if let Some(columns) = crate::advanced::srf_columns(catalog, r) {
+            let columns = if r.column_aliases.is_empty() {
+                columns
+            } else {
+                if r.column_aliases.len() != columns.len() {
+                    return Err(VaziError::invalid(format!(
+                        "{}() returns {} column(s) but {} aliases were given",
+                        r.name,
+                        columns.len(),
+                        r.column_aliases.len()
+                    )));
+                }
+                r.column_aliases.clone()
+            };
+            return Ok(Materialized {
+                columns,
+                rows: Vec::new(),
+                label: if r.name == "graph_traverse" {
+                    "Graph Traverse".into()
+                } else {
+                    "Vector Exact Search".into()
+                },
+            });
+        }
+        return Err(VaziError::invalid(format!(
+            "{}() needs a literal table name as its first argument",
+            r.name
+        )));
+    }
     let mut vals = Vec::with_capacity(func_args.len());
     for arg in func_args {
         let mut refs_out = Vec::new();
@@ -3031,7 +3114,7 @@ fn materialize_from_function(
         vals.push(eval(arg, None, None, params)?);
     }
     let (default_cols, rows): (Vec<String>, Vec<Vec<Value>>) = match r.name.as_str() {
-        "generate_series" => {
+        "generate_series" | "time_buckets" => {
             if vals.len() < 2 || vals.len() > 3 {
                 return Err(VaziError::invalid("generate_series(start, stop[, step])"));
             }
@@ -3175,7 +3258,7 @@ fn materialize_from_function(
         }
         other => {
             return Err(VaziError::invalid(format!(
-                "function {other}() cannot be used in FROM (supported: generate_series, unnest)"
+                "function {other}() cannot be used in FROM (supported: generate_series, unnest, graph_traverse, vector_search, time_buckets)"
             )))
         }
     };
@@ -3229,17 +3312,17 @@ pub fn build_plans_with_sources(
             }));
             continue;
         }
-        if let Some(func_args) = &r.func_args {
-            let source = materialize_from_function(r, func_args, params)?;
-            tables.push((r.alias.clone(), synthetic_table(&r.name, &source.columns)));
-            plan_sources.push(Some(source));
-            continue;
-        }
         if let Some(source) = sources
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(&r.name))
             .map(|(_, v)| v.clone())
         {
+            tables.push((r.alias.clone(), synthetic_table(&r.name, &source.columns)));
+            plan_sources.push(Some(source));
+            continue;
+        }
+        if let Some(func_args) = &r.func_args {
+            let source = materialize_from_function(catalog, r, func_args, params)?;
             tables.push((r.alias.clone(), synthetic_table(&r.name, &source.columns)));
             plan_sources.push(Some(source));
             continue;
@@ -3503,7 +3586,7 @@ pub fn build_plans_with_sources(
     let mut plans = Vec::new();
     for (plan_idx, (alias, table)) in tables.iter().enumerate() {
         // Predicate pushdown: conjuncts referencing only this table.
-        let pushed: Vec<Expr> = where_conjuncts
+        let mut pushed: Vec<Expr> = where_conjuncts
             .iter()
             .filter(|c| {
                 let mut refs_out = Vec::new();
@@ -3557,8 +3640,12 @@ pub fn build_plans_with_sources(
                 };
                 for idx in catalog.indexes_for_table(table.id) {
                     // Partial/expression indexes are enforced on write and
-                    // never used for plain column scans.
-                    if idx.predicate_sql.is_some() || idx.expression_sql.is_some() {
+                    // never used for plain column scans. Vector indexes
+                    // serve vector_search, not B-tree range scans.
+                    if idx.predicate_sql.is_some()
+                        || idx.expression_sql.is_some()
+                        || catalog.vector_index(idx.id).is_some()
+                    {
                         continue;
                     }
                     if idx.field_ids.first() != Some(&col.field_id) {
@@ -3652,7 +3739,7 @@ pub fn build_plans_with_sources(
         let need_all = star_all
             || star_aliases.iter().any(|a| a.eq_ignore_ascii_case(alias))
             || select.joins.iter().any(|j| j.natural);
-        let needed: Vec<ColumnDef> = if need_all {
+        let mut needed: Vec<ColumnDef> = if need_all {
             active.iter().map(|c| (*c).clone()).collect()
         } else {
             let fields = needed_fields.get(alias).cloned().unwrap_or_default();
@@ -3662,6 +3749,24 @@ pub fn build_plans_with_sources(
                 .map(|c| (*c).clone())
                 .collect()
         };
+        // Row-level security: the policy predicate is a pushed scan
+        // predicate (applied in scan_plan for table, partition-union
+        // and flashback sources alike), and its columns are always
+        // materialised even when projection pruning would drop them.
+        if plan_sources[plan_idx].is_none() || catalog.is_partitioned(table.id) {
+            if let Some(predicate) = crate::advanced::rls_scan_predicate(catalog, table) {
+                let mut refs: Vec<(Option<String>, String)> = Vec::new();
+                predicate.column_refs(&mut refs);
+                for (_, column) in refs {
+                    if let Some(col) = table.column(&column) {
+                        if !needed.iter().any(|n| n.field_id == col.field_id) {
+                            needed.push(col.clone());
+                        }
+                    }
+                }
+                pushed.push(predicate);
+            }
+        }
         let pruned: Vec<String> = active
             .iter()
             .filter(|c| !needed.iter().any(|n| n.field_id == c.field_id))
@@ -6288,6 +6393,35 @@ fn execute_select_core(
     inherited: &Sources,
     depth: usize,
 ) -> Result<(QueryResult, ExecStats)> {
+    // A real SELECT (including views/subqueries inside UPDATE/DELETE)
+    // sees rows through SELECT policies; only the write target scan
+    // uses UPDATE/DELETE policies (see scan_for_write_alias).
+    let prev_rls_command = crate::advanced::set_rls_command("select");
+    let result = execute_select_core_inner(
+        db,
+        txn,
+        catalog,
+        select,
+        params,
+        pinned_revision,
+        inherited,
+        depth,
+    );
+    crate::advanced::restore_rls_command(prev_rls_command);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_select_core_inner(
+    db: &VaziDb,
+    txn: TxnId,
+    catalog: &Catalog,
+    select: &SelectStmt,
+    params: &[Value],
+    pinned_revision: Option<RevisionId>,
+    inherited: &Sources,
+    depth: usize,
+) -> Result<(QueryResult, ExecStats)> {
     // Expand views referenced by FROM/JOIN into materialised sources.
     let mut sources = inherited.clone();
     let mut refs = vec![select.from.clone()];
@@ -6325,6 +6459,20 @@ fn execute_select_core(
                     label: "View".into(),
                 },
             );
+        }
+    }
+    // Expand graph/vector set-returning functions (they need db/txn
+    // access and apply RLS to the tables they scan).
+    for r in &refs {
+        if r.func_args.is_some()
+            && matches!(r.name.as_str(), "graph_traverse" | "vector_search")
+            && !sources.keys().any(|k| k.eq_ignore_ascii_case(&r.name))
+        {
+            if let Some(materialized) =
+                crate::advanced::materialize_table_srf(db, txn, catalog, r, params)
+            {
+                sources.insert(r.name.clone(), materialized?);
+            }
         }
     }
     let plans = build_plans_with_sources(catalog, select, params, &sources)?;

@@ -341,10 +341,18 @@ struct Checker<'a> {
 
 impl Checker<'_> {
     fn require(&self, privilege: Privilege, table: &str, columns: &[String]) -> Result<()> {
-        if self.store.allowed(self.user, privilege, table, columns) {
+        // Grants are stored against the resolved schema-qualified
+        // name; resolve however the statement referenced the table.
+        let stored = self
+            .catalog
+            .table(table)
+            .map(|t| t.name.clone())
+            .or_else(|| self.catalog.view(table).map(|v| v.name.clone()))
+            .unwrap_or_else(|| table.to_string());
+        if self.store.allowed(self.user, privilege, &stored, columns) {
             Ok(())
         } else {
-            Err(denied(self.user, privilege, table, columns))
+            Err(denied(self.user, privilege, &stored, columns))
         }
     }
 
@@ -403,6 +411,37 @@ impl Checker<'_> {
             if table_ref.func_args.is_none() && !ctes.contains(&table_ref.name.to_ascii_lowercase())
             {
                 sources.push((table_ref.alias.clone(), table_ref.name.clone()));
+            }
+        }
+        // graph_traverse/vector_search read a table named by a
+        // literal argument: require SELECT on the columns they
+        // expose, or restricted users could bypass table grants.
+        for table_ref in std::iter::once(&select.from).chain(select.joins.iter().map(|j| &j.table))
+        {
+            if let Some(func_args) = &table_ref.func_args {
+                let literal = |i: usize| match func_args.get(i) {
+                    Some(Expr::Literal(vazi_types::Value::Text(s))) => Some(s.clone()),
+                    _ => None,
+                };
+                match table_ref.name.as_str() {
+                    "graph_traverse" => {
+                        if let Some(table) = literal(0) {
+                            let cols: Vec<String> = [literal(1), literal(2)]
+                                .into_iter()
+                                .flatten()
+                                .map(|c| c.to_ascii_lowercase())
+                                .collect();
+                            self.require(Privilege::Select, &table, &cols)?;
+                        }
+                    }
+                    "vector_search" => {
+                        if let Some(table) = literal(0) {
+                            let cols = table_columns(self.catalog, &table).unwrap_or_default();
+                            self.require(Privilege::Select, &table, &cols)?;
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         // Even a bare `SELECT COUNT(*) FROM t` reads the table.
@@ -522,6 +561,14 @@ pub fn check_statement(
         | Statement::Copy { .. }
         | Statement::Analyze(_)
         | Statement::CreateTableAs { .. }
+        | Statement::CreateSchema { .. }
+        | Statement::DropSchema { .. }
+        | Statement::CreatePolicy { .. }
+        | Statement::DropPolicy { .. }
+        | Statement::CreateFunction { .. }
+        | Statement::DropFunction { .. }
+        | Statement::CreateProcedure { .. }
+        | Statement::DropProcedure { .. }
         | Statement::Vacuum { .. } => {
             return Err(VaziError::new(
                 ErrorCode::PermissionDenied,

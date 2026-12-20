@@ -224,7 +224,10 @@ pub fn expr_is_pure(expr: &Expr) -> bool {
                     && !distinct
                     && filter.is_none()
                     && agg_order.is_empty());
-            agg_ok && !VOLATILE_FUNCS.contains(&name.as_str()) && args.iter().all(expr_is_pure)
+            agg_ok
+                && !VOLATILE_FUNCS.contains(&name.as_str())
+                && !crate::advanced::is_udf_call(name, args.len())
+                && args.iter().all(expr_is_pure)
         }
         Expr::JsonOp { expr, path, .. } => expr_is_pure(expr) && expr_is_pure(path),
         Expr::ArrayLiteral(items) => items.iter().all(expr_is_pure),

@@ -1363,6 +1363,17 @@ impl Session {
                 .get(&key)
                 .cloned()
                 .unwrap_or_else(|| "off".into()),
+            "search_path" => self
+                .config
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| "public".into()),
+            "plan_cache" => format!(
+                "entries={} hits={} misses={} capacity=128",
+                self.plan_cache.len(),
+                self.plan_cache_hits,
+                self.plan_cache_misses
+            ),
             _ => self.config.get(&key).cloned().unwrap_or_default(),
         };
         QueryResult {

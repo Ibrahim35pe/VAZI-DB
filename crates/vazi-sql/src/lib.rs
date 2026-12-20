@@ -33,6 +33,7 @@
 //! `migration`). Transform definitions + compatibility config persist in
 //! the same meta blob as catalog + schema history.
 
+pub mod advanced;
 pub mod changes;
 pub mod compat;
 pub mod grants;
@@ -312,6 +313,19 @@ pub struct VaziDb {
     data_dir: PathBuf,
 }
 
+/// Advanced catalog collections (schemas, RLS policies, routines,
+/// vector indexes) are catalog-level objects, not schema-revisioned:
+/// any catalog rebuilt from a revision snapshot must carry the live
+/// set over, or RLS/routines would silently vanish on merge/rollback.
+pub(crate) fn preserve_advanced(from: &Catalog, to: &mut Catalog) {
+    to.schemas = from.schemas.clone();
+    to.policies = from.policies.clone();
+    to.rls_tables = from.rls_tables.clone();
+    to.functions = from.functions.clone();
+    to.procedures = from.procedures.clone();
+    to.vector_indexes = from.vector_indexes.clone();
+}
+
 impl VaziDb {
     pub fn open(dir: &Path) -> Result<Arc<Self>> {
         let name = dir
@@ -570,7 +584,8 @@ impl VaziDb {
             }
         };
         let rev = schema.revision(head)?.clone();
-        let catalog = vazi_schema::catalog_from_revision(&rev, &guard.catalog);
+        let mut catalog = vazi_schema::catalog_from_revision(&rev, &guard.catalog);
+        preserve_advanced(&guard.catalog, &mut catalog);
         let old_index_ids: Vec<u64> = guard.catalog.indexes.iter().map(|i| i.id).collect();
         guard.catalog = catalog;
         guard.schema = schema;
@@ -801,7 +816,15 @@ impl VaziDb {
         let meta = self.meta.lock().unwrap();
         match revision {
             Some(rev) if Some(rev) != meta.schema.active_id() => match meta.schema.revision(rev) {
-                Ok(snapshot) => vazi_schema::catalog_from_revision(snapshot, &meta.catalog),
+                Ok(snapshot) => {
+                    let mut catalog = vazi_schema::catalog_from_revision(snapshot, &meta.catalog);
+                    // Advanced objects are catalog-level (not revisioned),
+                    // like views/triggers/FKs: old-revision sessions see
+                    // the live set, so RLS cannot be bypassed by pinning
+                    // an old revision.
+                    preserve_advanced(&meta.catalog, &mut catalog);
+                    catalog
+                }
                 Err(_) => meta.catalog.clone(),
             },
             _ => meta.catalog.clone(),
@@ -962,6 +985,9 @@ impl VaziDb {
             temp_tables: Vec::new(),
             cursors: HashMap::new(),
             config: HashMap::new(),
+            plan_cache: HashMap::new(),
+            plan_cache_hits: 0,
+            plan_cache_misses: 0,
             statement_timeout_ms: 0,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             slow_query_ms: 0,
@@ -1229,6 +1255,11 @@ pub struct Session {
     temp_tables: Vec<TempTable>,
     cursors: HashMap<String, phase_f::CursorState>,
     config: HashMap<String, String>,
+    /// Bounded parsed-statement (plan) cache: SQL text -> AST.
+    /// Cleared wholesale at capacity; observable via SHOW plan_cache.
+    plan_cache: HashMap<String, Vec<Statement>>,
+    plan_cache_hits: u64,
+    plan_cache_misses: u64,
     statement_timeout_ms: u64,
     cancel_flag: Arc<AtomicBool>,
     slow_query_ms: u64,
@@ -1600,7 +1631,21 @@ impl Session {
     }
 
     fn execute_inner(&mut self, sql: &str, params: &[Value]) -> Result<QueryResult> {
-        let statements = parse_all(sql)?;
+        let statements = match self.plan_cache.get(sql) {
+            Some(cached) => {
+                self.plan_cache_hits += 1;
+                cached.clone()
+            }
+            None => {
+                self.plan_cache_misses += 1;
+                let parsed = parse_all(sql)?;
+                if self.plan_cache.len() >= 128 {
+                    self.plan_cache.clear();
+                }
+                self.plan_cache.insert(sql.to_string(), parsed.clone());
+                parsed
+            }
+        };
         // Phase D workload capture (SELECTs only, off by default).
         if statements.len() == 1 && matches!(statements[0], Statement::Select(_)) {
             self.db.record_workload(sql);
@@ -1645,6 +1690,14 @@ impl Session {
         let (txn, autocommit) = self.ensure_txn();
         let catalog = self.session_catalog();
         query::set_current_user(self.identity.as_ref().map(|(u, _)| u.clone()));
+        advanced::set_execution_context(
+            self.identity.clone(),
+            &catalog,
+            self.config
+                .get("search_path")
+                .map(|v| advanced::parse_search_path(v))
+                .unwrap_or_else(|| vec!["public".to_string()]),
+        );
         query::set_strict_group_by(matches!(
             self.config
                 .get("strict_group_by")
@@ -1673,6 +1726,11 @@ impl Session {
             Err(e) => {
                 if autocommit {
                     self.txn = None;
+                    // The whole autocommit transaction rolled back, so
+                    // the session is not left in aborted state (this
+                    // matters for CALL, whose body statements run
+                    // inside the caller's autocommit transaction).
+                    self.doomed = false;
                     self.pending_changes.clear();
                     let _ = self.db.engine.rollback(txn);
                     self.db.release_txn_locks(txn);
@@ -1689,6 +1747,12 @@ impl Session {
         // reconnect rather than silently continuing on a stale pin.
         self.touch_lease(false)?;
         self.ensure_pin();
+        let mut stmt = stmt;
+        if let Some(path) = self.config.get("search_path") {
+            let path = advanced::parse_search_path(path);
+            let catalog = self.session_catalog();
+            advanced::apply_search_path(&catalog, &mut stmt, &path);
+        }
         // TEMP table DDL is session-local: no schema revision, no pin
         // requirement, no DDL-transaction slot.
         let is_temp_ddl = match &stmt {
@@ -1717,6 +1781,14 @@ impl Session {
                     | Statement::DropSequence { .. }
                     | Statement::AlterSequence { .. }
                     | Statement::Analyze(_)
+                    | Statement::CreateSchema { .. }
+                    | Statement::DropSchema { .. }
+                    | Statement::CreatePolicy { .. }
+                    | Statement::DropPolicy { .. }
+                    | Statement::CreateFunction { .. }
+                    | Statement::DropFunction { .. }
+                    | Statement::CreateProcedure { .. }
+                    | Statement::DropProcedure { .. }
             );
         if is_ddl {
             // Phase C transactional DDL: inside an explicit transaction,
@@ -1780,11 +1852,20 @@ impl Session {
                         .all(|t| t.func_args.is_some() || self.temp_table(&t.name).is_some())
             }
             Statement::Select(select) => {
+                // graph_traverse/vector_search read real tables named
+                // by literal arguments: never temp-owned, grants apply.
+                let srf_reads_table = |r: &parser::TableRef| {
+                    r.func_args.is_some()
+                        && matches!(r.name.as_str(), "graph_traverse" | "vector_search")
+                };
                 !select.from.name.is_empty()
+                    && !srf_reads_table(&select.from)
                     && (select.from.func_args.is_some()
                         || self.temp_table(&select.from.name).is_some())
                     && select.joins.iter().all(|j| {
-                        j.table.func_args.is_some() || self.temp_table(&j.table.name).is_some()
+                        !srf_reads_table(&j.table)
+                            && (j.table.func_args.is_some()
+                                || self.temp_table(&j.table.name).is_some())
                     })
                     && select.unions.is_empty()
                     && select.ctes.is_empty()
@@ -1840,6 +1921,18 @@ impl Session {
             Statement::Analyze(table) => {
                 format!("analyze:{}", table.as_deref().unwrap_or("*"))
             }
+            Statement::CreateSchema { name, .. } => format!("create_schema:{name}"),
+            Statement::DropSchema { name, .. } => format!("drop_schema:{name}"),
+            Statement::CreatePolicy { name, table, .. } => {
+                format!("create_policy:{name} on {table}")
+            }
+            Statement::DropPolicy { name, table, .. } => {
+                format!("drop_policy:{name} on {table}")
+            }
+            Statement::CreateFunction { name, .. } => format!("create_function:{name}"),
+            Statement::DropFunction { name, .. } => format!("drop_function:{name}"),
+            Statement::CreateProcedure { name, .. } => format!("create_procedure:{name}"),
+            Statement::DropProcedure { name, .. } => format!("drop_procedure:{name}"),
             _ => String::new(),
         };
         let result = self.execute_statement_inner(stmt, params);
@@ -2299,13 +2392,25 @@ impl Session {
                 }
             }
         }
+        // Store grants against the resolved stored (schema-qualified)
+        // name so checks match however the table was referenced.
+        let stored_table = if table == "*" {
+            table.to_string()
+        } else {
+            let catalog = self.db.catalog_snapshot();
+            catalog
+                .table(table)
+                .map(|t| t.name.clone())
+                .or_else(|| catalog.view(table).map(|v| v.name.clone()))
+                .unwrap_or_else(|| table.to_string())
+        };
         let mut meta = self.db.meta.lock().unwrap();
         let backup = meta.clone();
         let cleared = if is_grant {
-            meta.grants.apply_grant(privileges, table, grantee);
+            meta.grants.apply_grant(privileges, &stored_table, grantee);
             false
         } else {
-            meta.grants.apply_revoke(privileges, table, grantee)
+            meta.grants.apply_revoke(privileges, &stored_table, grantee)
         };
         if let Err(e) = self.db.persist_meta(&meta) {
             *meta = backup;
@@ -2610,6 +2715,20 @@ impl Session {
         );
     }
 
+    /// Exact stored-name existence (schema-aware): creating
+    /// public.users is not blocked by an existing app.users.
+    fn exact_relation_exists(catalog: &Catalog, name: &str) -> bool {
+        let stored = vazi_catalog::normalize_qualified(name);
+        catalog
+            .tables
+            .iter()
+            .any(|t| t.name.eq_ignore_ascii_case(&stored))
+            || catalog
+                .views
+                .iter()
+                .any(|v| v.name.eq_ignore_ascii_case(&stored))
+    }
+
     fn exec_data_or_ddl(
         &mut self,
         stmt: Statement,
@@ -2637,7 +2756,7 @@ impl Session {
                         catalog,
                     );
                 }
-                if catalog.table(&name).is_some() || catalog.view(&name).is_some() {
+                if Self::exact_relation_exists(catalog, &name) {
                     if if_not_exists {
                         return Ok(QueryResult::message(format!(
                             "NOTICE: relation {name} already exists, skipping"
@@ -2782,7 +2901,7 @@ impl Session {
                             "table {parent} is not partitioned (CREATE TABLE .. PARTITION BY .. first)"
                         ))
                     })?;
-                if catalog.table(&name).is_some() {
+                if Self::exact_relation_exists(catalog, &name) {
                     return Err(VaziError::new(
                         ErrorCode::ConstraintViolation,
                         format!("relation {name} already exists"),
@@ -2901,8 +3020,15 @@ impl Session {
                 predicate,
                 expression,
                 include,
+                method,
+                with_options,
             } => {
                 if self.temp_table(&table).is_some() {
+                    if method.as_deref().map(|m| m != "btree").unwrap_or(false) {
+                        return Err(VaziError::invalid(
+                            "vector indexes on TEMP tables are not supported",
+                        ));
+                    }
                     return self.exec_create_temp_index(
                         &name,
                         &table,
@@ -2917,7 +3043,10 @@ impl Session {
                         params,
                     );
                 }
-                if catalog.index(&name).is_some() {
+                if catalog.indexes.iter().any(|i| {
+                    i.name
+                        .eq_ignore_ascii_case(&vazi_catalog::normalize_qualified(&name))
+                }) {
                     if if_not_exists {
                         return Ok(QueryResult::message(format!(
                             "NOTICE: index {name} already exists, skipping"
@@ -2947,6 +3076,114 @@ impl Session {
                             format!("INCLUDE column {column} does not exist on {table}"),
                         )
                     })?;
+                }
+                // Vector index (USING vector/hnsw/ivfflat or a pgvector
+                // opclass): one VECTOR column, exact-search semantics.
+                // The persisted structure is the index definition +
+                // deterministic k-means centroids; search stays exact
+                // (no approximate pruning is claimed).
+                let is_vector_index = matches!(
+                    method.as_deref(),
+                    Some("vector") | Some("hnsw") | Some("ivfflat")
+                );
+                let mut vector_def: Option<vazi_catalog::VectorIndexDef> = None;
+                if is_vector_index {
+                    if unique {
+                        return Err(VaziError::invalid(
+                            "UNIQUE vector indexes are not supported",
+                        ));
+                    }
+                    if predicate.is_some() || expression.is_some() || !include.is_empty() {
+                        return Err(VaziError::invalid(
+                            "vector indexes do not support WHERE/INCLUDE/expression keys",
+                        ));
+                    }
+                    if cols.len() != 1 {
+                        return Err(VaziError::invalid(
+                            "vector indexes need exactly one VECTOR column",
+                        ));
+                    }
+                    let column = &cols[0];
+                    let dim = match column.ty {
+                        vazi_catalog::SqlType::Vector(dim) => dim,
+                        _ => {
+                            return Err(VaziError::invalid(format!(
+                                "vector index column {} must be VECTOR, got {}",
+                                column.name,
+                                column.ty.display()
+                            )))
+                        }
+                    };
+                    let mut metric = "cosine".to_string();
+                    let mut lists: u32 = 16;
+                    for (key, value) in &with_options {
+                        match key.to_ascii_lowercase().as_str() {
+                            "metric" => {
+                                metric = match value.to_ascii_lowercase().as_str() {
+                                    "cosine" => "cosine".into(),
+                                    "l2" | "euclidean" => "l2".into(),
+                                    "inner_product" | "ip" | "dot" => "inner_product".into(),
+                                    other => {
+                                        return Err(VaziError::invalid(format!(
+                                            "unknown vector index metric {other}"
+                                        )))
+                                    }
+                                }
+                            }
+                            "lists" => {
+                                lists = value.parse().map_err(|_| {
+                                    VaziError::invalid("vector index lists must be a number")
+                                })?;
+                                if lists == 0 || lists > 4096 {
+                                    return Err(VaziError::invalid(
+                                        "vector index lists must be between 1 and 4096",
+                                    ));
+                                }
+                            }
+                            "m" | "ef_construction" => {
+                                // Accepted for pgvector compatibility and
+                                // stored implicitly via method; exact
+                                // search does not use them.
+                                let _: u32 = value.parse().map_err(|_| {
+                                    VaziError::invalid(format!(
+                                        "vector index option {key} must be a number"
+                                    ))
+                                })?;
+                            }
+                            other => {
+                                return Err(VaziError::invalid(format!(
+                                    "unknown vector index option {other} (metric, lists, m, ef_construction)"
+                                )))
+                            }
+                        }
+                    }
+                    let rows = self.db.engine.scan(txn, table_def.id)?;
+                    let mut vectors = Vec::new();
+                    for (_, rec) in &rows {
+                        if let Some(value) = rec.get(column.field_id) {
+                            if *value != Value::Null {
+                                vectors.push(vazi_types::Vector::from_value(value)?);
+                            }
+                        }
+                    }
+                    let build_rows = vectors.len() as u64;
+                    let dimension = dim.or_else(|| vectors.first().map(|v| v.dim() as u32));
+                    let centroids = advanced::build_centroids(&vectors, lists);
+                    vector_def = Some(vazi_catalog::VectorIndexDef {
+                        index_id: 0, // filled in after catalog creation
+                        table_id: table_def.id,
+                        field_id: column.field_id,
+                        metric,
+                        method: method.clone().unwrap_or_else(|| "vector".into()),
+                        dimension,
+                        lists,
+                        centroids,
+                        built_row_count: build_rows,
+                    });
+                } else if !with_options.is_empty() {
+                    return Err(VaziError::invalid(
+                        "WITH options are only supported for vector indexes",
+                    ));
                 }
                 // Validate predicate/expression references up front.
                 for expr in [&predicate, &expression].into_iter().flatten() {
@@ -3042,11 +3279,19 @@ impl Session {
                                 .filter_map(|c| t.column(c).map(|col| col.field_id))
                                 .collect()
                         };
-                        if let Some(stored) = cat.indexes.iter_mut().find(|i| i.name == name) {
+                        if let Some(stored) = cat.indexes.iter_mut().find(|i| {
+                            i.name
+                                .eq_ignore_ascii_case(&vazi_catalog::normalize_qualified(&name))
+                        }) {
                             stored.predicate_sql = predicate_sql.clone();
                             stored.expression_sql = expression_sql.clone();
                             stored.include_field_ids = include_ids;
                             def = stored.clone();
+                        }
+                        if let Some(mut vdef) = vector_def.clone() {
+                            vdef.index_id = def.id;
+                            cat.vector_indexes.retain(|v| v.index_id != def.id);
+                            cat.vector_indexes.push(vdef);
                         }
                         Ok(def)
                     })?;
@@ -3084,7 +3329,11 @@ impl Session {
                 if_not_exists,
                 select,
             } => {
-                if catalog.view(&name).is_some() && !replace {
+                if catalog.views.iter().any(|v| {
+                    v.name
+                        .eq_ignore_ascii_case(&vazi_catalog::normalize_qualified(&name))
+                }) && !replace
+                {
                     if if_not_exists {
                         return Ok(QueryResult::message(format!(
                             "NOTICE: view {name} already exists, skipping"
@@ -3245,12 +3494,21 @@ impl Session {
                 cycle,
                 cache,
             } => {
-                if catalog.table(&name).is_some() && catalog.sequence(&name).is_none() {
+                if Self::exact_relation_exists(catalog, &name)
+                    && !catalog.sequences.iter().any(|sq| {
+                        sq.name
+                            .eq_ignore_ascii_case(&vazi_catalog::normalize_qualified(&name))
+                    })
+                {
                     return Err(VaziError::invalid(format!(
                         "relation {name} already exists"
                     )));
                 }
-                if catalog.sequence(&name).is_some() && !replace {
+                if catalog.sequences.iter().any(|sq| {
+                    sq.name
+                        .eq_ignore_ascii_case(&vazi_catalog::normalize_qualified(&name))
+                }) && !replace
+                {
                     if if_not_exists {
                         return Ok(QueryResult::message(format!(
                             "NOTICE: sequence {name} already exists, skipping"
@@ -3358,9 +3616,488 @@ impl Session {
                 catalog,
                 params,
             ),
+            Statement::CreateSchema {
+                name,
+                if_not_exists,
+            } => {
+                if catalog.schema_exists(&name) {
+                    if if_not_exists {
+                        return Ok(QueryResult::message(format!(
+                            "NOTICE: schema {name} already exists, skipping"
+                        )));
+                    }
+                    return Err(VaziError::invalid(format!("schema {name} already exists")));
+                }
+                self.db
+                    .mutate_catalog_msg(&format!("create schema {name}"), |cat| {
+                        cat.create_schema(&name)
+                    })?;
+                Ok(QueryResult::message("CREATE SCHEMA"))
+            }
+            Statement::DropSchema {
+                name,
+                if_exists,
+                cascade,
+            } => {
+                if !catalog.schema_exists(&name) {
+                    if if_exists {
+                        return Ok(QueryResult::message(format!(
+                            "NOTICE: schema {name} does not exist, skipping"
+                        )));
+                    }
+                    return Err(VaziError::invalid(format!("schema {name} does not exist")));
+                }
+                let mut dropped_ids: Vec<u64> = Vec::new();
+                let mut dropped_indexes: Vec<u64> = Vec::new();
+                self.db
+                    .mutate_catalog_msg(&format!("drop schema {name}"), |cat| {
+                        dropped_indexes = cat
+                            .indexes
+                            .iter()
+                            .filter(|i| {
+                                cat.table_by_id(i.table_id)
+                                    .map(|t| {
+                                        vazi_catalog::split_qualified(&t.name)
+                                            .0
+                                            .map(|s| s.eq_ignore_ascii_case(&name))
+                                            .unwrap_or(false)
+                                    })
+                                    .unwrap_or(false)
+                            })
+                            .map(|i| i.id)
+                            .collect();
+                        dropped_ids = cat.drop_schema(&name, cascade)?;
+                        Ok(())
+                    })?;
+                for table_id in dropped_ids {
+                    for (row_id, _) in self.db.engine.scan(txn, table_id)? {
+                        self.db.engine.delete(txn, table_id, row_id)?;
+                    }
+                }
+                for index_id in dropped_indexes {
+                    self.db.engine.unregister_index(index_id);
+                }
+                Ok(QueryResult::message("DROP SCHEMA"))
+            }
+            Statement::ShowSchemas => {
+                let mut names = vec!["public".to_string()];
+                names.extend(catalog.schemas.iter().cloned());
+                Ok(QueryResult {
+                    columns: vec!["schema".into()],
+                    rows_affected: names.len() as u64,
+                    rows: names.into_iter().map(|n| vec![Value::Text(n)]).collect(),
+                    message: String::new(),
+                })
+            }
+            Statement::CreatePolicy {
+                name,
+                table,
+                command,
+                roles,
+                using,
+                check: with_check,
+            } => {
+                let table_def = catalog.table(&table).cloned().ok_or_else(|| {
+                    VaziError::new(
+                        ErrorCode::UndefinedTable,
+                        format!("table {table} does not exist"),
+                    )
+                })?;
+                if let Some(expr) = &using {
+                    advanced::validate_policy_expr(&table_def, expr)?;
+                }
+                if let Some(expr) = &with_check {
+                    advanced::validate_policy_expr(&table_def, expr)?;
+                }
+                let def = vazi_catalog::PolicyDef {
+                    name: name.clone(),
+                    table_id: table_def.id,
+                    command: command.clone(),
+                    roles: roles.clone(),
+                    using_sql: using.as_ref().map(expr_string),
+                    check_sql: with_check.as_ref().map(expr_string),
+                };
+                self.db
+                    .mutate_catalog_msg(&format!("create policy {name}"), |cat| {
+                        cat.create_policy(def.clone())
+                    })?;
+                Ok(QueryResult::message("CREATE POLICY"))
+            }
+            Statement::DropPolicy {
+                name,
+                table,
+                if_exists,
+            } => {
+                let table_def = catalog.table(&table).cloned();
+                let exists = table_def
+                    .as_ref()
+                    .map(|t| {
+                        catalog
+                            .policies
+                            .iter()
+                            .any(|p| p.table_id == t.id && p.name.eq_ignore_ascii_case(&name))
+                    })
+                    .unwrap_or(false);
+                if !exists {
+                    if if_exists {
+                        return Ok(QueryResult::message(format!(
+                            "NOTICE: policy {name} on {table} does not exist, skipping"
+                        )));
+                    }
+                    return Err(VaziError::invalid(format!(
+                        "policy {name} on {table} does not exist"
+                    )));
+                }
+                let table_id = table_def.unwrap().id;
+                self.db
+                    .mutate_catalog_msg(&format!("drop policy {name}"), |cat| {
+                        cat.drop_policy(&name, table_id)
+                    })?;
+                Ok(QueryResult::message("DROP POLICY"))
+            }
+            Statement::ShowPolicies(table) => {
+                let filter_id = match &table {
+                    Some(name) => Some(
+                        catalog
+                            .table(name)
+                            .ok_or_else(|| {
+                                VaziError::new(
+                                    ErrorCode::UndefinedTable,
+                                    format!("table {name} does not exist"),
+                                )
+                            })?
+                            .id,
+                    ),
+                    None => None,
+                };
+                let rows = catalog
+                    .policies
+                    .iter()
+                    .filter(|p| filter_id.map(|id| p.table_id == id).unwrap_or(true))
+                    .map(|p| {
+                        vec![
+                            Value::Text(p.name.clone()),
+                            Value::Text(
+                                catalog
+                                    .table_by_id(p.table_id)
+                                    .map(|t| t.name.clone())
+                                    .unwrap_or_default(),
+                            ),
+                            Value::Text(p.command.clone()),
+                            Value::Text(p.roles.join(", ")),
+                            Value::Text(p.using_sql.clone().unwrap_or_default()),
+                            Value::Text(p.check_sql.clone().unwrap_or_default()),
+                            Value::Bool(catalog.rls_enabled(p.table_id)),
+                        ]
+                    })
+                    .collect::<Vec<_>>();
+                Ok(QueryResult {
+                    columns: [
+                        "policy",
+                        "table",
+                        "command",
+                        "roles",
+                        "using",
+                        "with_check",
+                        "rls_enabled",
+                    ]
+                    .iter()
+                    .map(|c| c.to_string())
+                    .collect(),
+                    rows_affected: rows.len() as u64,
+                    rows,
+                    message: String::new(),
+                })
+            }
+            Statement::CreateFunction {
+                name,
+                replace,
+                args,
+                return_type,
+                body,
+                volatility,
+            } => {
+                advanced::parse_function_body(&body, &args, &volatility)?;
+                let def = vazi_catalog::FunctionDef {
+                    name: name.clone(),
+                    args: args.clone(),
+                    return_type: return_type.clone(),
+                    body_sql: body.clone(),
+                    volatility: volatility.clone(),
+                };
+                self.db
+                    .mutate_catalog_msg(&format!("create function {name}"), |cat| {
+                        cat.create_function(def.clone(), replace)
+                    })?;
+                Ok(QueryResult::message("CREATE FUNCTION"))
+            }
+            Statement::DropFunction {
+                name,
+                arg_types,
+                if_exists,
+            } => {
+                let arity = arg_types.as_ref().map(|a| a.len());
+                let exists = catalog.functions.iter().any(|f| {
+                    f.name
+                        .eq_ignore_ascii_case(&vazi_catalog::normalize_qualified(&name))
+                        && arity.map(|a| a == f.args.len()).unwrap_or(true)
+                });
+                if !exists {
+                    if if_exists {
+                        return Ok(QueryResult::message(format!(
+                            "NOTICE: function {name} does not exist, skipping"
+                        )));
+                    }
+                    return Err(VaziError::invalid(format!(
+                        "function {name} does not exist"
+                    )));
+                }
+                self.db
+                    .mutate_catalog_msg(&format!("drop function {name}"), |cat| {
+                        cat.drop_function(&name, arity)
+                    })?;
+                Ok(QueryResult::message("DROP FUNCTION"))
+            }
+            Statement::ShowFunctions => {
+                let mut rows: Vec<Vec<Value>> = catalog
+                    .functions
+                    .iter()
+                    .map(|f| {
+                        vec![
+                            Value::Text(f.name.clone()),
+                            Value::Text(
+                                f.args
+                                    .iter()
+                                    .map(|(n, t)| format!("{n} {}", t.display()))
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                            ),
+                            Value::Text(f.return_type.display()),
+                            Value::Text(f.volatility.clone()),
+                        ]
+                    })
+                    .collect();
+                rows.extend(catalog.procedures.iter().map(|p| {
+                    vec![
+                        Value::Text(p.name.clone()),
+                        Value::Text(
+                            p.args
+                                .iter()
+                                .map(|(n, t)| format!("{n} {}", t.display()))
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        ),
+                        Value::Text("procedure".into()),
+                        Value::Text("volatile".into()),
+                    ]
+                }));
+                Ok(QueryResult {
+                    columns: ["function", "arguments", "returns", "volatility"]
+                        .iter()
+                        .map(|c| c.to_string())
+                        .collect(),
+                    rows_affected: rows.len() as u64,
+                    rows,
+                    message: String::new(),
+                })
+            }
+            Statement::CreateProcedure {
+                name,
+                replace,
+                args,
+                body,
+            } => {
+                let statements = match &body {
+                    parser::ProcedureBody::SqlText(text) => parser::parse_all(text)?,
+                    parser::ProcedureBody::Statements(stmts) => stmts.clone(),
+                };
+                advanced::validate_procedure_statements(&statements)?;
+                let def = vazi_catalog::ProcedureDef {
+                    name: name.clone(),
+                    args: args.clone(),
+                    body: statements.iter().map(statement_to_sql).collect(),
+                };
+                self.db
+                    .mutate_catalog_msg(&format!("create procedure {name}"), |cat| {
+                        cat.create_procedure(def.clone(), replace)
+                    })?;
+                Ok(QueryResult::message("CREATE PROCEDURE"))
+            }
+            Statement::DropProcedure { name, if_exists } => {
+                let exists = catalog.procedures.iter().any(|p| {
+                    p.name
+                        .eq_ignore_ascii_case(&vazi_catalog::normalize_qualified(&name))
+                });
+                if !exists {
+                    if if_exists {
+                        return Ok(QueryResult::message(format!(
+                            "NOTICE: procedure {name} does not exist, skipping"
+                        )));
+                    }
+                    return Err(VaziError::invalid(format!(
+                        "procedure {name} does not exist"
+                    )));
+                }
+                self.db
+                    .mutate_catalog_msg(&format!("drop procedure {name}"), |cat| {
+                        cat.drop_procedure(&name)
+                    })?;
+                Ok(QueryResult::message("DROP PROCEDURE"))
+            }
+            Statement::Call { name, args } => self.exec_call(&name, &args, txn, catalog, params),
+            Statement::ShowStats(table) => {
+                let filter_id = match &table {
+                    Some(name) => Some(
+                        catalog
+                            .table(name)
+                            .ok_or_else(|| {
+                                VaziError::new(
+                                    ErrorCode::UndefinedTable,
+                                    format!("table {name} does not exist"),
+                                )
+                            })?
+                            .id,
+                    ),
+                    None => None,
+                };
+                let mut rows = Vec::new();
+                for stats in &catalog.table_stats {
+                    if filter_id.map(|id| stats.table_id != id).unwrap_or(false) {
+                        continue;
+                    }
+                    let table_def = catalog.table_by_id(stats.table_id);
+                    let table_name = table_def.map(|t| t.name.clone()).unwrap_or_default();
+                    for (field_id, distinct_count, null_count) in &stats.columns {
+                        let column_name = table_def
+                            .and_then(|t| {
+                                t.columns
+                                    .iter()
+                                    .find(|c| c.field_id == *field_id)
+                                    .map(|c| c.name.clone())
+                            })
+                            .unwrap_or_default();
+                        rows.push(vec![
+                            Value::Text(table_name.clone()),
+                            Value::Text(column_name),
+                            Value::Int64(stats.row_count as i64),
+                            Value::Int64(*null_count as i64),
+                            Value::Int64(*distinct_count as i64),
+                        ]);
+                    }
+                }
+                Ok(QueryResult {
+                    columns: [
+                        "table",
+                        "column",
+                        "row_count",
+                        "null_count",
+                        "distinct_count",
+                    ]
+                    .iter()
+                    .map(|c| c.to_string())
+                    .collect(),
+                    rows_affected: rows.len() as u64,
+                    message: if rows.is_empty() {
+                        "no statistics: run ANALYZE first".into()
+                    } else {
+                        String::new()
+                    },
+                    rows,
+                })
+            }
             other => Err(VaziError::invalid(format!(
                 "statement not executable here: {other:?}"
             ))),
+        }
+    }
+
+    /// CALL a SQL-bodied procedure. Body statements run as the caller
+    /// (grants + RLS apply per statement) inside the caller's
+    /// transaction; in autocommit mode the whole CALL is one
+    /// transaction, so a failing body rolls back completely.
+    fn exec_call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        _txn: TxnId,
+        catalog: &Catalog,
+        params: &[Value],
+    ) -> Result<QueryResult> {
+        advanced::enter_call()?;
+        let result = self.exec_call_inner(name, args, catalog, params);
+        advanced::exit_call();
+        result
+    }
+
+    fn exec_call_inner(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        catalog: &Catalog,
+        params: &[Value],
+    ) -> Result<QueryResult> {
+        let def = catalog
+            .procedure(name)
+            .filter(|p| p.args.len() == args.len())
+            .cloned()
+            .ok_or_else(|| {
+                VaziError::invalid(format!(
+                    "procedure {name}({} argument(s)) does not exist",
+                    args.len()
+                ))
+            })?;
+        let mut values = Vec::with_capacity(args.len());
+        for (arg, (_, ty)) in args.iter().zip(&def.args) {
+            let value = query::eval(arg, None, None, params)?;
+            values.push(advanced::coerce_typed(value, ty, name)?);
+        }
+        let mut statements = Vec::with_capacity(def.body.len());
+        for text in &def.body {
+            let parsed = parser::parse_all(text)?;
+            for stmt in parsed {
+                statements.push(advanced::substitute_in_statement(&stmt, &def.args));
+            }
+        }
+        let own_txn = self.txn.is_none();
+        if own_txn {
+            self.execute_statement(Statement::Begin { isolation: None }, &[])?;
+        }
+        let mut last: Option<QueryResult> = None;
+        let mut affected: u64 = 0;
+        let mut outcome: Result<()> = Ok(());
+        for stmt in statements {
+            let is_select = matches!(stmt, Statement::Select(_));
+            match self.execute_statement(stmt, &values) {
+                Ok(result) => {
+                    affected += result.rows_affected;
+                    if is_select {
+                        last = Some(result);
+                    }
+                }
+                Err(e) => {
+                    outcome = Err(e);
+                    break;
+                }
+            }
+        }
+        if own_txn {
+            if outcome.is_ok() {
+                if let Err(e) = self.execute_statement(Statement::Commit, &[]) {
+                    outcome = Err(e);
+                }
+            } else {
+                let _ = self.execute_statement(Statement::Rollback, &[]);
+            }
+        }
+        outcome?;
+        match last {
+            Some(result) => Ok(result),
+            None => Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                rows_affected: affected,
+                message: "CALL".into(),
+            }),
         }
     }
 
@@ -3542,7 +4279,10 @@ impl Session {
         catalog: &Catalog,
         params: &[Value],
     ) -> Result<QueryResult> {
-        if catalog.index(name).is_some() {
+        if catalog.indexes.iter().any(|i| {
+            i.name
+                .eq_ignore_ascii_case(&vazi_catalog::normalize_qualified(name))
+        }) {
             if if_not_exists {
                 return Ok(QueryResult::message(format!(
                     "NOTICE: index {name} already exists, skipping"
@@ -3677,7 +4417,7 @@ impl Session {
         let exists = if temp {
             self.temp_table(name).is_some()
         } else {
-            catalog.table(name).is_some() || catalog.view(name).is_some()
+            Self::exact_relation_exists(catalog, name)
         };
         if exists {
             if if_not_exists {
@@ -3820,6 +4560,29 @@ impl Session {
                 targets.push(table);
             }
         }
+        // TRUNCATE would bypass row policies: a non-admin identity
+        // may not truncate an RLS-enabled table (Postgres denies it
+        // too unless the user owns the table / bypasses RLS).
+        if let Some((user, false)) = self.identity() {
+            for name in tables {
+                if let Some(table) = catalog.table(name) {
+                    if catalog.rls_enabled(table.id)
+                        || catalog
+                            .rls_owner(table.id)
+                            .map(|owner| catalog.rls_enabled(owner))
+                            .unwrap_or(false)
+                    {
+                        return Err(VaziError::new(
+                            ErrorCode::PermissionDenied,
+                            format!(
+                                "permission denied for table {}: row-level security is enabled (TRUNCATE would bypass policies for user {user})",
+                                table.name
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
         loop {
             let mut added = false;
             for other in &catalog.tables {
@@ -3898,6 +4661,35 @@ impl Session {
             )
         })?;
         match action {
+            AlterAction::SetRowLevelSecurity { enabled } => {
+                let table_id = table.id;
+                self.db.mutate_catalog_msg(
+                    &format!(
+                        "{} row level security on {name}",
+                        if enabled { "enable" } else { "disable" }
+                    ),
+                    |cat| {
+                        cat.set_rls(table_id, enabled);
+                        Ok(())
+                    },
+                )?;
+                Ok(QueryResult::message("ALTER TABLE"))
+            }
+            AlterAction::SetSchema { schema } => {
+                let bare = vazi_catalog::split_qualified(&table.name).1.to_string();
+                let new_name = if schema.eq_ignore_ascii_case("public") {
+                    bare
+                } else {
+                    format!("{schema}.{bare}")
+                };
+                let old_name = table.name.clone();
+                self.db
+                    .mutate_catalog_msg(&format!("set schema {name} to {schema}"), |cat| {
+                        cat.check_object_schema(&new_name)?;
+                        cat.rename_table(&old_name, &new_name)
+                    })?;
+                Ok(QueryResult::message("ALTER TABLE"))
+            }
             AlterAction::AddColumn(spec) => {
                 let new_col = column_spec_to_new(&spec)?;
                 let existing = self.db.engine.scan(txn, table.id)?;
@@ -4377,6 +5169,11 @@ impl Session {
             | AlterAction::DropDefault { .. }) => {
                 self.validate_alter_data(&table, action, txn, catalog)?;
                 apply_alter_constraint(&mut overlay, name, action)?;
+            }
+            AlterAction::SetRowLevelSecurity { .. } | AlterAction::SetSchema { .. } => {
+                return Err(VaziError::invalid(
+                    "row-level security / SET SCHEMA do not apply to TEMP tables",
+                ));
             }
         }
         let new_table = overlay
@@ -6015,6 +6812,18 @@ impl Session {
                 if let Some((existing_id, existing)) =
                     self.find_conflict(table, catalog, &record, conflict, txn)?
                 {
+                    // The conflicting row must be visible under the
+                    // UPDATE policy; otherwise ON CONFLICT would leak
+                    // its existence / silently skip or update it.
+                    if !advanced::rls_row_visible(catalog, table, "update", &existing, params)? {
+                        return Err(VaziError::new(
+                            ErrorCode::PermissionDenied,
+                            format!(
+                                "new row violates row-level security policy for table {} (conflicting row is not visible)",
+                                table.name
+                            ),
+                        ));
+                    }
                     match conflict {
                         parser::OnConflict::DoNothing { .. } => continue,
                         parser::OnConflict::DoUpdate { sets, where_, .. } => {
@@ -6103,6 +6912,7 @@ impl Session {
                                 continue;
                             }
                             self.compute_generated(table, &mut updated, params)?;
+                            advanced::check_rls_write(catalog, table, "update", &updated, params)?;
                             self.enforce_checks(table, &updated, txn, catalog, params)?;
                             self.enforce_fk_child(table, &updated, txn, catalog)?;
                             self.check_special_unique(
@@ -6136,6 +6946,7 @@ impl Session {
                     }
                 }
             }
+            advanced::check_rls_write(catalog, table, "insert", &record, params)?;
             if catalog.is_partitioned(table.id) {
                 let child = self.route_partition(table, catalog, &record)?;
                 // Child columns have their own FieldIds; remap by name.
@@ -6210,6 +7021,24 @@ impl Session {
 
     #[allow(clippy::too_many_arguments)]
     fn scan_for_write_alias(
+        &self,
+        command: &str,
+        table: &TableDef,
+        alias: Option<&str>,
+        where_: &Option<Expr>,
+        txn: TxnId,
+        catalog: &Catalog,
+        params: &[Value],
+    ) -> Result<Vec<(u64, Record)>> {
+        // The write target scan applies UPDATE/DELETE row policies.
+        let prev_rls = advanced::set_rls_command(command);
+        let result = self.scan_for_write_alias_inner(table, alias, where_, txn, catalog, params);
+        advanced::restore_rls_command(prev_rls);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_for_write_alias_inner(
         &self,
         table: &TableDef,
         alias: Option<&str>,
@@ -6528,9 +7357,25 @@ impl Session {
         // With FROM, WHERE may reference the joined tables, so the
         // target scan is unfiltered and matching happens per row.
         let rows = if from.is_empty() {
-            self.scan_for_write_alias(table, alias.as_deref(), &where_, txn, catalog, params)?
+            self.scan_for_write_alias(
+                "update",
+                table,
+                alias.as_deref(),
+                &where_,
+                txn,
+                catalog,
+                params,
+            )?
         } else {
-            self.scan_for_write_alias(table, alias.as_deref(), &None, txn, catalog, params)?
+            self.scan_for_write_alias(
+                "update",
+                table,
+                alias.as_deref(),
+                &None,
+                txn,
+                catalog,
+                params,
+            )?
         };
         let plan = TablePlan {
             table: table.clone(),
@@ -6604,6 +7449,7 @@ impl Session {
             )? {
                 continue;
             }
+            advanced::check_rls_write(catalog, table, "update", &record, params)?;
             self.enforce_checks(table, &record, txn, catalog, params)?;
             self.enforce_fk_child(table, &record, txn, catalog)?;
             self.check_special_unique(table, catalog, &record, Some(row_id), txn, params)?;
@@ -6772,9 +7618,25 @@ impl Session {
             self.materialize_join_sources(&using, txn, catalog, params)?
         };
         let rows = if using.is_empty() {
-            self.scan_for_write_alias(table, alias.as_deref(), &where_, txn, catalog, params)?
+            self.scan_for_write_alias(
+                "delete",
+                table,
+                alias.as_deref(),
+                &where_,
+                txn,
+                catalog,
+                params,
+            )?
         } else {
-            self.scan_for_write_alias(table, alias.as_deref(), &None, txn, catalog, params)?
+            self.scan_for_write_alias(
+                "delete",
+                table,
+                alias.as_deref(),
+                &None,
+                txn,
+                catalog,
+                params,
+            )?
         };
         let plan = TablePlan {
             table: table.clone(),
@@ -7135,6 +7997,10 @@ fn statement_to_sql(stmt: &Statement) -> String {
             }
         }
         Statement::Select(select) => select_to_sql(select),
+        Statement::Call { name, args } => format!(
+            "CALL {name}({})",
+            args.iter().map(expr_string).collect::<Vec<_>>().join(", ")
+        ),
         Statement::TriggerSetNew { column, expr } => {
             format!("SET NEW.{column} = {}", expr_string(expr))
         }

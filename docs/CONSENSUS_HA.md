@@ -3,16 +3,26 @@
 Status: **implemented and tested** in `crates/vazi-consensus`
 (in-process 3-node tests, snapshot/auth/membership/batch hardening
 tests, and a multi-process test that kills the leader process and
-adds a fourth process as a new member). This is engine-level
-consensus replication of committed write entries — unlike
-`docs/REPLICATION.md`, which remains a separate tooling-level row
-shipper and is not superseded by this.
+adds a fourth process as a new member), and **wired into
+`vazi-server`** as an opt-in consensus mode (3 in-process server
+nodes in `crates/vazi-server/tests/consensus_server.rs`: follower
+writes on HTTP/VZP/PG, read-your-writes, atomic transaction
+batches, leader kill + failover, restarted-node catch-up,
+minority cannot commit or serve stale reads). This is
+engine-level consensus replication of committed write entries —
+unlike `docs/REPLICATION.md`, which remains a separate
+tooling-level row shipper and is not superseded by this.
 
-**Not wired into `vazi-server`.** The VZP/HTTP/PG server write
-paths do not route through consensus yet; HA writes go through the
-consensus node binary/client or the embedded `Node` API, and each
-node's database must not be written to directly while it is a
-cluster member.
+Two ways to run it:
+
+1. **`vazi-server` consensus mode** (recommended): every frontend
+   write path (VZP, HTTP query/transactions, PG-wire) routes
+   through Raft; see "Server integration" below.
+2. **Standalone consensus node binary / embedded `Node` API**:
+   HA writes go through the consensus client; each node's
+   database must not be written to directly while it is a
+   cluster member. Do not mix the two against one data
+   directory.
 
 ## What it is
 
@@ -59,6 +69,149 @@ Reads are quorum-checked leader reads: the leader confirms it
 still holds leadership with a heartbeat round acked by a majority
 of members in its current term, waits until its applied index
 covers the commit index, then executes the SELECT locally.
+
+## Server integration (`vazi-server` consensus mode)
+
+Opt-in per node; non-consensus behaviour is unchanged. Config
+file keys, `VAZI_CONSENSUS_*` environment variables, or CLI flags
+(`--consensus-id/--consensus-listen/--consensus-peers/
+--consensus-secret-file`):
+
+```toml
+consensus = true
+consensus_id = 1
+consensus_listen = "127.0.0.1:7701"
+consensus_peers = "1=127.0.0.1:7701,2=127.0.0.1:7702,3=127.0.0.1:7703"
+consensus_secret_file = "/etc/vazi/cluster-secret"
+# consensus_timeout_secs = 10        # propose / read-barrier timeout
+# consensus_snapshot_threshold = 1024
+# consensus_snapshot_retention = 3
+# consensus_sync = true              # false voids power-loss durability
+```
+
+The shared secret comes from `VAZI_CONSENSUS_SECRET` or
+`consensus_secret_file`, never from the config file itself.
+Without a secret the consensus wire is plaintext (startup logs
+`consensus_insecure_no_auth`): trusted network only, anyone who
+can reach the consensus port can propose writes.
+
+**Layout.** In consensus mode the database lives in
+`<data_dir>/db` and Raft state in `<data_dir>/raft`; users,
+tokens, blobs, TLS material and the server audit log stay in
+`<data_dir>` (node-local). A legacy single-node data directory
+(database files at the top level) is refused with instructions
+instead of silently starting an empty cluster database: move the
+database files into `db/`, or start fresh and let the cluster
+replicate/snapshot into the node. Every node must run the same
+logical database name and (for encrypted databases) the same
+at-rest key.
+
+**Write routing.** VZP `QUERY`/`EXECUTE`, HTTP `POST /v1/query`
+and REST transactions, and PG-wire `execute_sql` (simple and
+extended protocol, COPY FROM STDIN) all route through one
+router:
+
+- *Autocommit writes* are checked deterministic (volatile
+  functions rejected), role-checked, and grant-checked on the
+  receiving node, then encoded with their bound parameters and
+  the authenticated actor (`sql::encode_command`, SQL2 format —
+  values travel as typed encodings, never inlined into SQL text)
+  and proposed to the leader; followers forward. The client is
+  acknowledged only after majority commit and leader apply, and
+  receives the structured apply result (message, rows_affected,
+  RETURNING rows with types). Apply errors keep their SQL error
+  code.
+- *Autocommit reads* run a ReadIndex-style barrier first
+  (quorum-confirmed leader commit index, then wait for the local
+  applied index to cover it) and execute locally with full
+  fidelity — read-your-writes holds on any node, including the
+  follower that took the write. A node that cannot prove its
+  reads current (minority partition, no leader) fails the read
+  instead of serving stale data. PG catalog/scalar queries
+  barrier the same way outside transactions.
+- *Explicit transactions* (VZP BEGIN, REST transactions, PG
+  BEGIN, PG extended-protocol implicit batches) execute locally
+  inside a local transaction — real results, constraint checks,
+  read-your-writes, savepoints — while buffering the encoded
+  writes. COMMIT rolls the local transaction back and proposes
+  the buffer as one atomic Raft batch (all-or-nothing on every
+  node); a failed statement aborts the transaction
+  (PostgreSQL semantics). BEGIN itself barriers, so a minority
+  node cannot even start a transaction it could not commit.
+  DDL/GRANT inside an explicit transaction is rejected clearly;
+  autocommit DDL replicates as its own entry and re-pins
+  unpinned sessions to the new schema head.
+- *Multi-statement strings* route statement by statement
+  (parse-guided splitting; trigger bodies stay intact; `?`
+  parameters renumber to `$n` so bindings are preserved).
+- *Session-local state stays local*: TEMP tables (a replicated
+  write referencing one is rejected), cursors, SET/SHOW,
+  plain EXPLAIN, VACUUM/ANALYZE (physical layout/statistics of
+  this node only), LISTEN/NOTIFY (this process only).
+- *Rejected clearly, never silently local*: SQL-level
+  PREPARE/EXECUTE/DEALLOCATE (use protocol-level prepared
+  statements), server-path COPY (use PG COPY FROM STDIN),
+  EXPLAIN ANALYZE of a write, volatile functions, schema
+  migration lifecycle and evolution gate/client-registry
+  endpoints, and blob uploads/deletes (blob chunks are
+  node-local files; store replicated media in a `BINARY`
+  column). Encoded commands/batches over ~300 MiB are rejected
+  with a size error.
+
+**Identity and grants.** The actor (authenticated user/token
+name and admin flag) rides in the replicated command. Grants
+are enforced twice: pre-proposal on the receiving node (an
+EXPLAIN probe runs the same grant checker without executing)
+and at apply time on every node under the actor identity, in
+log order — so a grant change and a write it affects are ordered
+deterministically. `current_user` therefore matches the actor
+on every node. The watermark bookkeeping update applies as an
+internal admin identity so restricted actors need no grant on
+the reserved table. Legacy plain-SQL commands (consensus client
+`write`/`batch`) carry no actor and apply as the embedded
+session, unrestricted, exactly as before. The actor is asserted
+by the proposer: the server fills it from its authenticated
+identity, and anyone holding the cluster secret could assert
+any actor — but they could already propose unrestricted legacy
+writes, so the secret is cluster-admin either way.
+
+**Users, tokens, audit are node-local.** Passwords/tokens are
+not replicated: provision the same users (with the same roles)
+on every node, or clients cannot authenticate on the node they
+connect to. GRANT/REVOKE *are* replicated (they are SQL).
+Server audit appends go to `<data_dir>` and survive snapshot
+restores; SQL-layer audit entries inside the database directory
+are node-local execution records.
+
+**Snapshot restore and sessions.** InstallSnapshot swaps
+`<data_dir>/db` and the server publishes the new database
+handle; long-lived sessions re-open on their next query
+(re-pinned to the schema head; TEMP tables/cursors/SET state
+are lost) instead of reading the superseded copy. An open
+transaction spanning a restore is aborted with a clear error.
+`GET /v1/health` and `/v1/metrics` report a `consensus` object
+(node id, role, term, leader, commit/applied indexes, peers).
+
+**Joining a running cluster.** Start the new server with
+`consensus_peers` listing the *existing* members and excluding
+itself (it runs as a non-voting learner; its frontends forward
+writes/reads to the leader), then add it with the consensus
+client: `vazi-consensus-node client --addr <any node>
+add-member <id> <host:port>`. Membership changes are not
+exposed on the server frontends.
+
+**Isolation honesty.** Transaction isolation is a local
+snapshot plus apply-time checks, not distributed serializable:
+two concurrent transactions on different nodes can both pass
+local checks, and the loser's COMMIT then fails at apply (e.g.
+duplicate key) with the whole batch rolled back; conflicting
+updates without a constraint resolve last-writer-wins in log
+order. A COMMIT that times out or loses leadership has an
+unknown outcome (the batch may still commit) — same ambiguous
+outcome rule as single writes below. PG extended-protocol
+batches report CommandComplete per statement and surface a
+failed Raft commit as an error at Sync, like a failed COMMIT
+in PostgreSQL.
 
 ## Snapshots and log compaction
 
@@ -228,24 +381,40 @@ the handle instead of caching it across restores.
   every node (single write statement per command; volatile
   functions such as `now()`, `gen_random_uuid()`, `random()`,
   sequences and advisory locks are rejected, including
-  `DEFAULT now()`). A statement/batch the state machine rejects
-  (e.g. duplicate primary key) commits in the log, fails
-  identically on every node, advances the watermark, and returns
-  an apply error to the client.
+  `DEFAULT now()`). Parameterized commands (SQL2) carry typed
+  parameter values and the authenticated actor; legacy plain-SQL
+  commands from older logs/clients still apply unchanged. A
+  statement/batch the state machine rejects (e.g. duplicate
+  primary key, grant denial under the actor identity) commits
+  in the log, fails identically on every node, advances the
+  watermark, and returns an apply error (with SQL error code)
+  to the client.
 - **Reads** see every write acknowledged before the read started,
   provided the leader's quorum check passes (it fails with
   `leadership lost` if the leader has been deposed and a majority
   is reachable). This is a ReadIndex-style check, not a lease.
+  Server reads use the same barrier (`Node::read_barrier`) and
+  then execute locally, so they keep parameters, identity and
+  typed rows; a minority node fails reads rather than serving
+  stale data.
 - **Authenticated wire** (when a secret is configured):
   unauthenticated, wrong-key, tampered and replayed frames —
   requests and responses — are rejected before dispatch.
 
 ## Limits — read before relying on this
 
-- **Not wired into `vazi-server`** (see top). HA writes bypass
-  VAZI server auth, grants and audit: they apply as the local
+- **Server integration limits** (see "Server integration"):
+  users/tokens/audit/blobs are node-local; migration lifecycle,
+  evolution gate and blob mutations are refused in consensus
+  mode; DDL inside explicit transactions is refused; encoded
+  commands/batches are capped at ~300 MiB; transaction
+  isolation is local-snapshot + apply-time checks, not
+  distributed serializable. Standalone consensus-client writes
+  still bypass server auth/grants/audit and apply as the
   embedded session. The shared secret is cluster-wide, not
-  per-user authorisation.
+  per-user authorisation, and the replicated actor is asserted
+  by the proposer (the server fills it from authenticated
+  identity; secret holders are cluster-admin regardless).
 - **No TLS, no secret rotation, no per-node identity.** AEAD
   envelope auth (above) is the wire security; TLS with client
   certificates is not implemented.
@@ -286,6 +455,7 @@ the handle instead of caching it across restores.
 
 ```bash
 cargo test -p vazi-consensus
+cargo test -p vazi-server --test consensus_server
 ```
 
 - `tests/raft_cluster.rs` — 3 in-process nodes with real SQL state
@@ -312,4 +482,18 @@ cargo test -p vazi-consensus
   clients rejected; a 4th process joins as learner, is added via
   `add-member`, and commits an atomic `batch` through the client.
 - Wire/snapshot unit tests in `src/wire.rs` (envelope auth, replay
-  window) and `src/snapshot.rs` (checksum, retention).
+  window), `src/snapshot.rs` (checksum, retention) and
+  `src/sql.rs` (SQL2 parameter/actor encoding, structured
+  results, error-code round-trip, legacy decode).
+- `crates/vazi-server/tests/consensus_server.rs` — 3 in-process
+  `vazi-server` nodes with distinct data dirs/ports and a shared
+  secret file: DDL + parameterized insert via follower HTTP,
+  read-your-writes on follower and leader, volatile-write
+  rejection, VZP and PG writes via follower, PG explicit
+  transaction and REST transaction atomic commit, DDL-in-txn
+  rejection, grant allow/deny before proposal, leader shutdown
+  → survivor election → committed data + new writes, restarted
+  node catch-up; minority node cannot commit or serve stale
+  reads and heals without the minority write; config parsing,
+  secret-in-config refusal and legacy-layout refusal. This is
+  in-process proof, not a multi-host deployment test.

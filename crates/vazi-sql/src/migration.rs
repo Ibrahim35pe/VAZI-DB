@@ -2856,7 +2856,9 @@ impl VaziDb {
                             .schema
                             .revision(migration.manifest.from_revision)?
                             .clone();
-                        meta.catalog = catalog_from_revision(&from_rev, &meta.catalog);
+                        let mut rebuilt = catalog_from_revision(&from_rev, &meta.catalog);
+                        crate::preserve_advanced(&meta.catalog, &mut rebuilt);
+                        meta.catalog = rebuilt;
                     } else {
                         meta.schema
                             .set_revision_status(to_revision, RevisionStatus::Retired)?;

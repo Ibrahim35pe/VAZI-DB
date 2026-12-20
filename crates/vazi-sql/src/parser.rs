@@ -407,6 +407,8 @@ pub fn is_aggregate_name(name: &str) -> bool {
             | "variance"
             | "var_pop"
             | "var_samp"
+            | "first_by"
+            | "last_by"
     )
 }
 
@@ -552,6 +554,14 @@ pub enum AlterAction {
     DropDefault {
         name: String,
     },
+    /// ALTER TABLE t ENABLE/DISABLE ROW LEVEL SECURITY.
+    SetRowLevelSecurity {
+        enabled: bool,
+    },
+    /// ALTER TABLE t SET SCHEMA s.
+    SetSchema {
+        schema: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -675,6 +685,14 @@ pub enum OnConflict {
     },
 }
 
+/// CREATE PROCEDURE body: raw SQL text (`AS $$ .. $$`, parsed and
+/// validated at creation) or already-parsed statements (`BEGIN .. END`).
+#[derive(Debug, Clone)]
+pub enum ProcedureBody {
+    SqlText(String),
+    Statements(Vec<Statement>),
+}
+
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)] // AST node; boxing every variant hurts ergonomics
 pub enum Statement {
@@ -727,6 +745,10 @@ pub enum Statement {
         predicate: Option<Expr>,
         expression: Option<Expr>,
         include: Vec<String>,
+        /// Access method: None/btree, or vector|hnsw|ivfflat.
+        method: Option<String>,
+        /// WITH (key = value, ...) options (metric/lists/m/...).
+        with_options: Vec<(String, String)>,
     },
     DropIndex {
         name: String,
@@ -879,6 +901,61 @@ pub enum Statement {
         value: Option<String>,
     },
     ShowConfig(String),
+    CreateSchema {
+        name: String,
+        if_not_exists: bool,
+    },
+    DropSchema {
+        name: String,
+        if_exists: bool,
+        cascade: bool,
+    },
+    ShowSchemas,
+    /// CREATE POLICY name ON t [FOR command] [TO roles]
+    /// [USING (expr)] [WITH CHECK (expr)].
+    CreatePolicy {
+        name: String,
+        table: String,
+        command: String,
+        roles: Vec<String>,
+        using: Option<Expr>,
+        check: Option<Expr>,
+    },
+    DropPolicy {
+        name: String,
+        table: String,
+        if_exists: bool,
+    },
+    ShowPolicies(Option<String>),
+    CreateFunction {
+        name: String,
+        replace: bool,
+        args: Vec<(String, SqlType)>,
+        return_type: SqlType,
+        body: String,
+        volatility: String,
+    },
+    DropFunction {
+        name: String,
+        arg_types: Option<Vec<SqlType>>,
+        if_exists: bool,
+    },
+    CreateProcedure {
+        name: String,
+        replace: bool,
+        args: Vec<(String, SqlType)>,
+        body: ProcedureBody,
+    },
+    DropProcedure {
+        name: String,
+        if_exists: bool,
+    },
+    Call {
+        name: String,
+        args: Vec<Expr>,
+    },
+    ShowFunctions,
+    ShowStats(Option<String>),
     /// Only inside a trigger body: `SET NEW.col = expr` (BEFORE triggers).
     TriggerSetNew {
         column: String,
@@ -1064,6 +1141,32 @@ fn lex(sql: &str) -> Result<Vec<Token>> {
                 i += 1;
             }
             '$' => {
+                // Dollar-quoted string: $$...$$ or $tag$...$tag$.
+                // $1-style parameters have a digit right after '$'.
+                if !chars.get(i + 1).is_some_and(|d| d.is_ascii_digit()) {
+                    let mut j = i + 1;
+                    while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
+                        j += 1;
+                    }
+                    if chars.get(j) == Some(&'$') {
+                        let tag: String = chars[i..=j].iter().collect();
+                        let body_start = j + 1;
+                        let mut k = body_start;
+                        let mut found = None;
+                        while k + tag.len() <= chars.len() {
+                            if chars[k..k + tag.len()].iter().collect::<String>() == tag {
+                                found = Some(k);
+                                break;
+                            }
+                            k += 1;
+                        }
+                        let end =
+                            found.ok_or_else(|| syntax("unterminated dollar-quoted string"))?;
+                        tokens.push(Token::Str(chars[body_start..end].iter().collect()));
+                        i = end + tag.len();
+                        continue;
+                    }
+                }
                 i += 1;
                 let start = i;
                 while i < chars.len() && chars[i].is_ascii_digit() {
@@ -1331,6 +1434,18 @@ impl Parser {
         }
     }
 
+    /// Possibly schema-qualified object name: `name` or `schema.name`,
+    /// returned as one string (`schema.name`).
+    fn qualified_ident(&mut self) -> Result<String> {
+        let first = self.ident()?;
+        if self.eat_symbol(".") {
+            let second = self.ident()?;
+            Ok(format!("{first}.{second}"))
+        } else {
+            Ok(first)
+        }
+    }
+
     fn parse_statement(&mut self) -> Result<Statement> {
         if self.eat_kw("create") {
             let replace = if self.eat_kw("or") {
@@ -1362,9 +1477,40 @@ impl Parser {
                 }
                 return self.parse_create_table_temp(false);
             }
-            if self.eat_kw("view") {
+            if self.eat_kw("schema") {
+                if replace {
+                    return Err(self.err("CREATE OR REPLACE SCHEMA is not supported"));
+                }
                 let if_not_exists = self.parse_if_not_exists()?;
                 let name = self.ident()?;
+                // CREATE SCHEMA name AUTHORIZATION .. not supported.
+                if self.peek_kw("authorization") {
+                    return Err(self.err(
+                        "CREATE SCHEMA AUTHORIZATION is not supported (schemas have no owner in Vazi)",
+                    ));
+                }
+                return Ok(Statement::CreateSchema {
+                    name,
+                    if_not_exists,
+                });
+            }
+            if self.eat_kw("policy") {
+                if replace {
+                    return Err(self.err(
+                        "CREATE OR REPLACE POLICY is not supported; DROP POLICY then CREATE POLICY",
+                    ));
+                }
+                return self.parse_create_policy();
+            }
+            if self.eat_kw("function") {
+                return self.parse_create_function(replace);
+            }
+            if self.eat_kw("procedure") {
+                return self.parse_create_procedure(replace);
+            }
+            if self.eat_kw("view") {
+                let if_not_exists = self.parse_if_not_exists()?;
+                let name = self.qualified_ident()?;
                 self.expect_kw("as")?;
                 let select = self.parse_select()?;
                 return Ok(Statement::CreateView {
@@ -1384,7 +1530,7 @@ impl Parser {
             if self.eat_kw("trigger") {
                 return self.parse_create_trigger(replace);
             }
-            return Err(self.err("expected TABLE, VIEW, INDEX or TRIGGER after CREATE"));
+            return Err(self.err("expected TABLE, VIEW, INDEX, TRIGGER, SCHEMA, POLICY, FUNCTION or PROCEDURE after CREATE"));
         }
         if self.eat_kw("savepoint") {
             return Ok(Statement::Savepoint(self.ident()?));
@@ -1395,7 +1541,7 @@ impl Parser {
         }
         if self.eat_kw("analyze") {
             let table = if matches!(self.peek(), Token::Ident(_)) {
-                Some(self.ident()?)
+                Some(self.qualified_ident()?)
             } else {
                 None
             };
@@ -1515,7 +1661,7 @@ impl Parser {
             return Ok(Statement::CloseCursor(self.ident()?));
         }
         if self.eat_kw("copy") {
-            let table = self.ident()?;
+            let table = self.qualified_ident()?;
             let columns = if matches!(self.peek(), Token::Symbol("(")) {
                 Some(self.parse_ident_list()?)
             } else {
@@ -1603,9 +1749,9 @@ impl Parser {
         }
         if self.eat_kw("truncate") {
             self.eat_kw("table");
-            let mut tables = vec![self.ident()?];
+            let mut tables = vec![self.qualified_ident()?];
             while self.eat_symbol(",") {
-                tables.push(self.ident()?);
+                tables.push(self.qualified_ident()?);
             }
             let mut restart_identity = false;
             let mut cascade = false;
@@ -1631,24 +1777,96 @@ impl Parser {
             });
         }
         if self.eat_kw("drop") {
-            if self.eat_kw("table") {
+            if self.eat_kw("schema") {
                 let if_exists = self.parse_if_exists()?;
                 let name = self.ident()?;
+                let cascade = if self.eat_kw("cascade") {
+                    true
+                } else {
+                    self.eat_kw("restrict");
+                    false
+                };
+                return Ok(Statement::DropSchema {
+                    name,
+                    if_exists,
+                    cascade,
+                });
+            }
+            if self.eat_kw("policy") {
+                let if_exists = self.parse_if_exists()?;
+                let name = self.ident()?;
+                self.expect_kw("on")?;
+                let table = self.qualified_ident()?;
+                return Ok(Statement::DropPolicy {
+                    name,
+                    table,
+                    if_exists,
+                });
+            }
+            if self.eat_kw("function") {
+                let if_exists = self.parse_if_exists()?;
+                let name = self.qualified_ident()?;
+                let arg_types = if self.eat_symbol("(") {
+                    let mut types = Vec::new();
+                    if !matches!(self.peek(), Token::Symbol(")")) {
+                        loop {
+                            types.push(self.parse_type()?);
+                            if !self.eat_symbol(",") {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect_symbol(")")?;
+                    Some(types)
+                } else {
+                    None
+                };
+                if self.peek_kw("cascade") || self.peek_kw("restrict") {
+                    return Err(self.err("DROP FUNCTION CASCADE/RESTRICT is not supported"));
+                }
+                return Ok(Statement::DropFunction {
+                    name,
+                    arg_types,
+                    if_exists,
+                });
+            }
+            if self.eat_kw("procedure") {
+                let if_exists = self.parse_if_exists()?;
+                let name = self.qualified_ident()?;
+                // Optional argument-type list is accepted and ignored
+                // only when it matches by count at execution? No:
+                // procedures are unique by name, so accept and drop it.
+                if self.eat_symbol("(") {
+                    if !matches!(self.peek(), Token::Symbol(")")) {
+                        loop {
+                            let _ = self.parse_type()?;
+                            if !self.eat_symbol(",") {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect_symbol(")")?;
+                }
+                return Ok(Statement::DropProcedure { name, if_exists });
+            }
+            if self.eat_kw("table") {
+                let if_exists = self.parse_if_exists()?;
+                let name = self.qualified_ident()?;
                 return Ok(Statement::DropTable { name, if_exists });
             }
             if self.eat_kw("index") {
                 let if_exists = self.parse_if_exists()?;
-                let name = self.ident()?;
+                let name = self.qualified_ident()?;
                 return Ok(Statement::DropIndex { name, if_exists });
             }
             if self.eat_kw("view") {
                 let if_exists = self.parse_if_exists()?;
-                let name = self.ident()?;
+                let name = self.qualified_ident()?;
                 return Ok(Statement::DropView { name, if_exists });
             }
             if self.eat_kw("sequence") {
                 let if_exists = self.parse_if_exists()?;
-                let name = self.ident()?;
+                let name = self.qualified_ident()?;
                 return Ok(Statement::DropSequence { name, if_exists });
             }
             if self.eat_kw("trigger") {
@@ -1660,11 +1878,11 @@ impl Parser {
                 }
                 return Ok(Statement::DropTrigger { name, if_exists });
             }
-            return Err(self.err("expected TABLE, INDEX, VIEW or TRIGGER after DROP"));
+            return Err(self.err("expected TABLE, INDEX, VIEW, TRIGGER, SCHEMA, POLICY, FUNCTION or PROCEDURE after DROP"));
         }
         if self.eat_kw("alter") {
             if self.eat_kw("sequence") {
-                let name = self.ident()?;
+                let name = self.qualified_ident()?;
                 let mut restart = None;
                 let mut increment = None;
                 loop {
@@ -1689,7 +1907,32 @@ impl Parser {
             if self.peek_kw("exists") {
                 return Err(self.err("ALTER TABLE IF EXISTS is not supported"));
             }
-            let name = self.ident()?;
+            let name = self.qualified_ident()?;
+            if self.eat_kw("enable") || self.eat_kw("disable") {
+                let enabled = self.tokens[self.pos - 1] == Token::Ident("enable".to_string());
+                self.expect_kw("row")?;
+                self.expect_kw("level")?;
+                self.expect_kw("security")?;
+                return Ok(Statement::AlterTable {
+                    name,
+                    action: AlterAction::SetRowLevelSecurity { enabled },
+                });
+            }
+            if self.peek_kw("force") || self.peek_kw("no") {
+                return Err(self.err(
+                    "FORCE ROW LEVEL SECURITY is not supported (admin identity bypasses RLS; see docs/SECURITY_GUIDE.md)",
+                ));
+            }
+            if self.eat_kw("set") {
+                if self.eat_kw("schema") {
+                    let schema = self.ident()?;
+                    return Ok(Statement::AlterTable {
+                        name,
+                        action: AlterAction::SetSchema { schema },
+                    });
+                }
+                return Err(self.err("expected SCHEMA after ALTER TABLE .. SET"));
+            }
             if self.eat_kw("add") {
                 if self.peek_kw("constraint")
                     || self.peek_kw("primary")
@@ -1814,7 +2057,7 @@ impl Parser {
         }
         if self.eat_kw("update") {
             self.eat_kw("only");
-            let table = self.ident()?;
+            let table = self.qualified_ident()?;
             let alias = self.parse_optional_alias(&["set"])?;
             self.expect_kw("set")?;
             let mut sets = Vec::new();
@@ -1890,7 +2133,7 @@ impl Parser {
         if self.eat_kw("delete") {
             self.expect_kw("from")?;
             self.eat_kw("only");
-            let table = self.ident()?;
+            let table = self.qualified_ident()?;
             let alias = self.parse_optional_alias(&["using", "where", "returning"])?;
             let mut using = Vec::new();
             let mut extra_where: Vec<Expr> = Vec::new();
@@ -2049,14 +2292,51 @@ impl Parser {
             if self.eat_kw("tables") {
                 return Ok(Statement::ShowTables);
             }
+            if self.eat_kw("schemas") {
+                return Ok(Statement::ShowSchemas);
+            }
+            if self.eat_kw("policies") {
+                let table = if self.eat_kw("on") {
+                    Some(self.qualified_ident()?)
+                } else {
+                    None
+                };
+                return Ok(Statement::ShowPolicies(table));
+            }
+            if self.eat_kw("functions") {
+                return Ok(Statement::ShowFunctions);
+            }
+            if self.eat_kw("stats") {
+                let table = if matches!(self.peek(), Token::Ident(_)) {
+                    Some(self.qualified_ident()?)
+                } else {
+                    None
+                };
+                return Ok(Statement::ShowStats(table));
+            }
             let name = self.ident()?;
             return Ok(Statement::ShowConfig(name));
         }
         if self.peek_kw("grant") || self.peek_kw("revoke") {
             return self.parse_grant_revoke();
         }
+        if self.eat_kw("call") {
+            let name = self.qualified_ident()?;
+            self.expect_symbol("(")?;
+            let mut args = Vec::new();
+            if !matches!(self.peek(), Token::Symbol(")")) {
+                loop {
+                    args.push(self.parse_expr()?);
+                    if !self.eat_symbol(",") {
+                        break;
+                    }
+                }
+            }
+            self.expect_symbol(")")?;
+            return Ok(Statement::Call { name, args });
+        }
         if self.eat_kw("describe") || self.eat_kw("desc") {
-            let name = self.ident()?;
+            let name = self.qualified_ident()?;
             return Ok(Statement::Describe(name));
         }
         Err(self.err("unsupported statement"))
@@ -2139,7 +2419,7 @@ impl Parser {
         } else if self.eat_symbol("*") {
             "*".to_string()
         } else {
-            self.ident()?
+            self.qualified_ident()?
         };
         if is_grant {
             self.expect_kw("to")?;
@@ -2290,7 +2570,7 @@ impl Parser {
 
     fn parse_create_sequence(&mut self, replace: bool) -> Result<Statement> {
         let if_not_exists = self.parse_if_not_exists()?;
-        let name = self.ident()?;
+        let name = self.qualified_ident()?;
         let mut start = 1i64;
         let mut increment = 1i64;
         let mut min_value = None;
@@ -2410,7 +2690,7 @@ impl Parser {
             self.expect_kw("key")?;
             let cols = self.parse_ident_list()?;
             self.expect_kw("references")?;
-            let ref_table = self.ident()?;
+            let ref_table = self.qualified_ident()?;
             let ref_columns = if matches!(self.peek(), Token::Symbol("(")) {
                 self.parse_ident_list()?
             } else {
@@ -2440,7 +2720,11 @@ impl Parser {
 
     fn parse_create_table_temp(&mut self, temp: bool) -> Result<Statement> {
         let if_not_exists = self.parse_if_not_exists()?;
-        let name = self.ident()?;
+        let name = if temp {
+            self.ident()?
+        } else {
+            self.qualified_ident()?
+        };
         // CREATE TABLE t [(cols)] AS SELECT .. / CREATE TABLE t AS TABLE u
         let ctas_columns = if matches!(self.peek(), Token::Symbol("("))
             && self
@@ -2484,7 +2768,7 @@ impl Parser {
         if ctas_columns.is_some() || self.peek_kw("as") {
             self.expect_kw("as")?;
             let select = if self.eat_kw("table") {
-                let t = self.ident()?;
+                let t = self.qualified_ident()?;
                 SelectStmt {
                     ctes: Vec::new(),
                     unions: Vec::new(),
@@ -2522,7 +2806,7 @@ impl Parser {
         }
         if self.eat_kw("partition") {
             self.expect_kw("of")?;
-            let parent = self.ident()?;
+            let parent = self.qualified_ident()?;
             let mut from = None;
             let mut to = None;
             let mut values = Vec::new();
@@ -2711,7 +2995,7 @@ impl Parser {
             } else if self.eat_kw("default") {
                 spec.default = Some(self.parse_expr()?);
             } else if self.eat_kw("references") {
-                let table = self.ident()?;
+                let table = self.qualified_ident()?;
                 let column = if self.eat_symbol("(") {
                     let c = self.ident()?;
                     self.expect_symbol(")")?;
@@ -2954,6 +3238,22 @@ impl Parser {
             "email" => SqlType::Email,
             "phone" => SqlType::Phone,
             "geo" | "geo_point" | "geopoint" | "point" => SqlType::Geo,
+            "vector" | "embedding" => {
+                let dim = if self.eat_symbol("(") {
+                    let n = self.number_u32()?;
+                    self.expect_symbol(")")?;
+                    if n == 0 || n as usize > vazi_types::MAX_VECTOR_DIM {
+                        return Err(self.err(&format!(
+                            "VECTOR dimension must be 1..={}",
+                            vazi_types::MAX_VECTOR_DIM
+                        )));
+                    }
+                    Some(n)
+                } else {
+                    None
+                };
+                SqlType::Vector(dim)
+            }
             "binary" | "blob" | "bytea" => SqlType::Binary,
             other => return Err(self.err(&format!("unknown type {other}"))),
         })
@@ -2973,18 +3273,286 @@ impl Parser {
         }
     }
 
-    fn parse_create_index(&mut self, unique: bool) -> Result<Statement> {
-        let if_not_exists = self.parse_if_not_exists()?;
+    /// `(name TYPE, name TYPE)` argument list for FUNCTION/PROCEDURE.
+    /// Unnamed arguments get synthetic names arg1..argN. Defaults and
+    /// OUT/INOUT/VARIADIC modes error explicitly (not silently dropped).
+    fn parse_routine_args(&mut self) -> Result<Vec<(String, SqlType)>> {
+        self.expect_symbol("(")?;
+        let mut args = Vec::new();
+        if !matches!(self.peek(), Token::Symbol(")")) {
+            loop {
+                if self.peek_kw("out") || self.peek_kw("inout") || self.peek_kw("variadic") {
+                    return Err(self.err("OUT/INOUT/VARIADIC routine arguments are not supported"));
+                }
+                self.eat_kw("in");
+                // Named (ident type) vs unnamed (type): look ahead --
+                // if the next token starts a type and the one after is
+                // , or ), it is unnamed.
+                let save = self.pos;
+                let first = self.ident()?;
+                let named = !matches!(self.peek(), Token::Symbol(",") | Token::Symbol(")"))
+                    && !matches!(
+                        first.as_str(),
+                        "boolean"
+                            | "bool"
+                            | "smallint"
+                            | "int2"
+                            | "int"
+                            | "integer"
+                            | "int4"
+                            | "bigint"
+                            | "int8"
+                            | "ubigint"
+                            | "uint64"
+                            | "real"
+                            | "float4"
+                            | "float32"
+                            | "double"
+                            | "float8"
+                            | "float"
+                            | "decimal"
+                            | "numeric"
+                            | "text"
+                            | "varchar"
+                            | "char"
+                            | "character"
+                            | "uuid"
+                            | "json"
+                            | "jsonb"
+                            | "object"
+                            | "localdate"
+                            | "local_date"
+                            | "date"
+                            | "time"
+                            | "timestamptz"
+                            | "timestamp"
+                            | "datetime"
+                            | "interval"
+                            | "enum"
+                            | "array"
+                            | "length"
+                            | "weight"
+                            | "mass"
+                            | "temperature"
+                            | "duration"
+                            | "money"
+                            | "percentage"
+                            | "percent"
+                            | "email"
+                            | "phone"
+                            | "geo"
+                            | "geo_point"
+                            | "geopoint"
+                            | "point"
+                            | "vector"
+                            | "embedding"
+                            | "binary"
+                            | "blob"
+                            | "bytea"
+                    );
+                let (name, ty) = if named {
+                    let ty = self.parse_type()?;
+                    (first, ty)
+                } else {
+                    self.pos = save;
+                    let ty = self.parse_type()?;
+                    (format!("arg{}", args.len() + 1), ty)
+                };
+                if self.peek_kw("default") || matches!(self.peek(), Token::Symbol("=")) {
+                    return Err(self.err("routine argument defaults are not supported"));
+                }
+                if args
+                    .iter()
+                    .any(|(n, _): &(String, SqlType)| n.eq_ignore_ascii_case(&name))
+                {
+                    return Err(self.err(&format!("duplicate argument name {name}")));
+                }
+                args.push((name, ty));
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
+        }
+        self.expect_symbol(")")?;
+        Ok(args)
+    }
+
+    fn parse_create_policy(&mut self) -> Result<Statement> {
         let name = self.ident()?;
         self.expect_kw("on")?;
-        let table = self.ident()?;
+        let table = self.qualified_ident()?;
+        let mut command = "all".to_string();
+        let mut roles: Vec<String> = Vec::new();
+        let mut using = None;
+        let mut check = None;
+        loop {
+            if self.eat_kw("for") {
+                command = self.ident()?;
+                if !matches!(
+                    command.as_str(),
+                    "all" | "select" | "insert" | "update" | "delete"
+                ) {
+                    return Err(
+                        self.err("policy command must be ALL, SELECT, INSERT, UPDATE or DELETE")
+                    );
+                }
+            } else if self.eat_kw("to") {
+                loop {
+                    roles.push(self.ident()?);
+                    if !self.eat_symbol(",") {
+                        break;
+                    }
+                }
+            } else if self.eat_kw("using") {
+                self.expect_symbol("(")?;
+                using = Some(self.parse_expr()?);
+                self.expect_symbol(")")?;
+            } else if self.eat_kw("with") {
+                self.expect_kw("check")?;
+                self.expect_symbol("(")?;
+                check = Some(self.parse_expr()?);
+                self.expect_symbol(")")?;
+            } else if self.peek_kw("as") {
+                return Err(self.err(
+                    "AS PERMISSIVE/RESTRICTIVE policies are not supported (all policies are permissive, OR-combined)",
+                ));
+            } else {
+                break;
+            }
+        }
+        Ok(Statement::CreatePolicy {
+            name,
+            table,
+            command,
+            roles,
+            using,
+            check,
+        })
+    }
+
+    fn parse_create_function(&mut self, replace: bool) -> Result<Statement> {
+        let name = self.qualified_ident()?;
+        let args = self.parse_routine_args()?;
+        self.expect_kw("returns")?;
+        if self.peek_kw("table") || self.peek_kw("setof") || self.peek_kw("trigger") {
+            return Err(self.err(
+                "RETURNS TABLE/SETOF/TRIGGER functions are not supported (scalar SQL functions only)",
+            ));
+        }
+        let return_type = self.parse_type()?;
+        let mut body: Option<String> = None;
+        let mut volatility = "volatile".to_string();
+        loop {
+            if self.eat_kw("language") {
+                let lang = self.ident()?;
+                if lang != "sql" {
+                    return Err(self.err(&format!(
+                        "function language {lang} is not supported (LANGUAGE sql only)"
+                    )));
+                }
+            } else if self.eat_kw("immutable") {
+                volatility = "immutable".to_string();
+            } else if self.eat_kw("stable") {
+                volatility = "stable".to_string();
+            } else if self.eat_kw("volatile") {
+                volatility = "volatile".to_string();
+            } else if self.eat_kw("as") {
+                match self.next() {
+                    Token::Str(text) => body = Some(text),
+                    _ => {
+                        return Err(self
+                            .err("function body must be a string: AS $$ <expr> $$ or AS '<expr>'"))
+                    }
+                }
+            } else if self.peek_kw("security") || self.peek_kw("cost") || self.peek_kw("rows") {
+                return Err(self.err(
+                    "SECURITY DEFINER/INVOKER, COST and ROWS function options are not supported (functions always run as the caller)",
+                ));
+            } else {
+                break;
+            }
+        }
+        let body = body.ok_or_else(|| self.err("CREATE FUNCTION needs an AS $$ .. $$ body"))?;
+        Ok(Statement::CreateFunction {
+            name,
+            replace,
+            args,
+            return_type,
+            body,
+            volatility,
+        })
+    }
+
+    fn parse_create_procedure(&mut self, replace: bool) -> Result<Statement> {
+        let name = self.qualified_ident()?;
+        let args = self.parse_routine_args()?;
+        let mut body: Option<ProcedureBody> = None;
+        loop {
+            if self.eat_kw("language") {
+                let lang = self.ident()?;
+                if lang != "sql" {
+                    return Err(self.err(&format!(
+                        "procedure language {lang} is not supported (LANGUAGE sql only)"
+                    )));
+                }
+            } else if self.eat_kw("as") {
+                match self.next() {
+                    Token::Str(text) => {
+                        body = Some(ProcedureBody::SqlText(text));
+                    }
+                    _ => return Err(self.err(
+                        "procedure body must be a string: AS $$ stmt; .. $$ or BEGIN stmt; .. END",
+                    )),
+                }
+            } else if self.eat_kw("begin") {
+                let mut stmts = Vec::new();
+                loop {
+                    while self.eat_symbol(";") {}
+                    if self.eat_kw("end") {
+                        break;
+                    }
+                    if self.peek() == &Token::Eof {
+                        return Err(self.err("unterminated procedure body (expected END)"));
+                    }
+                    stmts.push(self.parse_statement()?);
+                    if !self.eat_symbol(";") && !self.peek_kw("end") {
+                        return Err(self.err("expected ; between procedure body statements"));
+                    }
+                }
+                if stmts.is_empty() {
+                    return Err(self.err("procedure body must contain at least one statement"));
+                }
+                body = Some(ProcedureBody::Statements(stmts));
+            } else {
+                break;
+            }
+        }
+        let body = body.ok_or_else(|| {
+            self.err("CREATE PROCEDURE needs an AS $$ .. $$ body or BEGIN .. END")
+        })?;
+        Ok(Statement::CreateProcedure {
+            name,
+            replace,
+            args,
+            body,
+        })
+    }
+
+    fn parse_create_index(&mut self, unique: bool) -> Result<Statement> {
+        let if_not_exists = self.parse_if_not_exists()?;
+        let name = self.qualified_ident()?;
+        self.expect_kw("on")?;
+        let table = self.qualified_ident()?;
+        let mut method = None;
+        let mut with_options: Vec<(String, String)> = Vec::new();
         if self.eat_kw("using") {
-            let method = self.ident()?;
-            if method != "btree" {
+            let m = self.ident()?;
+            if !matches!(m.as_str(), "btree" | "vector" | "hnsw" | "ivfflat") {
                 return Err(self.err(&format!(
-                    "index method {method} is not supported (btree only)"
+                    "index method {m} is not supported (btree, vector, hnsw, ivfflat)"
                 )));
             }
+            method = Some(m);
         }
         // Index elements: column names or one parenthesised expression.
         self.expect_symbol("(")?;
@@ -3003,6 +3571,26 @@ impl Parser {
                 }
             } else {
                 columns.push(self.ident()?);
+                // pgvector operator class: (embedding vector_cosine_ops)
+                if let Token::Ident(opclass) = self.peek().clone() {
+                    if opclass.starts_with("vector_") && opclass.ends_with("_ops") {
+                        self.next();
+                        let metric = match opclass.as_str() {
+                            "vector_cosine_ops" => "cosine",
+                            "vector_l2_ops" => "l2",
+                            "vector_ip_ops" => "inner_product",
+                            other => {
+                                return Err(self.err(&format!(
+                                    "unsupported vector operator class {other} (vector_cosine_ops, vector_l2_ops, vector_ip_ops)"
+                                )))
+                            }
+                        };
+                        with_options.push(("metric".to_string(), metric.to_string()));
+                        if method.is_none() {
+                            method = Some("vector".to_string());
+                        }
+                    }
+                }
                 // Index key ordering is not stored: ASC (the real order)
                 // is accepted, DESC / NULLS FIRST|LAST error explicitly
                 // instead of being silently ignored.
@@ -3033,6 +3621,22 @@ impl Parser {
         } else {
             None
         };
+        if self.eat_kw("with") {
+            self.expect_symbol("(")?;
+            loop {
+                let key = self.ident()?;
+                self.expect_symbol("=")?;
+                let value = match self.next() {
+                    Token::Str(v) | Token::Ident(v) | Token::Number(v) => v,
+                    _ => return Err(self.err("expected index WITH option value")),
+                };
+                with_options.push((key, value));
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
+            self.expect_symbol(")")?;
+        }
         Ok(Statement::CreateIndex {
             name,
             table,
@@ -3042,12 +3646,14 @@ impl Parser {
             predicate,
             expression,
             include,
+            method,
+            with_options,
         })
     }
 
     fn parse_insert(&mut self) -> Result<Statement> {
         self.expect_kw("into")?;
-        let table = self.ident()?;
+        let table = self.qualified_ident()?;
         let columns = if self.eat_symbol("(") {
             let mut cols = Vec::new();
             loop {
@@ -3200,7 +3806,7 @@ impl Parser {
             ));
         }
         self.expect_kw("on")?;
-        let table = self.ident()?;
+        let table = self.qualified_ident()?;
         // Default granularity is FOR EACH STATEMENT in Postgres, but
         // Vazi's historical default (no FOR EACH clause) is row-level;
         // that behaviour is preserved for compatibility and documented.
@@ -3310,10 +3916,12 @@ impl Parser {
                 self.err("subqueries in FROM are not supported; use a CTE (WITH t AS (...))")
             );
         }
-        let name = self.ident()?;
+        let name = self.qualified_ident()?;
         // Set-returning functions in FROM.
-        let func_args = if matches!(name.as_str(), "generate_series" | "unnest")
-            && matches!(self.peek(), Token::Symbol("("))
+        let func_args = if matches!(
+            name.as_str(),
+            "generate_series" | "unnest" | "graph_traverse" | "vector_search" | "time_buckets"
+        ) && matches!(self.peek(), Token::Symbol("("))
         {
             self.expect_symbol("(")?;
             let mut args = Vec::new();
@@ -3341,8 +3949,9 @@ impl Parser {
                 .get(self.pos + 1)
                 .map(|t| t == &Token::Ident("of".to_string()))
                 .unwrap_or(false);
+        let bare_alias = name.rsplit('.').next().unwrap_or(&name).to_string();
         let alias = if as_of_ahead {
-            name.clone()
+            bare_alias.clone()
         } else if self.eat_kw("as") {
             self.ident()?
         } else if let Token::Ident(s) = self.peek().clone() {
@@ -3373,13 +3982,13 @@ impl Parser {
                 "window",
             ];
             if KEYWORDS.contains(&s.as_str()) {
-                name.clone()
+                bare_alias.clone()
             } else {
                 self.next();
                 s
             }
         } else {
-            name.clone()
+            bare_alias.clone()
         };
         // Column alias list: FROM generate_series(1,5) AS t(x), also
         // allowed for plain tables (renames output columns positionally
@@ -3387,8 +3996,9 @@ impl Parser {
         let mut column_aliases = Vec::new();
         if matches!(self.peek(), Token::Symbol("(")) {
             if func_args.is_none() {
-                return Err(self
-                    .err("column alias lists are only supported for FROM generate_series/unnest"));
+                return Err(self.err(
+                    "column alias lists are only supported for set-returning functions in FROM",
+                ));
             }
             column_aliases = self.parse_ident_list()?;
         }
@@ -4508,7 +5118,7 @@ impl Parser {
                         ty,
                     })
                 }
-                "interval" | "date" | "timestamp" | "timestamptz" | "localdate"
+                "interval" | "date" | "timestamp" | "timestamptz" | "localdate" | "vector"
                     if matches!(self.peek(), Token::Str(_)) =>
                 {
                     let text = match self.next() {
@@ -4519,6 +5129,7 @@ impl Parser {
                         "interval" => Value::Interval(Interval::parse(&text)?),
                         "date" | "localdate" => Value::Date(crate::value::parse_date(&text)?),
                         "timestamp" => Value::Timestamp(crate::value::parse_timestamp(&text)?),
+                        "vector" => vazi_types::Vector::parse(&text)?.to_value(),
                         _ => Value::Timestamptz(crate::value::parse_timestamptz(&text)?),
                     }))
                 }
@@ -4558,18 +5169,18 @@ impl Parser {
                 }
                 _ => {
                     // Schema-qualified function: pg_catalog.count(..)
+                    // (built-in) or app.my_func(..) (user-defined).
                     let mut name = name;
                     if self.peek() == &Token::Symbol(".")
                         && matches!(self.tokens.get(self.pos + 2), Some(Token::Symbol("(")))
                     {
                         self.next(); // .
                         let func = self.ident()?;
-                        if name != "pg_catalog" {
-                            return Err(self.err(&format!(
-                                "schema-qualified function {name}.{func} is not supported"
-                            )));
-                        }
-                        name = func;
+                        name = if name == "pg_catalog" {
+                            func
+                        } else {
+                            format!("{name}.{func}")
+                        };
                     }
                     if self.eat_symbol("(") {
                         // Special SQL syntax forms.

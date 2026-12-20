@@ -59,7 +59,7 @@ Updated 2026-12-19, after Phases 0–13 + Phase A engine-depth + Phase B securit
   survives WAL-replay reopen, proven by an explicit ignored test
   (32 MiB variant in the regular suite); larger rejected with
   RecordTooLarge, never truncated. Values are materialised in RAM
-  (no streaming blob API) and MVCC versions are RAM-resident —
+  (streaming blob API added in the Advanced Evolution wave; see below) and MVCC versions are RAM-resident —
   honest limits in docs/MEDIA_STORAGE.md
 - ✅ Vacuum/compaction (Phase A): generation-based two-pass compaction,
   free-page reuse (lowest free page first), trailing truncation; SQL
@@ -925,7 +925,7 @@ now fixed.
   measured benchmarks) — docs/PARALLEL_QUERY.md
 - 🟡 Raft-style consensus HA (election, log replication, failover tested
   in-process + 3 real processes; fixed membership, no snapshots/compaction,
-  no auth/TLS on consensus wire, not wired into vazi-server writes) —
+  historical note superseded by the Advanced Evolution wave below) —
   docs/CONSENSUS_HA.md
 - ✅ Schema Compatibility Fabric / Verified Evolution Gate / Evolution
   Coordinator (CLI + REST, acceptance-tested) — docs/EVOLUTION_FABRIC.md
@@ -956,9 +956,63 @@ now fixed.
 - ✅ mTLS, key rotation, continuous WAL archiving, data-dir flock,
   lease persistence — docs/OPERATIONS.md, docs/SECURITY_GUIDE.md
 - ✅ Raft snapshots/compaction, AEAD wire auth, membership changes,
-  atomic batches; 🟡 still not wired into vazi-server writes —
+  atomic batches; wired into vazi-server writes in the Advanced
+  Evolution wave below —
   docs/CONSENSUS_HA.md
 - Tests: 309 Rust + 16 TS SDK + 14 Python SDK + 21 TS integrations +
   7 Prisma adapter + 143 ODBC checks, all green locally 2026-12-20.
   Python integrations need packages not installed locally (CI green
   in first run); PHP/Swift/Dart/Docker/Kotlin/JDBC/ADO.NET await CI.
+
+
+## Advanced Engineering Evolution wave (2026-12-20) ✅/🟡
+
+- ✅ `vazi-server` opt-in consensus mode: VZP/HTTP/PG-wire write routing,
+  follower forwarding, quorum-barrier reads/read-your-writes, explicit
+  transactions buffered and committed as atomic Raft batches, actor and
+  grant checks before proposal and at apply, deterministic-write and
+  volatile-function rejection, leader kill/failover, minority cannot
+  commit or serve stale reads, wiped-node snapshot rejoin, and
+  multi-process leader-kill/restart tests — docs/CONSENSUS_HA.md.
+- 🟡 Consensus limits remain explicit: local-node proof only, no real
+  multi-device/multi-region deployment proof, users/tokens/audit are
+  node-local, streaming blobs are node-local and refused for mutation
+  in consensus mode, and some session-local/evolution endpoints are
+  rejected clearly instead of silently diverging.
+- ✅ Streaming blobs: chunked upload sessions, sequential bounded chunks,
+  idempotent latest-chunk retry, commit/abort, TTL cleanup, CRC-32 per
+  chunk and whole blob, metadata/list/range/chunk download, role/owner
+  checks, Rust reader/writer/iterator, TypeScript async upload/download,
+  Python file-like/iterable upload and generator/reader download.
+  Heavy 128 MiB round-trip passed without materialising the blob in
+  the test; per-request memory is bounded by chunk size — 
+  docs/MEDIA_STORAGE.md.
+- ✅ Multi-model/security SQL in the same catalog/storage/transaction
+  system: `VECTOR(n)`/`EMBEDDING(n)`, exact cosine/L2/inner-product
+  search, persisted vector-index metadata/centroids (no silent
+  approximate pruning), graph BFS traversal over edge tables,
+  time-series `time_bucket`/`date_bin`/`time_buckets`/`first_by`/
+  `last_by`, document/JSON operations, row-level security policies
+  enforced for non-admin identity sessions, SQL schemas/namespaces and
+  `search_path`, SQL-bodied functions/procedures with volatility and
+  caller-rights limits, stats and bounded parsed-statement-cache visibility (`SHOW plan_cache`; parse cache only, not a plan/result cache). Old catalogs
+  without the new fields remain readable via serde defaults.
+- ✅ Adaptive advisor: deterministic workload analysis recommends
+  indexes, shard keys and hot/warm/cold tiers with EN/AR reasons.
+  Advisory only; nothing is applied automatically and no external AI
+  is required.
+- 🟡 Privacy Twin composition accounting expanded (basic composition,
+  advanced-composition formula, zCDP-style rho accounting) with leakage
+  reporting. This is accounting only and does **not** make the twin
+  formally differentially private.
+- ✅ Benchmark/soak/fault hardening rerun on release binaries from this
+  tree: matched SQLite comparison (SQLite faster on every workload in
+  the embedded-vs-server setup; full asymmetry labelled), 30 s
+  concurrent soak PASS with exact COUNT/SUM and SIGKILL durability,
+  26/26 fault-injection cases PASS. PostgreSQL/MySQL/TiDB/Cassandra/
+  ClickHouse were unavailable on the VM and were not benchmarked —
+  docs/BENCHMARKING.md, benchmarks/COMPARE_RESULTS.md,
+  benchmarks/SOAK_RESULTS.md, benchmarks/FAULT_RESULTS.md.
+- ✅ Integration tests: 353 Rust tests passed, 2 ignored in the normal
+  workspace run; TypeScript SDK 21/21; Python SDK 20/20; clippy clean;
+  heavy 128 MiB streaming-blob test passed when run explicitly.

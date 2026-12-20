@@ -58,6 +58,51 @@ permissions.
 Practical pattern: one least-privilege app user per application,
 granted only the tables/columns it needs; admin only for operators.
 
+## 2b. Row-level security
+
+Table/column grants decide *whether* a user may touch a table;
+row-level security (RLS) decides *which rows* they see and write:
+
+```sql
+CREATE POLICY own_notes ON notes
+  USING (owner = current_user())
+  WITH CHECK (owner = current_user());
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+```
+
+Semantics that matter for hardening:
+
+- RLS applies to **non-admin identity sessions** (the authenticated
+  users behind VZP/REST/PG-wire tokens). Admin sessions and embedded
+  sessions without an identity bypass RLS, exactly like grants.
+  There is **no `FORCE ROW LEVEL SECURITY`** — it is rejected
+  explicitly rather than silently ignored. Protect the data
+  directory and admin tokens accordingly; RLS is not a barrier
+  against someone with local/embedded access.
+- Enabled RLS with no policy applicable to the user/command is
+  **default-deny** (no rows visible, writes rejected). Permissive
+  policies OR-combine; restrictive policies are not supported.
+  Creating a policy does not enable RLS — both steps are required.
+- Enforcement covers SELECT/UPDATE/DELETE scans, INSERT/UPDATE
+  `WITH CHECK`, views (invoker-rights: the caller's policies apply,
+  unlike grant owner-rights), partitioned tables (parent policy
+  covers children), `graph_traverse`/`vector_search` table reads,
+  and `ON CONFLICT` (an invisible conflicting row errors instead of
+  leaking its existence). `TRUNCATE` on an RLS table is denied for
+  non-admin identities because it would bypass policies. `COPY`
+  remains admin-only for identity sessions.
+- Stored functions/procedures run with **caller rights** — grants
+  and RLS apply as the calling user; there is no `SECURITY DEFINER`
+  escape hatch. Policy, schema, function and procedure DDL requires
+  the admin role for identity sessions.
+- Known leak surfaces (same class as PostgreSQL): unique-index and
+  foreign-key violations can reveal that *some* row with a key
+  exists, and error timing/counts are not masked. Policy expressions
+  cannot contain subqueries/aggregates/volatile functions, so they
+  cannot be turned into covert channels that way.
+- Pinning an old schema revision does not bypass RLS: policies are
+  catalog-level and apply to old-revision sessions too.
+
 ## 3. TLS for every wire
 
 TLS (rustls, TLS 1.2+1.3) covers VZP/1, HTTP REST, WebSocket and

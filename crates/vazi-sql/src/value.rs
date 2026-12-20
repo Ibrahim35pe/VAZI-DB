@@ -677,6 +677,27 @@ pub fn coerce(v: Value, col: &ColumnDef) -> Result<Value> {
             Value::Text(s) => Value::Timestamptz(parse_timestamptz(s)?),
             _ => return Err(type_err(col, &v)),
         },
+        SqlType::Vector(dim) => {
+            let vector = vazi_types::Vector::from_value(&v).map_err(|e| {
+                VaziError::new(
+                    e.code,
+                    format!("column {} of type {}: {}", col.name, col.ty.display(), e.message),
+                )
+            })?;
+            if let Some(expected) = dim {
+                if vector.dim() != *expected as usize {
+                    return Err(VaziError::new(
+                        ErrorCode::TypeMismatch,
+                        format!(
+                            "vector dimension {} does not match column {} of type VECTOR({expected})",
+                            vector.dim(),
+                            col.name
+                        ),
+                    ));
+                }
+            }
+            vector.to_value()
+        }
         SqlType::Length(unit) => Value::Length(coerce_quantity(&v, col, unit, "length")?),
         SqlType::Weight(unit) => Value::Weight(coerce_quantity(&v, col, unit, "weight")?),
         SqlType::Temperature(unit) => {
