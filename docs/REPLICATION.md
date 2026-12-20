@@ -1,6 +1,9 @@
 # Vazi DB — Replication: async WAL shipping + manual failover
 
-Status: **tooling, not engine replication.** `tools/replication/vazi-replicate.py`
+Status: **tooling, not engine replication.** For the in-server
+leader–follower replication mode (sync/async standbys, registry, mTLS,
+promotion/fencing), see [DISTRIBUTED_REPLICATION.md](DISTRIBUTED_REPLICATION.md);
+this document describes the older WAL-shipping tool, which remains available. `tools/replication/vazi-replicate.py`
 builds a single-VM (or shared-filesystem) asynchronous standby out of
 existing, supported surfaces only — full/hot backup, incremental WAL
 segments, restore, and WAL replay on open. No engine code was changed

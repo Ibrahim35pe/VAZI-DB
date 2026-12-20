@@ -38,7 +38,7 @@ pub mod rest;
 pub mod tls;
 pub mod ws;
 pub use blob::{BlobChunks, BlobMeta, BlobReader, BlobUploadOptions, BlobWriter};
-pub use pool::{Pool, PoolOptions, PooledClient};
+pub use pool::{Pool, PoolMetrics, PoolOptions, PooledClient};
 pub use rest::{next_revision_from_schemas, ChangeEvent, Json, RestClient};
 pub use ws::ChangeFeedClient;
 

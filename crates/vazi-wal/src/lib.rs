@@ -3,7 +3,18 @@
 //! Frame format: `[payload_len u32][crc32 u32][payload]`
 //! Payload: `[lsn u64][txn u64][kind u8][body...]`
 //! Kinds: 1=Begin, 2=Put(record_id u64 + encoded record), 3=Delete(record_id),
-//! 4=Commit, 5=Abort, 6=Checkpoint(checkpoint_lsn u64).
+//! 4=Commit, 5=Abort, 6=Checkpoint(checkpoint_lsn u64),
+//! 7=CompressedPut(record_id u64 + original_len u32 + original_crc32 u32 +
+//! LZ77-compressed encoded record, see [`codec`]).
+//!
+//! WAL write reduction: Put payloads of at least 256 bytes are stored
+//! compressed (kind 7) whenever compression actually shrinks them;
+//! incompressible payloads stay kind 2, so the WAL never grows from
+//! compression. Compression happens on the plaintext before optional
+//! AEAD sealing. Old WAL files (kinds 1-6 only) replay unchanged; a
+//! kind-7 frame needs this version or newer to replay. Disable with
+//! [`WalWriter::set_compression_enabled`] (storage exposes it as
+//! `DatabaseConfig::wal_compression` / `VAZI_WAL_COMPRESSION=off`).
 //!
 //! Phase B encryption at rest (opt-in): when a key is supplied the file
 //! starts with a 16-byte `EVORA-ENC-WAL1` header (legacy magic, kept for compatibility) and every frame payload
@@ -18,6 +29,8 @@
 //! transactions before that point are returned in LSN order, uncommitted
 //! operations are discarded by the caller using the commit set.
 
+pub mod codec;
+
 use vazi_core::{crc32, ErrorCode, Lsn, RecordId, Result, TxnId, VaziError, MAX_WAL_FRAME_BYTES};
 use vazi_crypto::AeadKey;
 
@@ -28,6 +41,49 @@ fn wal_aad(offset: u64) -> Vec<u8> {
     let mut aad = b"evora-wal-frame:".to_vec();
     aad.extend_from_slice(&offset.to_le_bytes());
     aad
+}
+
+/// True if `e` is an out-of-space condition: ENOSPC (disk full),
+/// EFBIG (file-size limit, e.g. RLIMIT_FSIZE / quota-style caps) or
+/// EDQUOT on Unix; ERROR_DISK_FULL / ERROR_HANDLE_DISK_FULL on
+/// Windows. `ErrorKind::StorageFull` covers the same ground where
+/// the platform maps it.
+pub fn is_disk_full(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::StorageFull {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(e.raw_os_error(), Some(28) | Some(27) | Some(122))
+    }
+    #[cfg(windows)]
+    {
+        matches!(e.raw_os_error(), Some(112) | Some(39))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+/// Map an I/O error to a clean client-facing error. Out-of-space
+/// failures say so plainly ("disk full: ...") instead of leaking a
+/// bare OS error, and keep the original OS message (including
+/// "os error 27/28") for operators. Callers must have rolled the
+/// partial write back before using this: the message promises no
+/// partial frame/page was left behind and prior commits are intact.
+pub fn io_context(context: &str, e: std::io::Error) -> VaziError {
+    if is_disk_full(&e) {
+        VaziError::new(
+            ErrorCode::Io,
+            format!(
+                "disk full: {context} failed: {e}; the partial write was rolled back, \
+                 prior commits are intact, and the operation can be retried after space is freed"
+            ),
+        )
+    } else {
+        VaziError::new(ErrorCode::Io, format!("{context} failed: {e}"))
+    }
 }
 
 /// True if the file at `path` starts with the encrypted-WAL header.
@@ -126,6 +182,39 @@ fn decode_payload(p: &[u8]) -> Result<WalEntry> {
             WalOp::Delete {
                 record_id: RecordId(u64::from_le_bytes(p[17..25].try_into().unwrap())),
             }
+        }
+        7 => {
+            // CompressedPut: record_id + original_len + original_crc32
+            // + LZ77 bytes of the encoded record.
+            if p.len() < 33 {
+                return Err(VaziError::new(
+                    vazi_core::ErrorCode::WalCorrupt,
+                    "wal compressed put too short",
+                ));
+            }
+            let record_id = RecordId(u64::from_le_bytes(p[17..25].try_into().unwrap()));
+            let original_len = u32::from_le_bytes(p[25..29].try_into().unwrap()) as usize;
+            let original_crc = u32::from_le_bytes(p[29..33].try_into().unwrap());
+            if original_len > MAX_WAL_FRAME_BYTES {
+                return Err(VaziError::new(
+                    vazi_core::ErrorCode::WalCorrupt,
+                    "wal compressed put original length exceeds frame limit",
+                ));
+            }
+            let encoded = codec::decompress(&p[33..], original_len).map_err(|e| {
+                VaziError::new(
+                    vazi_core::ErrorCode::WalCorrupt,
+                    format!("wal compressed put does not decode: {}", e.message),
+                )
+            })?;
+            if crc32(&encoded) != original_crc {
+                return Err(VaziError::new(
+                    vazi_core::ErrorCode::WalCorrupt,
+                    "wal compressed put CRC mismatch after decompression",
+                ));
+            }
+            let record = decode_record(&encoded)?;
+            WalOp::Put { record_id, record }
         }
         4 => WalOp::Commit,
         5 => WalOp::Abort,
@@ -372,6 +461,32 @@ pub fn snapshot_range(data: &[u8], key: Option<&AeadKey>) -> Result<Option<WalSn
     })
 }
 
+/// Observable WAL write-reduction counters for one writer session
+/// (reset on open; they describe this process's appends, not the
+/// whole file history).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WalStats {
+    /// Frames appended through this writer.
+    pub frames_written: u64,
+    /// Frames stored compressed (kind 7).
+    pub compressed_frames: u64,
+    /// Bytes actually written to the file, frame headers included
+    /// (for encrypted WALs this is the sealed size).
+    pub bytes_written: u64,
+    /// Payload bytes that would have been written without
+    /// compression (frame headers excluded, pre-sealing).
+    pub logical_payload_bytes: u64,
+    /// `logical - stored` payload bytes saved by compression.
+    pub bytes_saved_by_compression: u64,
+    /// fsyncs issued through this writer (commit syncs, checkpoint
+    /// truncate, encrypted-header creation).
+    pub syncs: u64,
+}
+
+/// Minimum Put payload size considered for compression; below this
+/// the token overhead and CPU are not worth it.
+const COMPRESS_MIN_PAYLOAD: usize = 256;
+
 /// Sequential WAL appender. `append` buffers in the OS; `sync` fsyncs.
 /// Commit path must call `sync` before acknowledging the transaction.
 pub struct WalWriter {
@@ -381,6 +496,14 @@ pub struct WalWriter {
     key: Option<AeadKey>,
     /// Byte offset of the next frame (AAD binding for encrypted frames).
     offset: u64,
+    compression_enabled: bool,
+    stats: WalStats,
+    /// Test-only fault injection: after this many more bytes are
+    /// written, frame writes fail with ENOSPC mid-write (a partial
+    /// write, like RLIMIT_FSIZE / a full disk), so tests can prove
+    /// the rollback path without process-wide rlimits.
+    #[cfg(test)]
+    write_budget: Option<u64>,
 }
 
 impl WalWriter {
@@ -404,14 +527,25 @@ impl WalWriter {
             .open(path)?;
         let file_len = file.metadata()?.len();
         if file_len > valid_len {
-            file.set_len(valid_len)?;
+            // Torn tail from a crash / disk-full partial append:
+            // replay already proved the prefix up to valid_len.
+            file.set_len(valid_len)
+                .map_err(|e| io_context("truncating torn WAL tail", e))?;
         }
         let mut offset = valid_len;
         if key.is_some() && offset == 0 {
-            // Fresh encrypted WAL: write the header first.
-            file.seek(SeekFrom::Start(0))?;
-            file.write_all(ENC_WAL_HEADER)?;
-            file.sync_all()?;
+            // Fresh encrypted WAL: write the header first. A partial
+            // header write (disk full) is rolled back to empty so a
+            // retry after freeing space starts clean.
+            let write_header = |file: &mut File| -> std::io::Result<()> {
+                file.seek(SeekFrom::Start(0))?;
+                file.write_all(ENC_WAL_HEADER)?;
+                file.sync_all()
+            };
+            if let Err(e) = write_header(&mut file) {
+                let _ = file.set_len(0);
+                return Err(io_context("writing encrypted WAL header", e));
+            }
             offset = ENC_WAL_HEADER.len() as u64;
         }
         file.seek(SeekFrom::Start(offset))?;
@@ -421,6 +555,10 @@ impl WalWriter {
             next_lsn: max_lsn_seen + 1,
             key,
             offset,
+            compression_enabled: true,
+            stats: WalStats::default(),
+            #[cfg(test)]
+            write_budget: None,
         })
     }
 
@@ -449,8 +587,48 @@ impl WalWriter {
         self.append_payload(payload)
     }
 
+    /// Enable/disable Put-frame compression (default on). Turning it
+    /// off restores the exact pre-compression frame format.
+    pub fn set_compression_enabled(&mut self, enabled: bool) {
+        self.compression_enabled = enabled;
+    }
+    pub fn compression_enabled(&self) -> bool {
+        self.compression_enabled
+    }
+    pub fn stats(&self) -> WalStats {
+        self.stats
+    }
+
     fn append_payload(&mut self, payload: Vec<u8>) -> Result<Lsn> {
         let lsn = Lsn(self.next_lsn);
+        let logical_len = payload.len() as u64;
+        // Compress large Put payloads (kind 2 -> kind 7) when it
+        // actually shrinks them; never grow the WAL. Stats are only
+        // counted once the frame is durably appended below, so a
+        // rolled-back frame never inflates them.
+        let mut compressed_saved: u64 = 0;
+        let payload = if self.compression_enabled
+            && payload.len() >= COMPRESS_MIN_PAYLOAD
+            && payload.get(16) == Some(&2)
+        {
+            let body = &payload[25..];
+            let compressed = codec::compress(body);
+            if compressed.len() + 8 < body.len() {
+                compressed_saved = (body.len() - compressed.len() - 8) as u64;
+                let mut out = Vec::with_capacity(33 + compressed.len());
+                out.extend_from_slice(&payload[..16]); // lsn + txn
+                out.push(7);
+                out.extend_from_slice(&payload[17..25]); // record_id
+                out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                out.extend_from_slice(&crc32(body).to_le_bytes());
+                out.extend_from_slice(&compressed);
+                out
+            } else {
+                payload
+            }
+        } else {
+            payload
+        };
         let payload = match &self.key {
             Some(key) => vazi_crypto::seal(key, &wal_aad(self.offset), &payload)?,
             None => payload,
@@ -465,19 +643,67 @@ impl WalWriter {
                 ),
             ));
         }
-        // Header and payload written in parts: no second whole-frame
-        // copy of a large media record.
-        self.file.write_all(&(payload.len() as u32).to_le_bytes())?;
-        self.file.write_all(&crc32(&payload).to_le_bytes())?;
-        self.file.write_all(&payload)?;
+        // All-or-nothing frame append: header and payload are
+        // written in parts (no second whole-frame copy of a large
+        // media record), but if any part fails part-way — disk full
+        // / file-size limit mid-frame — the file is truncated back
+        // to the last good offset and repositioned there. Without
+        // the rollback the torn bytes would sit mid-file and every
+        // later frame in this process would be unreachable by
+        // replay (which stops at the first torn frame), silently
+        // losing later commits. LSN/offset/stats advance only on
+        // success, so the caller can retry the same append after
+        // space is freed.
+        let frame_start = self.offset;
+        let write_frame = |writer: &mut Self| -> std::io::Result<()> {
+            writer.file.seek(SeekFrom::Start(frame_start))?;
+            writer.write_part(&(payload.len() as u32).to_le_bytes())?;
+            writer.write_part(&crc32(&payload).to_le_bytes())?;
+            writer.write_part(&payload)
+        };
+        if let Err(e) = write_frame(self) {
+            // Best-effort rollback; shrinking a file cannot itself
+            // hit the space limit that caused the failure.
+            let _ = self.file.set_len(frame_start);
+            let _ = self.file.seek(SeekFrom::Start(frame_start));
+            return Err(io_context("appending WAL frame", e));
+        }
         self.offset += 8 + payload.len() as u64;
+        self.stats.logical_payload_bytes += logical_len;
+        if compressed_saved > 0 {
+            self.stats.compressed_frames += 1;
+            self.stats.bytes_saved_by_compression += compressed_saved;
+        }
+        self.stats.frames_written += 1;
+        self.stats.bytes_written += 8 + payload.len() as u64;
         self.next_lsn += 1;
         Ok(lsn)
     }
 
+    /// One part of a frame write (see `write_budget` fault injection).
+    fn write_part(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(budget) = self.write_budget {
+            if (bytes.len() as u64) > budget {
+                // Write the prefix that fits, then fail like a full
+                // disk: a genuinely partial write on disk.
+                if budget > 0 {
+                    self.file.write_all(&bytes[..budget as usize])?;
+                }
+                self.write_budget = Some(0);
+                return Err(std::io::Error::from_raw_os_error(28)); // ENOSPC
+            }
+            self.write_budget = Some(budget - bytes.len() as u64);
+        }
+        self.file.write_all(bytes)
+    }
+
     pub fn sync(&mut self) -> Result<()> {
         vazi_core::fault_point("before_wal_fsync");
-        self.file.sync_all()?;
+        self.file
+            .sync_all()
+            .map_err(|e| io_context("syncing WAL", e))?;
+        self.stats.syncs += 1;
         vazi_core::fault_point("after_wal_fsync");
         Ok(())
     }
@@ -495,10 +721,15 @@ impl WalWriter {
         } else {
             0
         };
-        self.file.set_len(keep)?;
+        self.file
+            .set_len(keep)
+            .map_err(|e| io_context("truncating WAL at checkpoint", e))?;
         self.file.seek(SeekFrom::Start(keep))?;
         self.offset = keep;
-        self.file.sync_all()?;
+        self.file
+            .sync_all()
+            .map_err(|e| io_context("syncing WAL after checkpoint truncate", e))?;
+        self.stats.syncs += 1;
         Ok(())
     }
 
@@ -662,6 +893,87 @@ mod tests {
     }
 
     #[test]
+    fn compressed_put_frames_shrink_wal_and_replay_exactly() {
+        // Compressible records: repeated text payload.
+        let make_record = |i: i64| {
+            Record::new().set(FieldId(1), Value::Int64(i)).set(
+                FieldId(2),
+                Value::Text(format!(
+                    "status=active city=cairo note={} {}",
+                    "repeated payload text ".repeat(20),
+                    i
+                )),
+            )
+        };
+        let write_all = |name: &str, compression: bool| -> (PathBuf, WalStats) {
+            let path = temp_wal(name);
+            let _ = std::fs::remove_file(&path);
+            let mut w = WalWriter::open(&path, 0, 0).unwrap();
+            w.set_compression_enabled(compression);
+            for i in 0..200i64 {
+                let txn = TxnId((i + 1) as u64);
+                w.append(txn, &WalOp::Begin).unwrap();
+                w.append(
+                    txn,
+                    &WalOp::Put {
+                        record_id: RecordId((i + 1) as u64),
+                        record: make_record(i),
+                    },
+                )
+                .unwrap();
+                w.append(txn, &WalOp::Commit).unwrap();
+                w.sync().unwrap();
+            }
+            let stats = w.stats();
+            drop(w);
+            (path, stats)
+        };
+        let (raw_path, raw) = write_all("compress-off", false);
+        let (zip_path, zip) = write_all("compress-on", true);
+        let raw_len = std::fs::metadata(&raw_path).unwrap().len();
+        let zip_len = std::fs::metadata(&zip_path).unwrap().len();
+        eprintln!(
+            "WAL compression: raw {raw_len} bytes vs compressed {zip_len} bytes              ({} compressed frames, {} bytes saved, {} syncs each)",
+            zip.compressed_frames, zip.bytes_saved_by_compression, zip.syncs
+        );
+        assert_eq!(raw.compressed_frames, 0);
+        assert_eq!(zip.compressed_frames, 200);
+        assert!(zip_len * 2 < raw_len, "raw {raw_len} zip {zip_len}");
+        assert_eq!(raw.syncs, 200);
+        assert_eq!(zip.syncs, 200);
+        assert_eq!(zip.bytes_written, zip_len);
+        // Replay is exact: same committed records either way.
+        let r_raw = replay(&raw_path).unwrap();
+        let r_zip = replay(&zip_path).unwrap();
+        assert!(!r_zip.torn_tail);
+        assert_eq!(r_raw.entries, r_zip.entries);
+        assert_eq!(r_zip.committed_ops().len(), 200);
+    }
+
+    #[test]
+    fn incompressible_put_stays_uncompressed() {
+        let path = temp_wal("incompressible");
+        let _ = std::fs::remove_file(&path);
+        let mut rng = codec::XorShift64::new(99);
+        let blob: Vec<u8> = (0..4096).map(|_| (rng.next_u64() >> 24) as u8).collect();
+        let mut w = WalWriter::open(&path, 0, 0).unwrap();
+        w.append(
+            TxnId(1),
+            &WalOp::Put {
+                record_id: RecordId(1),
+                record: Record::new().set(FieldId(1), Value::Binary(blob)),
+            },
+        )
+        .unwrap();
+        w.append(TxnId(1), &WalOp::Commit).unwrap();
+        w.sync().unwrap();
+        assert_eq!(w.stats().compressed_frames, 0);
+        assert_eq!(w.stats().bytes_saved_by_compression, 0);
+        drop(w);
+        assert_eq!(replay(&path).unwrap().committed_ops().len(), 1);
+    }
+
+    #[test]
     fn snapshot_range_excludes_partial_and_torn_tail() {
         let path = temp_wal("snapshot");
         let _ = std::fs::remove_file(&path);
@@ -693,5 +1005,74 @@ mod tests {
             snapshot_range(ENC_WAL_HEADER, None).unwrap_err().code,
             ErrorCode::AuthenticationFailed
         );
+    }
+
+    #[test]
+    fn disk_full_mid_frame_rolls_back_and_retry_succeeds() {
+        // Fault-injected partial write: the Put frame is torn
+        // mid-payload by ENOSPC. The append must fail with a clean
+        // disk-full error, leave the file at the last good offset
+        // (no torn bytes mid-file), and a retry after "space is
+        // freed" must land at that offset so replay sees every
+        // frame — the pre-fix behaviour left torn bytes that made
+        // all later frames unreachable.
+        let path = temp_wal("diskfull");
+        let _ = std::fs::remove_file(&path);
+        let mut w = WalWriter::open(&path, 0, 0).unwrap();
+        w.append(TxnId(1), &WalOp::Begin).unwrap();
+        w.append(
+            TxnId(1),
+            &WalOp::Put {
+                record_id: RecordId(1),
+                record: rec(10),
+            },
+        )
+        .unwrap();
+        w.append(TxnId(1), &WalOp::Commit).unwrap();
+        w.sync().unwrap();
+        let good_len = std::fs::metadata(&path).unwrap().len();
+
+        w.write_budget = Some(10); // header + 2 payload bytes, then ENOSPC
+        let err = w
+            .append(
+                TxnId(2),
+                &WalOp::Put {
+                    record_id: RecordId(2),
+                    record: Record::new().set(FieldId(1), Value::Text("x".repeat(500))),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Io);
+        assert!(
+            err.message.contains("disk full"),
+            "clean disk-full error, got: {}",
+            err.message
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            good_len,
+            "partial frame must be truncated back to the last good offset"
+        );
+        assert_eq!(w.current_lsn(), 3, "failed append must not consume an LSN");
+
+        // Space freed: the same append now succeeds in place.
+        w.write_budget = None;
+        w.append(TxnId(2), &WalOp::Begin).unwrap();
+        w.append(
+            TxnId(2),
+            &WalOp::Put {
+                record_id: RecordId(2),
+                record: rec(20),
+            },
+        )
+        .unwrap();
+        w.append(TxnId(2), &WalOp::Commit).unwrap();
+        w.sync().unwrap();
+        drop(w);
+
+        let r = replay(&path).unwrap();
+        assert!(!r.torn_tail, "no torn bytes may remain mid-file");
+        assert_eq!(r.committed_ops().len(), 2, "both commits replay");
+        assert_eq!(r.max_record_id, 2);
     }
 }

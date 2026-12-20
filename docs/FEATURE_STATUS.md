@@ -1016,3 +1016,53 @@ now fixed.
 - ✅ Integration tests: 353 Rust tests passed, 2 ignored in the normal
   workspace run; TypeScript SDK 21/21; Python SDK 20/20; clippy clean;
   heavy 128 MiB streaming-blob test passed when run explicitly.
+
+## Advanced Evolution wave 2 (2026-12-20) — additions only
+- ✅ Sharding (`crates/vazi-cluster`): consistent-hash ring, shard map
+  epochs + fencing, RF config, online rebalance with dual-write window
+  (zero lost writes tested incl. concurrent writers), node add/remove
+  online, replica promotion on failure, anti-entropy recovery. Local/
+  in-process proof; key→bytes records, not SQL-table sharding yet —
+  docs/SHARDING_MULTI_DB_POOLING.md.
+- ✅ Distributed replication first-class: leader–follower, sync ack only
+  after standby confirms apply, async read replicas with measured lag,
+  standby registry (identity + per-database permissions; unregistered
+  rejected, no data), TLS/mTLS inter-server, manual promotion with
+  epoch fencing + rejoin catch-up, replication audit category.
+  Loopback proof, not multi-host — docs/DISTRIBUTED_REPLICATION.md.
+- ✅ Multi-database server: CREATE/DROP DATABASE, per-DB isolation and
+  access grants, VZP/HTTP selection; PG-wire + consensus primary-only.
+- ✅ Rust SDK pool: min-idle, idle/lifetime eviction, health check,
+  metrics.
+- ✅ Query engine: cost-based optimizer (ANALYZE stats, MCV/range
+  selectivity, join reorder), vectorized scan/filter/aggregate,
+  parallel hash joins, plan cache with catalog-version invalidation —
+  docs/QUERY_ENGINE.md.
+- ✅ Vector ANN (IVF): recall@10 measured 0.970 @nprobe8 (20k×32),
+  ~15ms vs ~94ms exact; exact search unchanged, never silently
+  approximated. Adaptive indexing (opt-in auto-create), tiered
+  hot/warm/cold storage (cold ~29% size), WAL frame compression
+  (−69% measured) + group commit — docs/WAVE2_ANN_ADAPTIVE_TIERED_WAL.md.
+- ✅ Self-evolving expansion: automatic impact analysis, migration
+  planning (expand→backfill→contract), shadow migration, auto-rollback
+  on verification failure, workload-aware recommendations, CLI
+  `vazi evolution impact|plan|shadow|activate-rollback|recommend`.
+- ✅ Branching+verification and unified multi-model single-query proof
+  (relational+JSON+graph+vector+geo in one statement/transaction);
+  SQL geo functions; advisor apply-and-verify loop (examined rows
+  24,000→120 measured) — docs/BRANCHING_VERIFICATION.md,
+  docs/UNIFIED_MULTIMODEL.md.
+- ✅ Disk-full corruption fixed: all-or-nothing page/WAL writes, torn
+  tail recovery only after CRC proof, clean disk-full errors, prior
+  commits intact. Fault injection 37/37 PASS; 120s soak PASS.
+- ✅ Consensus hardening: election/heartbeat defaults widened,
+  per-RPC timeouts, background apply, deadline-aware retries —
+  multi-process leader-kill test passes repeatedly under load.
+- ✅ Integration: 431 Rust tests passed, 0 failed, 2 ignored
+  (workspace, --no-fail-fast); clippy clean. Benchmarks re-run honestly
+  (SQLite embedded still faster on point ops; Vazi range/aggregation/
+  join improved) — benchmarks/COMPARE_RESULTS.md.
+- 🟡 Still partial/external: multi-host/multi-region deployment proof,
+  SQL-table sharding, formal differential privacy, registry
+  publishing (accounts), official trademark clearance, fresh CI run
+  for this wave after push.

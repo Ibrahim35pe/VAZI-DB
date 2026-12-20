@@ -222,3 +222,51 @@ Documented in `docs/openapi.yaml` (the route/spec exact-match test
 covers these). Workload entries are SQL strings or
 `{sql, revision, client_id}` objects; empty workload = registered
 client queries.
+
+## Self-evolving expansion (wave 2)
+
+Built on the four components above (`vazi_evolution::self_evolving`,
+CLI in `crates/vazi-cli/src/evolution_self.rs`):
+
+- **Impact analysis** — `vazi evolution impact <dir> --sql "<ALTER TABLE …>" [--workload <file>] [--json]`:
+  affected registered clients/contracts, queries, views, triggers,
+  indexes, FKs/CHECKs, generated columns, policies, functions and
+  procedures, with a safe/conditional/breaking classification (EN/AR).
+  CHECK/UNIQUE/FK/NOT NULL proposals are pre-validated against
+  existing data and violating rows are counted. Identifier-based
+  derivation: unregistered consumers are invisible, so a destructive
+  change with no registered dependents is *conditional*, never *safe*.
+- **Migration planning** — `vazi evolution plan <dir> <from> <to> [--dry-run] [--json]`:
+  ordered expand → backfill → contract → verify steps from the
+  revision diff, each with a validation query. `--dry-run` executes
+  the plan on a CoW shadow branch (steps already satisfied are
+  validated and skipped) and compares the resulting shape with the
+  target revision.
+- **Shadow migration** — `vazi evolution shadow <dir> <id> --sql "<ddl>" [--workload <file>]`:
+  impact analysis + Gate branch proof (workload replay, result/perf
+  comparison, integrity, validator). The real database is untouched;
+  activation still requires approval through the Coordinator/Gate.
+- **Auto-rollback** — `vazi evolution activate-rollback <dir> <id> --sql "<ddl>" [--assert "<select>"]...`:
+  snapshot (CoW fork) → Coordinator activation → post-activation
+  verification (integrity delta, workload replay vs pre-activation
+  results, compatibility validator, assertions). On failure it
+  automatically rolls back to the snapshot: identity-preserving
+  inverse DDL (dropped columns are restored via the migration
+  `expose_field` operation, keeping FieldId and data), added objects
+  dropped, removed objects recreated, data reconciled row-by-row,
+  and the rollback itself verified. Writes landing between activation
+  and a failed verification are reverted too; a dropped *table* is
+  recreated with new identities (noted in the report), and the
+  snapshot is kept whenever rollback does not fully verify.
+- **Workload-aware recommendations** — `vazi evolution recommend <dir> --workload <file> [--json]`:
+  index / denormalize / materialize / partition / type-change /
+  extract-JSON-key / projection suggestions from recorded workload,
+  validated against the live catalog. Recommend-only; applying any
+  suggestion goes through impact + shadow/Gate like any other change.
+
+Soak/fault coverage for this wave: `benchmarks/soak.py` (120 s
+default, `--duration` for CI; RSS/dir sampling; SIGKILL/restart
+cycles) and `benchmarks/fault_injection.py` (SIGKILL during
+checkpoint/vacuum/migration, RLIMIT_FSIZE disk-full, clock-skew TTL),
+with measured results in `benchmarks/SOAK_RESULTS.md` /
+`benchmarks/FAULT_RESULTS.md`.

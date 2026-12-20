@@ -124,14 +124,25 @@ paths:
         '404': { description: Unknown/finished/expired transaction }
   /v1/databases:
     get:
-      summary: List databases served by this server (one per process today)
-      responses: { '200': { description: "{databases:[{name,active_revision,canonical_revision,tables,change_seq}]}" } }
+      summary: List databases served by this server (primary plus extra named databases)
+      responses: { '200': { description: "{databases:[{name,primary,active_revision,canonical_revision,tables,change_seq,grants}]}" } }
+    post:
+      summary: Create an extra named database in this server process (admin only; body {name})
+      responses:
+        '201': { description: Created database summary }
+        '400': { description: Invalid or duplicate database name }
   /v1/databases/{db}:
     get:
-      summary: Database detail with tables, columns, indexes
+      summary: Database detail with tables, columns, indexes (extra databases require admin or a database grant)
       parameters: [{ name: db, in: path, required: true, schema: { type: string } }]
       responses:
         '200': { description: Database detail }
+        '404': { description: No such database on this server }
+    delete:
+      summary: Drop an extra database and delete its directory (admin only; primary cannot be dropped)
+      parameters: [{ name: db, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: "{dropped:true,name}" }
         '404': { description: No such database on this server }
   /v1/schemas:
     get:
@@ -523,6 +534,70 @@ paths:
         - { name: id, in: path, required: true, schema: { type: string } }
         - { name: index, in: path, required: true, schema: { type: integer } }
       responses: { '200': { description: Raw chunk bytes } }
+  /v1/admin/replication/status:
+    get:
+      summary: Leader-follower replication status (admin only; role, epoch, per-database sequences, standby lag)
+      responses: { '200': { description: Replication status JSON (see docs/DISTRIBUTED_REPLICATION.md) } }
+  /v1/admin/replication/standbys:
+    get:
+      summary: List registered replication standbys (admin only; identities and permitted databases, never secrets)
+      responses: { '200': { description: "{standbys:[{id,mode,databases,cert_pinned,cert_fingerprint}]}" } }
+    post:
+      summary: Register a replication standby identity (admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, databases]
+              properties:
+                id: { type: string, description: Standby node id }
+                databases: { type: array, items: { type: string }, description: Databases this standby may replicate }
+                mode: { type: string, enum: [sync, async], default: async }
+                secret: { type: string, description: Standby credential (stored only as SHA-256; generated and returned once when omitted) }
+                cert_fingerprint: { type: string, description: Pinned mTLS client-certificate SHA-256 fingerprint (hex) }
+      responses: { '201': { description: "{standby, registered, secret?}" } }
+  /v1/admin/replication/standbys/{id}:
+    delete:
+      summary: Unregister a replication standby (admin only)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: "{unregistered, id}" } }
+  /v1/admin/replication/promote:
+    post:
+      summary: Manually promote this standby to primary at epoch+1, fencing the old primary (admin only)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                port: { type: integer, description: Replication listen port (0 = ephemeral; default configured replication_port) }
+      responses: { '200': { description: Replication status JSON plus fence_old_primary } }
+  /v1/admin/replication/rejoin:
+    post:
+      summary: Rejoin this node as standby of a primary (admin only; demotes/un-fences)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [primary]
+              properties:
+                primary: { type: string, description: "Primary replication address host:port" }
+                databases: { type: array, items: { type: string } }
+                resync: { type: boolean, default: false, description: Wipe and re-snapshot local databases }
+      responses: { '200': { description: Replication status JSON } }
+  /v1/admin/replication/pause:
+    post:
+      summary: Pause standby apply (admin only; acks stop, lag grows)
+      responses: { '200': { description: Replication status JSON } }
+  /v1/admin/replication/resume:
+    post:
+      summary: Resume standby apply (admin only)
+      responses: { '200': { description: Replication status JSON } }
   /portal:
     get:
       summary: Developer Portal home (public, embedded static site, Phase 11)

@@ -64,6 +64,7 @@ fn pool_concurrent_exhaustion_rollback_on_return_discard() {
             max_size: 2,
             acquire_timeout: Duration::from_millis(300),
             validate_on_checkout: true,
+            ..PoolOptions::default()
         },
     );
     let mut a = pool.acquire().unwrap();
