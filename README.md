@@ -12,6 +12,25 @@ buffer pool, B+Tree, MVCC transaction engine and SQL engine — **no SQLite or
 Postgres underneath**. External crates are used only for vetted
 cryptography/TLS (Argon2id, ChaCha20-Poly1305, rustls — see SECURITY.md).
 
+**VAZI-DB is a self-evolving database engine built from scratch in Rust.**
+Immutable schema revisions, stable field identity that survives renames, and
+verified semantic transformations let old and new application versions read
+and write the **same data at the same time** — no flag-day migrations, no
+broken clients. Underneath sits a complete engine: MVCC transactions, a full
+SQL layer, Raft consensus wired into the server write path, leader–follower
+replication, sharding with online rebalancing, and a unified multi-model
+core — relational, JSON/document, graph, vector search, geospatial,
+time-series and native Arabic full-text search — all in one storage and
+transaction system, reachable through **10 official SDKs** plus REST,
+GraphQL, WebSocket and PostgreSQL-wire compatibility.
+
+**فازي محرك قاعدة بيانات ذاتي التطور مكتوب بلغة Rust من الصفر:** إصدارات
+مخطط ثابتة لا تتغير، وهوية حقول مستقرة تبقى حتى مع إعادة التسمية،
+وتحويلات دلالية موثقة، بحيث تعمل نسخ التطبيقات القديمة والجديدة على نفس
+البيانات في نفس الوقت من غير كسر أي نسخة. ويضم محرك معاملات MVCC وSQL
+كاملًا وإجماع Raft وتكرارًا وتقسيمًا ونماذج بيانات متعددة وبحثًا عربيًا
+أصيلًا، مع 10 حزم تطوير رسمية.
+
 <p>
   <img alt="Licence: Apache-2.0" src="https://img.shields.io/badge/licence-Apache--2.0-blue">
   <img alt="Language: Rust" src="https://img.shields.io/badge/language-Rust-b7410e">
