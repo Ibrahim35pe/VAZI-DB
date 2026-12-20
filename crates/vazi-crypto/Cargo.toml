@@ -1,0 +1,20 @@
+[package]
+name = "vazi-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# Intended for crates.io once Ibrahim publishes (NOT PUBLISHED yet).
+publish = true
+description = "Vazi DB Phase B: vetted cryptography (Argon2id password hashing/KDF, ChaCha20-Poly1305 AEAD) via RustCrypto crates"
+
+[dependencies]
+vazi-core = { path = "../vazi-core", version = "0.1.0" }
+argon2 = "0.5.3"
+chacha20poly1305 = "0.10.1"
+zeroize = "1.9"
+
+[lints]
+workspace = true

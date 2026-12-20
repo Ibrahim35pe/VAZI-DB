@@ -1,0 +1,57 @@
+{
+  "description": "Vazi DB TypeScript/Node client SDK: VZP/1 + REST/WebSocket change feed + query builder (Phases 8-9)",
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "rest.js",
+    "query-builder.js",
+    "middleware.js",
+    "README.md",
+    "examples",
+    "pool.js"
+  ],
+  "license": "Apache-2.0",
+  "main": "index.js",
+  "name": "@vazi/database",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "types": "index.d.ts",
+  "version": "0.1.0",
+  "author": "Ibrahim",
+  "homepage": "https://github.com/Ibrahim35pe/vazi",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ibrahim35pe/vazi.git",
+    "directory": "sdk/typescript"
+  },
+  "bugs": {
+    "url": "https://github.com/Ibrahim35pe/vazi/issues"
+  },
+  "keywords": [
+    "database",
+    "sql",
+    "vazi",
+    "schema-evolution",
+    "mvcc"
+  ],
+  "type": "commonjs",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./rest": "./rest.js",
+    "./pool": "./pool.js",
+    "./query-builder": "./query-builder.js",
+    "./middleware": "./middleware.js",
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
+}

@@ -1,0 +1,24 @@
+[package]
+name = "vazi-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# Intended for crates.io once Ibrahim publishes (NOT PUBLISHED yet).
+publish = true
+description = "Vazi DB Phase 3: SQL lexer/parser, planner and executor over MVCC"
+
+[dependencies]
+vazi-core = { path = "../vazi-core", version = "0.1.0" }
+vazi-types = { path = "../vazi-types", version = "0.1.0" }
+vazi-txn = { path = "../vazi-txn", version = "0.1.0" }
+vazi-catalog = { path = "../vazi-catalog", version = "0.1.0" }
+vazi-schema = { path = "../vazi-schema", version = "0.1.0" }
+vazi-transform = { path = "../vazi-transform", version = "0.1.0" }
+
+vazi-storage = { path = "../vazi-storage", version = "0.1.0" }
+
+[lints]
+workspace = true

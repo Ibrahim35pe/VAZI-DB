@@ -1,0 +1,18 @@
+# Keep the build context small and free of local state/secrets.
+.git/
+.github/
+target/
+dist/
+**/node_modules/
+**/__pycache__/
+*.pyc
+examples/demo-game/.data/
+vazi-data/
+*.vazi-data/
+.env
+.env.*
+*.pem
+*.key
+backups*/
+docs/evidence/
+fuzz/target/

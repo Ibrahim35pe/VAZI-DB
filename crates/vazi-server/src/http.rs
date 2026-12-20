@@ -1,0 +1,2674 @@
+//! HTTP REST API (Phase 9): own HTTP/1.1 implementation over std TCP
+//! (no external crates). Keep-alive, Content-Length and chunked
+//! request bodies, request-size limits, Bearer-token / Basic auth,
+//! per-identity rate limiting, JSON errors with stable VAZI codes.
+//! The same listener upgrades `GET /v1/ws` to WebSocket (see `ws`).
+//! HTTPS/WSS when TLS is configured (Phase B, rustls); plain HTTP is
+//! loopback/trusted-networks only.
+//! API contract: docs/openapi.yaml + docs/HTTP_API.md.
+
+use crate::codec;
+use crate::json::Json;
+use crate::tls::ConnStream;
+use crate::{check_role, log, Identity, RestTxn, Shared};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::time::{Duration, Instant};
+use vazi_core::{ErrorCode, Result, VaziError};
+use vazi_protocol::crypto;
+use vazi_protocol::Role;
+use vazi_sql::{ChangeEvent, Migration, QueryResult};
+use vazi_types::{Date, Decimal, GeoPoint, Money, Percentage, Time, Timestamp, Uuid, Value};
+
+/// Every implemented route (method, path template). The OpenAPI spec
+/// test asserts docs/openapi.yaml documents exactly these paths.
+pub const ROUTES: &[(&str, &str)] = &[
+    ("GET", "/"),
+    ("GET", "/v1/health"),
+    ("GET", "/v1/metrics"),
+    ("GET", "/v1/openapi.yaml"),
+    ("POST", "/v1/query"),
+    ("POST", "/v1/transactions"),
+    ("GET", "/v1/transactions/{id}"),
+    ("DELETE", "/v1/transactions/{id}"),
+    ("POST", "/v1/transactions/{id}/query"),
+    ("POST", "/v1/transactions/{id}/commit"),
+    ("POST", "/v1/transactions/{id}/rollback"),
+    ("GET", "/v1/databases"),
+    ("GET", "/v1/databases/{db}"),
+    ("GET", "/v1/schemas"),
+    ("GET", "/v1/schemas/{revision}"),
+    ("GET", "/v1/migrations"),
+    ("POST", "/v1/migrations"),
+    ("GET", "/v1/migrations/{id}"),
+    ("POST", "/v1/migrations/validate"),
+    ("POST", "/v1/migrations/stage"),
+    ("POST", "/v1/migrations/activate"),
+    ("GET", "/v1/changes"),
+    ("GET", "/v1/ws"),
+    ("POST", "/v1/admin/tokens"),
+    ("GET", "/v1/admin/tokens"),
+    ("DELETE", "/v1/admin/tokens/{id}"),
+    ("GET", "/v1/admin/users"),
+    ("POST", "/v1/admin/users"),
+    ("DELETE", "/v1/admin/users/{username}"),
+    ("GET", "/v1/admin/sessions"),
+    ("GET", "/v1/admin/audit"),
+    ("POST", "/v1/admin/backup"),
+    ("POST", "/v1/migrations/plan"),
+    ("POST", "/v1/migrations/drain"),
+    ("POST", "/v1/migrations/retire"),
+    ("POST", "/v1/migrations/rollback"),
+    ("GET", "/v1/evolution/status"),
+    ("GET", "/v1/evolution/clients"),
+    ("POST", "/v1/evolution/clients"),
+    ("DELETE", "/v1/evolution/clients/{id}"),
+    ("GET", "/v1/evolution/graph"),
+    ("POST", "/v1/evolution/validate"),
+    ("POST", "/v1/evolution/gate/evaluate"),
+    ("POST", "/v1/evolution/gate/approve"),
+    ("POST", "/v1/evolution/gate/apply"),
+    ("POST", "/v1/evolution/twin"),
+    ("GET", "/portal"),
+    ("GET", "/portal/{path}"),
+    ("GET", "/studio"),
+    ("GET", "/studio/{path}"),
+];
+
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const OPENAPI_YAML: &str = include_str!("../../../docs/openapi.yaml");
+
+#[derive(Debug)]
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub query: Vec<(String, String)>,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub http11: bool,
+}
+
+impl Request {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+    pub fn query_param(&self, name: &str) -> Option<&str> {
+        self.query
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+    pub fn json_body(&self) -> Result<Json> {
+        if self.body.is_empty() {
+            return Ok(Json::Object(Vec::new()));
+        }
+        let text = std::str::from_utf8(&self.body)
+            .map_err(|_| VaziError::invalid("request body is not valid UTF-8"))?;
+        crate::json::parse(text)
+    }
+}
+
+struct HttpError {
+    status: u16,
+    code: u32,
+    message: String,
+}
+
+impl From<VaziError> for HttpError {
+    fn from(e: VaziError) -> Self {
+        let status = match e.code {
+            ErrorCode::AuthenticationFailed => 401,
+            ErrorCode::PermissionDenied => 403,
+            ErrorCode::RateLimited => 429,
+            ErrorCode::PayloadTooLarge => 413,
+            ErrorCode::RecordNotFound
+            | ErrorCode::UndefinedTable
+            | ErrorCode::RevisionNotFound
+            | ErrorCode::TxnNotFound
+            | ErrorCode::TransactionNotFound
+            | ErrorCode::KeyNotFound => 404,
+            ErrorCode::DuplicateKey
+            | ErrorCode::ConstraintViolation
+            | ErrorCode::SchemaConflict
+            | ErrorCode::MigrationState
+            | ErrorCode::LockConflict
+            | ErrorCode::SerializationFailure
+            | ErrorCode::IncompatibleBranch => 409,
+            ErrorCode::Io | ErrorCode::Internal | ErrorCode::NotImplemented => 500,
+            _ => 400,
+        };
+        HttpError {
+            status,
+            code: e.code.as_u32(),
+            message: e.message,
+        }
+    }
+}
+
+type HttpResult = std::result::Result<(u16, Json), HttpError>;
+
+fn err(status: u16, code: u32, message: impl Into<String>) -> HttpError {
+    HttpError {
+        status,
+        code,
+        message: message.into(),
+    }
+}
+
+pub(crate) fn handle_http_connection(stream: ConnStream, shared: &Shared) -> Result<()> {
+    let _ = stream.set_nodelay();
+    let peer_ip = stream
+        .peer_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|_| "?".into());
+    if shared.config.read_timeout_secs > 0 {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(shared.config.read_timeout_secs)));
+    }
+    let mut reader = BufReader::new(stream);
+    loop {
+        let request = match read_request(&mut reader, shared.config.max_request_bytes) {
+            Ok(Some(request)) => request,
+            Ok(None) => return Ok(()), // clean EOF
+            Err(e) => {
+                shared.metrics.error();
+                let _ = write_error(reader.get_mut(), &e, false);
+                // Drain any unread request bytes before closing so the
+                // error response is not destroyed by a TCP RST (the
+                // oversized-body path rejects before reading the body).
+                reader.get_mut().shutdown_write();
+                let _ = reader
+                    .get_ref()
+                    .set_read_timeout(Some(Duration::from_millis(300)));
+                let mut sink = [0u8; 8192];
+                let mut drained = 0usize;
+                loop {
+                    match reader.read(&mut sink) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            drained += n;
+                            if drained > 8 * 1024 * 1024 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        };
+        shared
+            .metrics
+            .http_requests_total
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let keep_alive = request.http11
+            && !request
+                .header("connection")
+                .map(|v| v.eq_ignore_ascii_case("close"))
+                .unwrap_or(false);
+        // WebSocket upgrade takes over the connection.
+        if request.method == "GET"
+            && request.path == "/v1/ws"
+            && request
+                .header("upgrade")
+                .map(|v| v.eq_ignore_ascii_case("websocket"))
+                .unwrap_or(false)
+        {
+            return crate::ws::handle_websocket(reader, shared, &request, &peer_ip);
+        }
+        let response = route(shared, &request, &peer_ip);
+        match response {
+            Ok((status, body)) => {
+                if status >= 400 {
+                    shared.metrics.error();
+                }
+                write_json(reader.get_mut(), status, &body, keep_alive)?;
+            }
+            Err(e) => {
+                shared.metrics.error();
+                write_error(reader.get_mut(), &e, keep_alive)?;
+            }
+        }
+        if !keep_alive {
+            // TLS close_notify (plain: FIN) so clients do not see a
+            // truncated stream.
+            reader.get_mut().shutdown_write();
+            return Ok(());
+        }
+    }
+}
+
+fn read_request(
+    reader: &mut BufReader<ConnStream>,
+    max_body: usize,
+) -> std::result::Result<Option<Request>, HttpError> {
+    // Request line.
+    let mut line = String::new();
+    let read = reader
+        .read_line(&mut line)
+        .map_err(|e| err(400, 1012, format!("cannot read request: {e}")))?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if line.len() > MAX_HEADER_BYTES {
+        return Err(err(431, 1014, "request line too large"));
+    }
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_ascii_uppercase();
+    let target = parts.next().unwrap_or("").to_string();
+    let version = parts.next().unwrap_or("");
+    if method.is_empty() || target.is_empty() || !version.starts_with("HTTP/") {
+        return Err(err(400, 1012, "malformed HTTP request line"));
+    }
+    let http11 = version != "HTTP/1.0";
+    // Headers.
+    let mut headers = Vec::new();
+    let mut header_bytes = 0usize;
+    loop {
+        let mut hline = String::new();
+        let n = reader
+            .read_line(&mut hline)
+            .map_err(|e| err(400, 1012, format!("cannot read headers: {e}")))?;
+        if n == 0 {
+            return Err(err(400, 1012, "connection closed inside headers"));
+        }
+        header_bytes += n;
+        if header_bytes > MAX_HEADER_BYTES {
+            return Err(err(431, 1014, "headers too large"));
+        }
+        let hline = hline.trim_end();
+        if hline.is_empty() {
+            break;
+        }
+        let (name, value) = hline
+            .split_once(':')
+            .ok_or_else(|| err(400, 1012, "malformed header line"))?;
+        headers.push((name.trim().to_string(), value.trim().to_string()));
+    }
+    let (path, query) = match target.split_once('?') {
+        Some((path, qs)) => (
+            codec::percent_decode(path),
+            qs.split('&')
+                .filter(|pair| !pair.is_empty())
+                .map(|pair| match pair.split_once('=') {
+                    Some((k, v)) => (codec::percent_decode(k), codec::percent_decode(v)),
+                    None => (codec::percent_decode(pair), String::new()),
+                })
+                .collect(),
+        ),
+        None => (codec::percent_decode(&target), Vec::new()),
+    };
+    let mut request = Request {
+        method,
+        path,
+        query,
+        headers,
+        body: Vec::new(),
+        http11,
+    };
+    // Body: chunked or Content-Length.
+    if request
+        .header("transfer-encoding")
+        .map(|v| v.to_ascii_lowercase().contains("chunked"))
+        .unwrap_or(false)
+    {
+        loop {
+            let mut size_line = String::new();
+            reader
+                .read_line(&mut size_line)
+                .map_err(|e| err(400, 1012, format!("cannot read chunk: {e}")))?;
+            let size = usize::from_str_radix(size_line.trim().split(';').next().unwrap_or(""), 16)
+                .map_err(|_| err(400, 1012, "malformed chunk size"))?;
+            if size == 0 {
+                // Trailer headers until blank line.
+                loop {
+                    let mut trailer = String::new();
+                    let n = reader.read_line(&mut trailer).unwrap_or(0);
+                    if n == 0 || trailer.trim().is_empty() {
+                        break;
+                    }
+                }
+                break;
+            }
+            if request.body.len() + size > max_body {
+                return Err(err(
+                    413,
+                    ErrorCode::PayloadTooLarge.as_u32(),
+                    format!("request body exceeds limit of {max_body} bytes"),
+                ));
+            }
+            let mut chunk = vec![0u8; size + 2]; // data + CRLF
+            reader
+                .read_exact(&mut chunk)
+                .map_err(|e| err(400, 1012, format!("cannot read chunk body: {e}")))?;
+            request.body.extend_from_slice(&chunk[..size]);
+        }
+    } else if let Some(length) = request.header("content-length") {
+        let length: usize = length
+            .trim()
+            .parse()
+            .map_err(|_| err(400, 1012, "malformed Content-Length"))?;
+        if length > max_body {
+            return Err(err(
+                413,
+                ErrorCode::PayloadTooLarge.as_u32(),
+                format!("request body exceeds limit of {max_body} bytes"),
+            ));
+        }
+        let mut body = vec![0u8; length];
+        reader
+            .read_exact(&mut body)
+            .map_err(|e| err(400, 1012, format!("cannot read request body: {e}")))?;
+        request.body = body;
+    }
+    Ok(Some(request))
+}
+
+fn status_text(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        _ => "Status",
+    }
+}
+
+fn write_response(
+    writer: &mut ConnStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    keep_alive: bool,
+    extra_headers: &str,
+) -> Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {}\r\n{extra_headers}\r\n",
+        status_text(status),
+        body.len(),
+        if keep_alive { "keep-alive" } else { "close" },
+    );
+    writer.write_all(head.as_bytes())?;
+    writer.write_all(body)?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn write_json(writer: &mut ConnStream, status: u16, body: &Json, keep_alive: bool) -> Result<()> {
+    // Static portal/studio files smuggle body + content type markers.
+    if let (Some(text), Some(content_type)) = (
+        body.get("__static").and_then(|v| v.as_str()),
+        body.get("__static_type").and_then(|v| v.as_str()),
+    ) {
+        return write_response(
+            writer,
+            status,
+            content_type,
+            text.as_bytes(),
+            keep_alive,
+            "Cache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\n\
+             Content-Security-Policy: default-src 'self'; script-src 'self'; \
+             style-src 'self'; connect-src 'self'; img-src 'self' data:; \
+             base-uri 'none'; frame-ancestors 'none'\r\n",
+        );
+    }
+    // The OpenAPI route smuggles YAML through a string body marker.
+    if let Some(yaml) = body.get("__yaml").and_then(|v| v.as_str()) {
+        return write_response(
+            writer,
+            status,
+            "application/yaml; charset=utf-8",
+            yaml.as_bytes(),
+            keep_alive,
+            "",
+        );
+    }
+    write_response(
+        writer,
+        status,
+        "application/json; charset=utf-8",
+        body.to_string_compact().as_bytes(),
+        keep_alive,
+        "",
+    )
+}
+
+fn write_error(writer: &mut ConnStream, e: &HttpError, keep_alive: bool) -> Result<()> {
+    let body = Json::obj(vec![(
+        "error",
+        Json::obj(vec![
+            ("code", Json::u64(e.code as u64)),
+            ("message", Json::str(e.message.clone())),
+            ("status", Json::u64(e.status as u64)),
+        ]),
+    )]);
+    let extra = match e.status {
+        401 => "WWW-Authenticate: Bearer realm=\"vazi\", Basic realm=\"vazi\"\r\n",
+        429 => "Retry-After: 60\r\n",
+        _ => "",
+    };
+    write_response(
+        writer,
+        e.status,
+        "application/json; charset=utf-8",
+        body.to_string_compact().as_bytes(),
+        keep_alive,
+        extra,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Routing
+// ---------------------------------------------------------------------------
+
+fn route(shared: &Shared, request: &Request, peer_ip: &str) -> HttpResult {
+    let method = request.method.as_str();
+    let path = request.path.as_str();
+    // Public routes (still IP rate-limited).
+    if method == "GET" && (path == "/" || path == "/v1/health" || path == "/v1/openapi.yaml") {
+        shared.rate_check(&format!("ip:{peer_ip}"))?;
+        return Ok(match path {
+            "/" => (
+                200,
+                Json::obj(vec![
+                    ("server", Json::str(crate::SERVER_NAME)),
+                    ("version", Json::str(env!("CARGO_PKG_VERSION"))),
+                    ("api", Json::str("/v1")),
+                    ("openapi", Json::str("/v1/openapi.yaml")),
+                    ("websocket", Json::str("/v1/ws")),
+                    ("portal", Json::str("/portal/")),
+                    ("studio", Json::str("/studio/")),
+                ]),
+            ),
+            "/v1/health" => (200, health_json(shared)),
+            _ => (200, Json::obj(vec![("__yaml", Json::str(OPENAPI_YAML))])),
+        });
+    }
+    // Phase 11+12: embedded Developer Portal + Studio pages are public
+    // (Studio's API calls still need an admin token). Unknown static
+    // paths 404 here rather than falling into auth.
+    if crate::static_files::is_static_path(path) {
+        shared.rate_check(&format!("ip:{peer_ip}"))?;
+        if method != "GET" {
+            return Err(err(
+                405,
+                1001,
+                format!("method {method} not allowed on {path}"),
+            ));
+        }
+        return match crate::static_files::lookup(path) {
+            Some(file) => Ok((
+                200,
+                Json::obj(vec![
+                    ("__static", Json::str(file.body)),
+                    ("__static_type", Json::str(file.content_type)),
+                ]),
+            )),
+            None => Err(err(404, 1001, format!("no such page: {path}"))),
+        };
+    }
+    // Throttle unauthenticated attempts by IP, then by identity.
+    shared.rate_check(&format!("ip:{peer_ip}"))?;
+    let identity = shared.authenticate(request.header("authorization"), None)?;
+    shared.rate_check(&identity.rate_key())?;
+
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    match (method, segments.as_slice()) {
+        ("GET", ["v1", "metrics"]) => {
+            require_admin(shared, &identity)?;
+            Ok((200, metrics_json(shared)))
+        }
+        ("POST", ["v1", "query"]) => query_endpoint(shared, &identity, request),
+        ("POST", ["v1", "transactions"]) => txn_begin(shared, &identity, request),
+        ("GET", ["v1", "transactions", id]) => txn_status(shared, &identity, id),
+        ("DELETE", ["v1", "transactions", id]) => txn_finish(shared, &identity, id, false),
+        ("POST", ["v1", "transactions", id, "query"]) => txn_query(shared, &identity, id, request),
+        ("POST", ["v1", "transactions", id, "commit"]) => txn_finish(shared, &identity, id, true),
+        ("POST", ["v1", "transactions", id, "rollback"]) => {
+            txn_finish(shared, &identity, id, false)
+        }
+        ("GET", ["v1", "databases"]) => Ok((200, databases_json(shared))),
+        ("GET", ["v1", "databases", db]) => database_json(shared, db),
+        ("GET", ["v1", "schemas"]) => Ok((200, schemas_json(shared))),
+        ("GET", ["v1", "schemas", revision]) => schema_json(shared, revision),
+        ("GET", ["v1", "migrations"]) => Ok((
+            200,
+            Json::obj(vec![(
+                "migrations",
+                Json::Array(shared.db.migrations().iter().map(migration_json).collect()),
+            )]),
+        )),
+        ("POST", ["v1", "migrations"]) => migration_create(shared, &identity, request),
+        ("GET", ["v1", "migrations", id]) => {
+            let migration = shared.db.migration(id)?;
+            Ok((
+                200,
+                Json::obj(vec![("migration", migration_json(&migration))]),
+            ))
+        }
+        (
+            "POST",
+            ["v1", "migrations", action @ ("validate" | "plan" | "stage" | "activate" | "drain" | "retire" | "rollback")],
+        ) => migration_action(shared, &identity, action, request),
+        ("GET", ["v1", "evolution", "status"]) => evolution_status(shared, &identity),
+        ("GET", ["v1", "evolution", "clients"]) => evolution_clients_list(shared, &identity),
+        ("POST", ["v1", "evolution", "clients"]) => {
+            evolution_client_register(shared, &identity, request)
+        }
+        ("DELETE", ["v1", "evolution", "clients", id]) => {
+            evolution_client_delete(shared, &identity, id)
+        }
+        ("GET", ["v1", "evolution", "graph"]) => evolution_graph(shared, &identity),
+        ("POST", ["v1", "evolution", "validate"]) => evolution_validate(shared, &identity, request),
+        ("POST", ["v1", "evolution", "gate", "evaluate"]) => {
+            evolution_gate_evaluate(shared, &identity, request)
+        }
+        ("POST", ["v1", "evolution", "gate", "approve"]) => {
+            evolution_gate_approve(shared, &identity, request)
+        }
+        ("POST", ["v1", "evolution", "gate", "apply"]) => {
+            evolution_gate_apply(shared, &identity, request)
+        }
+        ("POST", ["v1", "evolution", "twin"]) => evolution_twin(shared, &identity, request),
+        ("GET", ["v1", "changes"]) => changes_endpoint(shared, request),
+        ("POST", ["v1", "admin", "tokens"]) => token_create(shared, &identity, request),
+        ("GET", ["v1", "admin", "tokens"]) => {
+            require_admin(shared, &identity)?;
+            Ok((
+                200,
+                Json::obj(vec![(
+                    "tokens",
+                    Json::Array(
+                        shared
+                            .tokens
+                            .list()
+                            .iter()
+                            .map(|t| token_json(t, None))
+                            .collect(),
+                    ),
+                )]),
+            ))
+        }
+        ("DELETE", ["v1", "admin", "tokens", id]) => {
+            require_admin(shared, &identity)?;
+            let removed = shared.tokens.revoke(id)?;
+            shared.audit(
+                "admin",
+                &identity.name,
+                "token_revoke",
+                "success",
+                &format!("token_id={} name={}", removed.id, removed.name),
+            );
+            shared.broadcast("server", server_event_json("token_revoked", &removed.name));
+            Ok((
+                200,
+                Json::obj(vec![
+                    ("revoked", Json::Bool(true)),
+                    ("token", token_json(&removed, None)),
+                ]),
+            ))
+        }
+        ("GET", ["v1", "admin", "users"]) => {
+            require_admin(shared, &identity)?;
+            Ok((
+                200,
+                Json::obj(vec![(
+                    "users",
+                    Json::Array(
+                        shared
+                            .auth
+                            .list()
+                            .into_iter()
+                            .map(|(username, role)| {
+                                Json::obj(vec![
+                                    ("username", Json::str(username)),
+                                    ("role", Json::str(role.as_str())),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]),
+            ))
+        }
+        ("POST", ["v1", "admin", "users"]) => user_create(shared, &identity, request),
+        ("DELETE", ["v1", "admin", "users", username]) => {
+            require_admin(shared, &identity)?;
+            if !shared.auth.delete_user(username)? {
+                return Err(err(
+                    404,
+                    ErrorCode::RecordNotFound.as_u32(),
+                    format!("no user {username:?}"),
+                ));
+            }
+            shared.audit(
+                "admin",
+                &identity.name,
+                "user_delete",
+                "success",
+                &format!("username={username}"),
+            );
+            shared.broadcast("server", server_event_json("user_deleted", username));
+            Ok((200, Json::obj(vec![("deleted", Json::Bool(true))])))
+        }
+        ("GET", ["v1", "admin", "sessions"]) => {
+            require_admin(shared, &identity)?;
+            Ok((200, sessions_json(shared)))
+        }
+        ("GET", ["v1", "admin", "audit"]) => {
+            require_admin(shared, &identity)?;
+            audit_endpoint(shared, &identity, request)
+        }
+        ("POST", ["v1", "admin", "backup"]) => backup_endpoint(shared, &identity, request),
+        ("GET", ["v1", "ws"]) => Err(err(
+            400,
+            1012,
+            "WebSocket endpoint: connect with Upgrade: websocket (see docs/HTTP_API.md)",
+        )),
+        _ => {
+            // Known path with wrong method -> 405, else 404.
+            let known = ROUTES.iter().any(|(_, template)| {
+                let t: Vec<&str> = template.trim_matches('/').split('/').collect();
+                t.len() == segments.len()
+                    && t.iter()
+                        .zip(&segments)
+                        .all(|(a, b)| a.starts_with('{') || a == b)
+            });
+            if known {
+                Err(err(
+                    405,
+                    1001,
+                    format!("method {method} not allowed on {path}"),
+                ))
+            } else {
+                Err(err(404, 1001, format!("no such route: {method} {path}")))
+            }
+        }
+    }
+}
+
+/// Phase B hot backup: consistent snapshot while the server runs.
+fn backup_endpoint(shared: &Shared, identity: &Identity, request: &Request) -> HttpResult {
+    require_admin(shared, identity)?;
+    let body = request.json_body()?;
+    let dest = body
+        .get("dest")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| VaziError::invalid("body.dest (backup directory) is required"))?;
+    let encrypt = matches!(body.get("encrypt"), Some(Json::Bool(true)));
+    let info = crate::backup::create_hot_backup(shared, std::path::Path::new(dest), encrypt)?;
+    shared.audit(
+        "backup",
+        &identity.name,
+        "hot_backup",
+        "success",
+        &format!(
+            "dest={} base_lsn={} encrypted={}",
+            info.dest.display(),
+            info.base_lsn,
+            info.encrypted
+        ),
+    );
+    shared.broadcast("server", server_event_json("hot_backup", dest));
+    Ok((
+        201,
+        Json::obj(vec![
+            ("dest", Json::str(info.dest.display().to_string())),
+            ("base_lsn", Json::u64(info.base_lsn)),
+            ("encrypted", Json::Bool(info.encrypted)),
+            (
+                "files",
+                Json::Array(info.files.iter().map(|f| Json::str(f.clone())).collect()),
+            ),
+        ]),
+    ))
+}
+
+fn audit_endpoint(shared: &Shared, identity: &Identity, request: &Request) -> HttpResult {
+    let limit: usize = request
+        .query_param("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100)
+        .min(1000);
+    let category = request.query_param("category");
+    if let Some(cat) = category {
+        if !matches!(
+            cat,
+            "auth" | "permission" | "schema" | "migration" | "backup" | "restore" | "admin"
+        ) {
+            return Err(vazi_core::audit::invalid_category(cat).into());
+        }
+    }
+    let events = vazi_core::audit::read(shared.db.dir(), category, limit)?;
+    shared.audit(
+        "admin",
+        &identity.name,
+        "audit_read",
+        "success",
+        &format!("returned={}", events.len()),
+    );
+    Ok((
+        200,
+        Json::obj(vec![(
+            "events",
+            Json::Array(
+                events
+                    .iter()
+                    .map(|e| {
+                        Json::obj(vec![
+                            ("ts_micros", Json::i64(e.ts_micros)),
+                            ("category", Json::str(e.category.clone())),
+                            ("actor", Json::str(e.actor.clone())),
+                            ("action", Json::str(e.action.clone())),
+                            ("outcome", Json::str(e.outcome.clone())),
+                            ("detail", Json::str(e.detail.clone())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        )]),
+    ))
+}
+
+fn require_admin(shared: &Shared, identity: &Identity) -> std::result::Result<(), HttpError> {
+    if identity.role != Role::Admin {
+        shared.audit(
+            "permission",
+            &identity.name,
+            "admin_api_denied",
+            "failure",
+            &format!("role={}", identity.role.as_str()),
+        );
+        return Err(VaziError::new(
+            ErrorCode::PermissionDenied,
+            format!(
+                "admin role required (identity {} has role {})",
+                identity.name,
+                identity.role.as_str()
+            ),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub(crate) fn server_event_json(event: &str, detail: &str) -> String {
+    Json::obj(vec![
+        ("type", Json::str("server")),
+        ("event", Json::str(event)),
+        ("detail", Json::str(detail)),
+        ("at_micros", Json::i64(crate::tokens::now_micros())),
+    ])
+    .to_string_compact()
+}
+
+fn health_json(shared: &Shared) -> Json {
+    Json::obj(vec![
+        ("status", Json::str("ok")),
+        ("server", Json::str(crate::SERVER_NAME)),
+        ("version", Json::str(env!("CARGO_PKG_VERSION"))),
+        ("database", Json::str(shared.db.database_name())),
+        (
+            "active_revision",
+            shared
+                .db
+                .active_schema_revision()
+                .map(|r| Json::u64(r.id.0))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "uptime_secs",
+            Json::u64(shared.started_at.elapsed().as_secs()),
+        ),
+        ("change_seq", Json::u64(shared.db.latest_change_seq())),
+        ("tls", Json::Bool(shared.tls.is_some())),
+        (
+            "encrypted_at_rest",
+            Json::Bool(shared.db.engine().is_encrypted()),
+        ),
+        (
+            "disk_available_bytes",
+            vazi_core::disk::disk_space(shared.db.dir())
+                .map(|d| Json::u64(d.available_bytes))
+                .unwrap_or(Json::Null),
+        ),
+        ("wal_bytes", Json::u64(shared.db.engine().wal_bytes())),
+        ("wal_health", Json::str(wal_health(shared))),
+    ])
+}
+
+/// WAL health: "ok", or "warn" past the configured size threshold
+/// (VAZI_WAL_WARN_BYTES, default 64 MiB — checkpoint overdue).
+fn wal_health(shared: &Shared) -> &'static str {
+    let warn = std::env::var("VAZI_WAL_WARN_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(64 * 1024 * 1024);
+    if shared.db.engine().wal_bytes() > warn {
+        "warn"
+    } else {
+        "ok"
+    }
+}
+
+fn metrics_json(shared: &Shared) -> Json {
+    use std::sync::atomic::Ordering::Relaxed;
+    let m = &shared.metrics;
+    Json::obj(vec![
+        ("queries_total", Json::u64(m.queries_total.load(Relaxed))),
+        ("errors_total", Json::u64(m.errors_total.load(Relaxed))),
+        (
+            "connections_total",
+            Json::u64(m.connections_total.load(Relaxed)),
+        ),
+        (
+            "active_connections",
+            Json::u64(
+                shared
+                    .active_connections
+                    .load(std::sync::atomic::Ordering::SeqCst) as u64,
+            ),
+        ),
+        (
+            "http_requests_total",
+            Json::u64(m.http_requests_total.load(Relaxed)),
+        ),
+        (
+            "websocket_connections_total",
+            Json::u64(m.websocket_connections_total.load(Relaxed)),
+        ),
+        (
+            "pg_connections_total",
+            Json::u64(m.pg_connections_total.load(Relaxed)),
+        ),
+        (
+            "rate_limited_total",
+            Json::u64(m.rate_limited_total.load(Relaxed)),
+        ),
+        ("wal_bytes", Json::u64(shared.db.engine().wal_bytes())),
+        ("wal_lsn", Json::u64(shared.db.engine().current_lsn())),
+        ("commit_seq", Json::u64(shared.db.engine().commit_seq())),
+        ("change_seq", Json::u64(shared.db.latest_change_seq())),
+        (
+            "active_sessions",
+            Json::u64(shared.db.list_sessions().len() as u64),
+        ),
+        (
+            "active_transactions",
+            Json::u64(shared.db.engine().active_txns() as u64),
+        ),
+        (
+            "rest_transactions",
+            Json::u64(shared.rest_txns.lock().unwrap().len() as u64),
+        ),
+        (
+            "uptime_secs",
+            Json::u64(shared.started_at.elapsed().as_secs()),
+        ),
+        ("database", Json::str(shared.db.database_name())),
+        // Phase B operations monitoring.
+        ("tls", Json::Bool(shared.tls.is_some())),
+        (
+            "tls_cert",
+            shared
+                .tls_cert_path
+                .as_ref()
+                .map(|p| Json::str(p.display().to_string()))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "encrypted_at_rest",
+            Json::Bool(shared.db.engine().is_encrypted()),
+        ),
+        ("wal_health", Json::str(wal_health(shared))),
+        (
+            "data_dir_bytes",
+            Json::u64(vazi_core::disk::dir_bytes(shared.db.dir())),
+        ),
+        (
+            "audit_log_bytes",
+            Json::u64(vazi_core::audit::audit_bytes(shared.db.dir())),
+        ),
+        (
+            "disk_total_bytes",
+            vazi_core::disk::disk_space(shared.db.dir())
+                .map(|d| Json::u64(d.total_bytes))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "disk_free_bytes",
+            vazi_core::disk::disk_space(shared.db.dir())
+                .map(|d| Json::u64(d.free_bytes))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "disk_available_bytes",
+            vazi_core::disk::disk_space(shared.db.dir())
+                .map(|d| Json::u64(d.available_bytes))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "disk_used_percent",
+            vazi_core::disk::disk_space(shared.db.dir())
+                .map(|d| Json::u64(d.used_percent()))
+                .unwrap_or(Json::Null),
+        ),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Query + transactions
+// ---------------------------------------------------------------------------
+
+fn parse_query_body(request: &Request) -> Result<(String, Vec<Value>, Option<u64>, bool)> {
+    let body = request.json_body()?;
+    let sql = body
+        .get("sql")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| VaziError::invalid("body.sql (string) is required"))?
+        .to_string();
+    let params = match body.get("params") {
+        Some(Json::Array(items)) => items
+            .iter()
+            .map(json_to_value)
+            .collect::<Result<Vec<_>>>()?,
+        Some(_) => return Err(VaziError::invalid("body.params must be an array")),
+        None => Vec::new(),
+    };
+    let revision = match body.get("revision") {
+        Some(Json::Null) | None => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| VaziError::invalid("body.revision must be a positive integer"))?,
+        ),
+    };
+    let allow_retired = body
+        .get("allow_retired")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Ok((sql, params, revision, allow_retired))
+}
+
+pub(crate) fn result_json(result: &QueryResult, revision: Option<u64>) -> Json {
+    Json::obj(vec![
+        (
+            "columns",
+            Json::Array(
+                result
+                    .columns
+                    .iter()
+                    .map(|c| Json::str(c.clone()))
+                    .collect(),
+            ),
+        ),
+        (
+            "rows",
+            Json::Array(
+                result
+                    .rows
+                    .iter()
+                    .map(|row| Json::Array(row.iter().map(value_to_json).collect()))
+                    .collect(),
+            ),
+        ),
+        ("rows_affected", Json::u64(result.rows_affected)),
+        ("message", Json::str(result.message.clone())),
+        ("revision", revision.map(Json::u64).unwrap_or(Json::Null)),
+    ])
+}
+
+fn query_endpoint(shared: &Shared, identity: &Identity, request: &Request) -> HttpResult {
+    let (sql, params, revision, allow_retired) = parse_query_body(request)?;
+    if let Err(e) = check_role(identity.role, &sql) {
+        if e.code == ErrorCode::PermissionDenied {
+            shared.audit(
+                "permission",
+                &identity.name,
+                "statement_denied",
+                "failure",
+                &format!("role={}", identity.role.as_str()),
+            );
+        }
+        return Err(e.into());
+    }
+    let mut session =
+        shared.open_session_as("vazi-http", revision, allow_retired, Some(identity))?;
+    shared.metrics.query();
+    let result = session.execute(&sql, &params);
+    let pinned = session.schema_revision().map(|r| r.0);
+    session.disconnect();
+    let result = result?;
+    Ok((200, result_json(&result, pinned)))
+}
+
+fn sweep_rest_txns(shared: &Shared) {
+    let now = Instant::now();
+    let mut txns = shared.rest_txns.lock().unwrap();
+    let expired: Vec<String> = txns
+        .iter()
+        .filter(|(_, t)| t.expires_at <= now)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in expired {
+        if let Some(mut txn) = txns.remove(&id) {
+            txn.session.disconnect();
+            log("info", "rest_txn_expired", &format!("id={id}"));
+        }
+    }
+}
+
+fn txn_begin(shared: &Shared, identity: &Identity, request: &Request) -> HttpResult {
+    let body = request.json_body()?;
+    let revision = match body.get("revision") {
+        Some(Json::Null) | None => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| VaziError::invalid("body.revision must be a positive integer"))?,
+        ),
+    };
+    let allow_retired = body
+        .get("allow_retired")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let isolation = body
+        .get("isolation")
+        .and_then(|v| v.as_str())
+        .unwrap_or("default");
+    let begin_sql = match isolation {
+        "default" => "BEGIN",
+        "read_committed" => "BEGIN ISOLATION LEVEL READ COMMITTED",
+        "repeatable_read" => "BEGIN ISOLATION LEVEL REPEATABLE READ",
+        "serializable" => "BEGIN ISOLATION LEVEL SERIALIZABLE",
+        other => {
+            return Err(VaziError::invalid(format!(
+                "unknown isolation {other:?} (default|read_committed|repeatable_read|serializable)"
+            ))
+            .into())
+        }
+    };
+    sweep_rest_txns(shared);
+    let mut session =
+        shared.open_session_as("vazi-http-txn", revision, allow_retired, Some(identity))?;
+    session.execute(begin_sql, &[])?;
+    let pinned = session.schema_revision().map(|r| r.0);
+    let (random, _) = crypto::random_bytes(16);
+    let id = format!("txn_{}", crypto::hex(&random));
+    shared.rest_txns.lock().unwrap().insert(
+        id.clone(),
+        RestTxn {
+            session,
+            owner: identity.rate_key(),
+            expires_at: Instant::now() + Duration::from_secs(shared.config.rest_txn_ttl_secs),
+        },
+    );
+    Ok((
+        201,
+        Json::obj(vec![
+            ("id", Json::str(id)),
+            ("state", Json::str("open")),
+            ("revision", pinned.map(Json::u64).unwrap_or(Json::Null)),
+            ("isolation", Json::str(isolation)),
+            (
+                "expires_in_secs",
+                Json::u64(shared.config.rest_txn_ttl_secs),
+            ),
+        ]),
+    ))
+}
+
+fn with_rest_txn<T>(
+    shared: &Shared,
+    identity: &Identity,
+    id: &str,
+    f: impl FnOnce(&mut RestTxn) -> Result<T>,
+) -> std::result::Result<T, HttpError> {
+    sweep_rest_txns(shared);
+    let mut txns = shared.rest_txns.lock().unwrap();
+    let txn = txns.get_mut(id).ok_or_else(|| {
+        HttpError::from(VaziError::new(
+            ErrorCode::TransactionNotFound,
+            format!("transaction {id} not found (unknown, finished, or expired)"),
+        ))
+    })?;
+    if txn.owner != identity.rate_key() {
+        return Err(VaziError::new(
+            ErrorCode::PermissionDenied,
+            "transaction belongs to a different identity",
+        )
+        .into());
+    }
+    txn.expires_at = Instant::now() + Duration::from_secs(shared.config.rest_txn_ttl_secs);
+    Ok(f(txn)?)
+}
+
+fn txn_status(shared: &Shared, identity: &Identity, id: &str) -> HttpResult {
+    let (revision, in_txn) = with_rest_txn(shared, identity, id, |txn| {
+        Ok((
+            txn.session.schema_revision().map(|r| r.0),
+            txn.session.in_transaction(),
+        ))
+    })?;
+    Ok((
+        200,
+        Json::obj(vec![
+            ("id", Json::str(id)),
+            ("state", Json::str(if in_txn { "open" } else { "idle" })),
+            ("revision", revision.map(Json::u64).unwrap_or(Json::Null)),
+        ]),
+    ))
+}
+
+fn txn_query(shared: &Shared, identity: &Identity, id: &str, request: &Request) -> HttpResult {
+    let (sql, params, revision, _) = parse_query_body(request)?;
+    if revision.is_some() {
+        return Err(VaziError::invalid(
+            "revision is pinned at transaction begin; do not send it per query",
+        )
+        .into());
+    }
+    if let Err(e) = check_role(identity.role, &sql) {
+        if e.code == ErrorCode::PermissionDenied {
+            shared.audit(
+                "permission",
+                &identity.name,
+                "statement_denied",
+                "failure",
+                &format!("role={}", identity.role.as_str()),
+            );
+        }
+        return Err(e.into());
+    }
+    shared.metrics.query();
+    let (result, pinned) = with_rest_txn(shared, identity, id, |txn| {
+        let result = txn.session.execute(&sql, &params)?;
+        Ok((result, txn.session.schema_revision().map(|r| r.0)))
+    })?;
+    Ok((200, result_json(&result, pinned)))
+}
+
+fn txn_finish(shared: &Shared, identity: &Identity, id: &str, commit: bool) -> HttpResult {
+    sweep_rest_txns(shared);
+    let mut txn = {
+        let mut txns = shared.rest_txns.lock().unwrap();
+        match txns.get(id) {
+            Some(t) if t.owner != identity.rate_key() => {
+                return Err(VaziError::new(
+                    ErrorCode::PermissionDenied,
+                    "transaction belongs to a different identity",
+                )
+                .into())
+            }
+            Some(_) => txns.remove(id).unwrap(),
+            None => {
+                return Err(VaziError::new(
+                    ErrorCode::TransactionNotFound,
+                    format!("transaction {id} not found (unknown, finished, or expired)"),
+                )
+                .into())
+            }
+        }
+    };
+    let result = txn
+        .session
+        .execute(if commit { "COMMIT" } else { "ROLLBACK" }, &[]);
+    txn.session.disconnect();
+    let result = result?;
+    Ok((
+        200,
+        Json::obj(vec![
+            ("id", Json::str(id)),
+            (
+                "state",
+                Json::str(if result.message == "ROLLBACK" {
+                    "rolled_back"
+                } else {
+                    "committed"
+                }),
+            ),
+            ("message", Json::str(result.message)),
+        ]),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Databases / schemas / migrations / changes / admin
+// ---------------------------------------------------------------------------
+
+fn databases_json(shared: &Shared) -> Json {
+    let catalog = shared.db.catalog_snapshot();
+    Json::obj(vec![(
+        "databases",
+        Json::Array(vec![Json::obj(vec![
+            ("name", Json::str(shared.db.database_name())),
+            (
+                "active_revision",
+                shared
+                    .db
+                    .active_schema_revision()
+                    .map(|r| Json::u64(r.id.0))
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "canonical_revision",
+                shared
+                    .db
+                    .canonical_revision()
+                    .map(|r| Json::u64(r.0))
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "tables",
+                Json::Array(
+                    catalog
+                        .tables
+                        .iter()
+                        .map(|t| Json::str(t.name.clone()))
+                        .collect(),
+                ),
+            ),
+            ("change_seq", Json::u64(shared.db.latest_change_seq())),
+        ])]),
+    )])
+}
+
+fn database_json(shared: &Shared, name: &str) -> HttpResult {
+    if name != shared.db.database_name() {
+        return Err(err(
+            404,
+            ErrorCode::UndefinedTable.as_u32(),
+            format!(
+                "database {name:?} does not exist (this server serves {:?})",
+                shared.db.database_name()
+            ),
+        ));
+    }
+    let catalog = shared.db.catalog_snapshot();
+    let tables: Vec<Json> = catalog
+        .tables
+        .iter()
+        .map(|table| {
+            Json::obj(vec![
+                ("name", Json::str(table.name.clone())),
+                ("table_id", Json::u64(table.id)),
+                (
+                    "columns",
+                    Json::Array(
+                        table
+                            .active_columns()
+                            .iter()
+                            .map(|c| {
+                                Json::obj(vec![
+                                    ("name", Json::str(c.name.clone())),
+                                    ("type", Json::str(c.ty.display())),
+                                    ("nullable", Json::Bool(c.nullable)),
+                                    ("primary_key", Json::Bool(c.primary_key)),
+                                    ("unique", Json::Bool(c.unique)),
+                                    ("field_id", Json::u64(c.field_id.0)),
+                                    ("canonical_id", Json::u64(c.canonical_id.0)),
+                                    (
+                                        "default",
+                                        c.default.as_ref().map(value_to_json).unwrap_or(Json::Null),
+                                    ),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+                (
+                    "indexes",
+                    Json::Array(
+                        catalog
+                            .indexes_for_table(table.id)
+                            .iter()
+                            .map(|i| {
+                                Json::obj(vec![
+                                    ("name", Json::str(i.name.clone())),
+                                    ("unique", Json::Bool(i.unique)),
+                                    ("field_id", Json::u64(i.field_id.0)),
+                                    (
+                                        "field_ids",
+                                        Json::Array(
+                                            i.field_ids.iter().map(|f| Json::u64(f.0)).collect(),
+                                        ),
+                                    ),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ])
+        })
+        .collect();
+    Ok((
+        200,
+        Json::obj(vec![
+            ("name", Json::str(shared.db.database_name())),
+            (
+                "active_revision",
+                shared
+                    .db
+                    .active_schema_revision()
+                    .map(|r| Json::u64(r.id.0))
+                    .unwrap_or(Json::Null),
+            ),
+            ("tables", Json::Array(tables)),
+        ]),
+    ))
+}
+
+fn revision_summary_json(rev: &vazi_sql::schema::SchemaRevision) -> Json {
+    Json::obj(vec![
+        ("revision", Json::u64(rev.id.0)),
+        (
+            "parent",
+            rev.parent.map(|p| Json::u64(p.0)).unwrap_or(Json::Null),
+        ),
+        (
+            "branch",
+            rev.branch.clone().map(Json::str).unwrap_or(Json::Null),
+        ),
+        ("status", Json::str(rev.status.as_str())),
+        ("created_at_micros", Json::i64(rev.created_at_micros)),
+        ("message", Json::str(rev.message.clone())),
+        ("fingerprint", Json::str(rev.fingerprint_hex())),
+        (
+            "tables",
+            Json::Array(
+                rev.tables
+                    .iter()
+                    .filter(|t| !t.retired)
+                    .map(|t| Json::str(t.name.clone()))
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
+fn schemas_json(shared: &Shared) -> Json {
+    Json::obj(vec![
+        (
+            "active_revision",
+            shared
+                .db
+                .active_schema_revision()
+                .map(|r| Json::u64(r.id.0))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "revisions",
+            Json::Array(
+                shared
+                    .db
+                    .schema_revisions()
+                    .iter()
+                    .map(revision_summary_json)
+                    .collect(),
+            ),
+        ),
+        (
+            "branches",
+            Json::Array(
+                shared
+                    .db
+                    .schema_branches()
+                    .into_iter()
+                    .map(|(name, head)| {
+                        Json::obj(vec![
+                            ("name", Json::str(name)),
+                            ("head_revision", Json::u64(head.0)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
+fn schema_json(shared: &Shared, revision: &str) -> HttpResult {
+    let id: u64 = revision
+        .parse()
+        .map_err(|_| err(400, 1001, format!("invalid revision {revision:?}")))?;
+    let rev = shared.db.schema_revision(vazi_core::RevisionId(id))?;
+    let mut fields = match revision_summary_json(&rev) {
+        Json::Object(fields) => fields,
+        _ => unreachable!(),
+    };
+    fields.push((
+        "table_details".to_string(),
+        Json::Array(
+            rev.tables
+                .iter()
+                .map(|table| {
+                    Json::obj(vec![
+                        ("name", Json::str(table.name.clone())),
+                        ("table_id", Json::u64(table.table_id.0)),
+                        ("retired", Json::Bool(table.retired)),
+                        (
+                            "fields",
+                            Json::Array(
+                                table
+                                    .fields
+                                    .iter()
+                                    .map(|f| {
+                                        Json::obj(vec![
+                                            ("name", Json::str(f.name.clone())),
+                                            ("type", Json::str(f.ty.display())),
+                                            ("field_id", Json::u64(f.field_id.0)),
+                                            ("canonical_id", Json::u64(f.canonical_id.0)),
+                                            ("nullable", Json::Bool(f.nullable)),
+                                            ("primary_key", Json::Bool(f.primary_key)),
+                                            ("unique", Json::Bool(f.unique)),
+                                            ("dropped", Json::Bool(f.dropped)),
+                                            (
+                                                "transform_required",
+                                                Json::Bool(f.transform_required),
+                                            ),
+                                        ])
+                                    })
+                                    .collect(),
+                            ),
+                        ),
+                    ])
+                })
+                .collect(),
+        ),
+    ));
+    Ok((200, Json::Object(fields)))
+}
+
+pub(crate) fn migration_json(migration: &Migration) -> Json {
+    let manifest = &migration.manifest;
+    Json::obj(vec![
+        ("id", Json::str(manifest.id.clone())),
+        ("description", Json::str(manifest.description.clone())),
+        ("state", Json::str(migration.state.as_str())),
+        ("from_revision", Json::u64(manifest.from_revision.0)),
+        (
+            "to_revision",
+            migration
+                .to_revision
+                .map(|r| Json::u64(r.0))
+                .unwrap_or(Json::Null),
+        ),
+        ("backfilled", Json::Bool(migration.backfilled)),
+        (
+            "progress",
+            Json::obj(vec![
+                ("phase", Json::str(migration.progress.phase.clone())),
+                ("rows_done", Json::u64(migration.progress.rows_done)),
+                ("rows_total", Json::u64(migration.progress.rows_total)),
+            ]),
+        ),
+        (
+            "blocked_reason",
+            migration
+                .blocked_reason
+                .clone()
+                .map(Json::str)
+                .unwrap_or(Json::Null),
+        ),
+        ("created_at_micros", Json::i64(migration.created_at_micros)),
+        ("updated_at_micros", Json::i64(migration.updated_at_micros)),
+        (
+            "operations",
+            Json::Array(
+                manifest
+                    .operations
+                    .iter()
+                    .map(|op| {
+                        Json::obj(vec![
+                            ("type", Json::str(op.kind.as_str())),
+                            ("table", Json::str(op.table.clone())),
+                            ("field", Json::str(op.field.clone())),
+                            (
+                                "new_name",
+                                op.new_name.clone().map(Json::str).unwrap_or(Json::Null),
+                            ),
+                            (
+                                "new_type",
+                                op.new_type
+                                    .as_ref()
+                                    .map(|t| Json::str(t.display()))
+                                    .unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "history",
+            Json::Array(
+                migration
+                    .history
+                    .iter()
+                    .map(|(state, at, note)| {
+                        Json::obj(vec![
+                            ("state", Json::str(state.as_str())),
+                            ("at_micros", Json::i64(*at)),
+                            ("note", Json::str(note.clone())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "validation",
+            migration
+                .validation
+                .as_ref()
+                .map(|v| {
+                    Json::obj(vec![
+                        ("ok", Json::Bool(v.ok)),
+                        (
+                            "errors",
+                            Json::Array(v.errors.iter().map(|e| Json::str(e.clone())).collect()),
+                        ),
+                        (
+                            "warnings",
+                            Json::Array(v.warnings.iter().map(|w| Json::str(w.clone())).collect()),
+                        ),
+                    ])
+                })
+                .unwrap_or(Json::Null),
+        ),
+    ])
+}
+
+fn broadcast_migration(shared: &Shared, migration: &Migration) {
+    let message = Json::obj(vec![
+        ("type", Json::str("migration")),
+        ("migration", migration_json(migration)),
+    ])
+    .to_string_compact();
+    shared.broadcast("migrations", message);
+    shared.broadcast(
+        "server",
+        server_event_json(
+            "migration_state",
+            &format!("{} {}", migration.manifest.id, migration.state.as_str()),
+        ),
+    );
+}
+
+fn migration_create(shared: &Shared, identity: &Identity, request: &Request) -> HttpResult {
+    require_admin(shared, identity)?;
+    let body = request.json_body()?;
+    let manifest = body
+        .get("manifest")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| VaziError::invalid("body.manifest (string) is required"))?;
+    let id = shared.db.create_migration(manifest)?;
+    shared.audit(
+        "migration",
+        &identity.name,
+        "create",
+        "success",
+        &format!("migration={id}"),
+    );
+    let migration = shared.db.migration(&id)?;
+    broadcast_migration(shared, &migration);
+    Ok((
+        201,
+        Json::obj(vec![("migration", migration_json(&migration))]),
+    ))
+}
+
+fn migration_action(
+    shared: &Shared,
+    identity: &Identity,
+    action: &str,
+    request: &Request,
+) -> HttpResult {
+    require_admin(shared, identity)?;
+    let body = request.json_body()?;
+    let id = body
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| VaziError::invalid("body.id (migration id) is required"))?
+        .to_string();
+    shared.audit(
+        "migration",
+        &identity.name,
+        action,
+        "attempt",
+        &format!("migration={id}"),
+    );
+    match action {
+        "validate" => {
+            let report = shared.db.validate_migration(&id)?;
+            let migration = shared.db.migration(&id)?;
+            broadcast_migration(shared, &migration);
+            Ok((
+                200,
+                Json::obj(vec![
+                    ("migration", migration_json(&migration)),
+                    (
+                        "validation",
+                        Json::obj(vec![
+                            ("ok", Json::Bool(report.ok)),
+                            (
+                                "errors",
+                                Json::Array(
+                                    report.errors.iter().map(|e| Json::str(e.clone())).collect(),
+                                ),
+                            ),
+                            (
+                                "warnings",
+                                Json::Array(
+                                    report
+                                        .warnings
+                                        .iter()
+                                        .map(|w| Json::str(w.clone()))
+                                        .collect(),
+                                ),
+                            ),
+                            (
+                                "operations",
+                                Json::Array(
+                                    report
+                                        .operations
+                                        .iter()
+                                        .map(|op| {
+                                            Json::obj(vec![
+                                                ("description", Json::str(op.description.clone())),
+                                                (
+                                                    "classification",
+                                                    op.classification
+                                                        .map(|c| Json::str(c.as_str()))
+                                                        .unwrap_or(Json::Null),
+                                                ),
+                                                ("note", Json::str(op.note.clone())),
+                                            ])
+                                        })
+                                        .collect(),
+                                ),
+                            ),
+                        ]),
+                    ),
+                ]),
+            ))
+        }
+        "stage" => {
+            let backfill = body.get("backfill").and_then(|v| v.as_bool());
+            let migration = shared.db.stage_migration(&id, backfill)?;
+            broadcast_migration(shared, &migration);
+            Ok((
+                200,
+                Json::obj(vec![("migration", migration_json(&migration))]),
+            ))
+        }
+        "activate" => {
+            let migration = shared.db.activate_migration(&id)?;
+            broadcast_migration(shared, &migration);
+            Ok((
+                200,
+                Json::obj(vec![("migration", migration_json(&migration))]),
+            ))
+        }
+        "plan" => {
+            let plan = shared.db.plan_migration(&id)?;
+            let plan_lines = plan.describe();
+            broadcast_migration(shared, &shared.db.migration(&id)?);
+            Ok((
+                200,
+                Json::obj(vec![
+                    ("migration_id", Json::str(plan.migration_id)),
+                    ("from_revision", Json::u64(plan.from_revision.0)),
+                    (
+                        "to_revision",
+                        plan.to_revision
+                            .map(|r| Json::u64(r.0))
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "lines",
+                        Json::Array(plan_lines.iter().map(|l| Json::str(l.clone())).collect()),
+                    ),
+                    ("validation_ok", Json::Bool(plan.validation.ok)),
+                    ("rollback_feasible", Json::Bool(plan.rollback_feasible)),
+                    ("rollback_note", Json::str(plan.rollback_note)),
+                ]),
+            ))
+        }
+        "drain" => {
+            let leases = shared.db.drain_migration(&id)?;
+            let migration = shared.db.migration(&id)?;
+            broadcast_migration(shared, &migration);
+            Ok((
+                200,
+                Json::obj(vec![
+                    ("migration", migration_json(&migration)),
+                    (
+                        "remaining_leases",
+                        Json::Array(leases.iter().map(lease_json).collect()),
+                    ),
+                ]),
+            ))
+        }
+        "retire" => {
+            let migration = shared.db.retire_migration(&id)?;
+            broadcast_migration(shared, &migration);
+            Ok((
+                200,
+                Json::obj(vec![("migration", migration_json(&migration))]),
+            ))
+        }
+        "rollback" => {
+            let migration = shared.db.rollback_migration(&id)?;
+            broadcast_migration(shared, &migration);
+            Ok((
+                200,
+                Json::obj(vec![("migration", migration_json(&migration))]),
+            ))
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn lease_json(lease: &vazi_sql::compat::LeaseInfo) -> Json {
+    Json::obj(vec![
+        ("id", Json::u64(lease.id)),
+        ("database", Json::str(lease.database.clone())),
+        (
+            "revision",
+            lease.revision.map(|r| Json::u64(r.0)).unwrap_or(Json::Null),
+        ),
+        ("client_name", Json::str(lease.client_name.clone())),
+        ("client_version", Json::str(lease.client_version.clone())),
+        ("protocol_version", Json::u64(lease.protocol_version as u64)),
+        ("connected_at_micros", Json::i64(lease.connected_at_micros)),
+        (
+            "last_heartbeat_micros",
+            Json::i64(lease.last_heartbeat_micros),
+        ),
+        ("expires_at_micros", Json::i64(lease.expires_at_micros)),
+    ])
+}
+
+fn sessions_json(shared: &Shared) -> Json {
+    Json::obj(vec![(
+        "sessions",
+        Json::Array(shared.db.list_sessions().iter().map(lease_json).collect()),
+    )])
+}
+
+pub(crate) fn change_event_json(event: &ChangeEvent) -> Json {
+    Json::obj(vec![
+        ("seq", Json::u64(event.seq)),
+        ("commit_seq", Json::u64(event.commit_seq)),
+        ("lsn", Json::u64(event.lsn)),
+        ("table", Json::str(event.table.clone())),
+        ("table_id", Json::u64(event.table_id)),
+        ("op", Json::str(event.op.as_str())),
+        ("row_id", Json::u64(event.row_id)),
+        (
+            "pk",
+            event
+                .pk
+                .as_ref()
+                .map(|(column, value)| {
+                    Json::obj(vec![
+                        ("column", Json::str(column.clone())),
+                        ("value", value_to_json(value)),
+                    ])
+                })
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "revision",
+            event.revision.map(Json::u64).unwrap_or(Json::Null),
+        ),
+        (
+            "row",
+            Json::Object(
+                event
+                    .row
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value_to_json(value)))
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
+fn changes_endpoint(shared: &Shared, request: &Request) -> HttpResult {
+    let since: u64 = match request.query_param("since") {
+        Some(v) => v
+            .parse()
+            .map_err(|_| err(400, 1001, "since must be a non-negative integer (seq)"))?,
+        None => 0,
+    };
+    let limit: usize = match request.query_param("limit") {
+        Some(v) => v
+            .parse::<usize>()
+            .map_err(|_| err(400, 1001, "limit must be a positive integer"))?
+            .clamp(1, 1000),
+        None => 100,
+    };
+    let table = request.query_param("table");
+    let events = shared.db.changes_since(since, table, limit);
+    let next_since = events.last().map(|e| e.seq).unwrap_or(since);
+    Ok((
+        200,
+        Json::obj(vec![
+            (
+                "events",
+                Json::Array(events.iter().map(change_event_json).collect()),
+            ),
+            ("next_since", Json::u64(next_since)),
+            ("latest_seq", Json::u64(shared.db.latest_change_seq())),
+        ]),
+    ))
+}
+
+fn token_json(token: &crate::tokens::ApiToken, plaintext: Option<&str>) -> Json {
+    let mut fields = vec![
+        ("id".to_string(), Json::u64(token.id)),
+        ("name".to_string(), Json::str(token.name.clone())),
+        ("role".to_string(), Json::str(token.role.as_str())),
+        (
+            "created_at_micros".to_string(),
+            Json::i64(token.created_at_micros),
+        ),
+        (
+            "expires_at_micros".to_string(),
+            if token.expires_at_micros == 0 {
+                Json::Null
+            } else {
+                Json::i64(token.expires_at_micros)
+            },
+        ),
+    ];
+    if let Some(plaintext) = plaintext {
+        fields.push(("token".to_string(), Json::str(plaintext)));
+    }
+    Json::Object(fields)
+}
+
+fn token_create(shared: &Shared, identity: &Identity, request: &Request) -> HttpResult {
+    require_admin(shared, identity)?;
+    let body = request.json_body()?;
+    let name = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| VaziError::invalid("body.name is required"))?;
+    let role = Role::parse(
+        body.get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("readonly"),
+    )?;
+    let ttl_secs = match body.get("ttl_secs") {
+        Some(Json::Null) | None => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| VaziError::invalid("body.ttl_secs must be a positive integer"))?,
+        ),
+    };
+    let (record, plaintext) = shared.tokens.create(name, role, ttl_secs)?;
+    shared.audit(
+        "admin",
+        &identity.name,
+        "token_create",
+        "success",
+        &format!(
+            "token_id={} name={} role={}",
+            record.id,
+            record.name,
+            record.role.as_str()
+        ),
+    );
+    shared.broadcast("server", server_event_json("token_created", name));
+    Ok((201, token_json(&record, Some(&plaintext))))
+}
+
+fn user_create(shared: &Shared, identity: &Identity, request: &Request) -> HttpResult {
+    require_admin(shared, identity)?;
+    let body = request.json_body()?;
+    let username = body
+        .get("username")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| VaziError::invalid("body.username is required"))?;
+    let password = body
+        .get("password")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| VaziError::invalid("body.password is required"))?;
+    let role = Role::parse(
+        body.get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("readonly"),
+    )?;
+    shared.auth.create_user(username, password, role)?;
+    shared.audit(
+        "admin",
+        &identity.name,
+        "user_create",
+        "success",
+        &format!("username={username} role={}", role.as_str()),
+    );
+    shared.broadcast("server", server_event_json("user_created", username));
+    Ok((
+        201,
+        Json::obj(vec![
+            ("username", Json::str(username)),
+            ("role", Json::str(role.as_str())),
+        ]),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Value <-> JSON (typed wrappers preserve VAZI semantic types)
+// ---------------------------------------------------------------------------
+
+pub fn value_to_json(value: &Value) -> Json {
+    match value {
+        Value::Null => Json::Null,
+        Value::Bool(b) => Json::Bool(*b),
+        Value::Int16(n) => Json::i64(*n as i64),
+        Value::Int32(n) => Json::i64(*n as i64),
+        Value::Int64(n) => Json::i64(*n),
+        Value::UInt64(n) => Json::u64(*n),
+        Value::Float64(n) => Json::f64(*n),
+        Value::Text(s) => Json::str(s.clone()),
+        Value::Decimal(d) => Json::obj(vec![
+            ("$type", Json::str("decimal")),
+            ("value", Json::str(d.to_string())),
+        ]),
+        Value::Money(m) => Json::obj(vec![
+            ("$type", Json::str("money")),
+            ("minor", Json::str(m.minor.to_string())),
+            ("currency", Json::str(m.currency_str())),
+            (
+                "value",
+                Json::str(
+                    Decimal {
+                        scaled: m.minor,
+                        scale: 2,
+                    }
+                    .to_string(),
+                ),
+            ),
+        ]),
+        Value::Percentage(p) => Json::obj(vec![
+            ("$type", Json::str("percentage")),
+            ("basis_points", Json::i64(p.0)),
+            ("value", Json::f64(p.as_f64())),
+        ]),
+        Value::Uuid(u) => Json::obj(vec![
+            ("$type", Json::str("uuid")),
+            ("value", Json::str(u.to_string())),
+        ]),
+        Value::Date(d) => {
+            let (y, m, day) = d.to_ymd();
+            Json::obj(vec![
+                ("$type", Json::str("date")),
+                ("value", Json::str(format!("{y:04}-{m:02}-{day:02}"))),
+            ])
+        }
+        Value::Time(t) => Json::obj(vec![
+            ("$type", Json::str("time")),
+            ("value", Json::str(format_time(t.0))),
+            ("micros", Json::i64(t.0)),
+        ]),
+        Value::Timestamp(t) => Json::obj(vec![
+            ("$type", Json::str("timestamp")),
+            ("value", Json::str(format_timestamp(t.0))),
+            ("micros", Json::i64(t.0)),
+        ]),
+        Value::Binary(bytes) => Json::obj(vec![
+            ("$type", Json::str("binary")),
+            ("value", Json::str(codec::base64_encode(bytes))),
+        ]),
+        Value::Json(text) => Json::obj(vec![
+            ("$type", Json::str("json")),
+            (
+                "value",
+                crate::json::parse(text).unwrap_or_else(|_| Json::str(text.clone())),
+            ),
+        ]),
+        Value::Email(s) => Json::obj(vec![
+            ("$type", Json::str("email")),
+            ("value", Json::str(s.clone())),
+        ]),
+        Value::Phone(s) => Json::obj(vec![
+            ("$type", Json::str("phone")),
+            ("value", Json::str(s.clone())),
+        ]),
+        Value::Geo(g) => Json::obj(vec![
+            ("$type", Json::str("geo")),
+            ("lat", Json::f64(g.lat)),
+            ("lon", Json::f64(g.lon)),
+        ]),
+        Value::Float32(n) => Json::obj(vec![
+            ("$type", Json::str("float32")),
+            ("value", Json::f64(*n as f64)),
+        ]),
+        Value::Enum(label) => Json::obj(vec![
+            ("$type", Json::str("enum")),
+            ("value", Json::str(label.clone())),
+        ]),
+        Value::Array(items) => Json::obj(vec![
+            ("$type", Json::str("array")),
+            (
+                "value",
+                Json::Array(items.iter().map(value_to_json).collect()),
+            ),
+        ]),
+        Value::Interval(iv) => Json::obj(vec![
+            ("$type", Json::str("interval")),
+            ("value", Json::str(iv.to_string())),
+            ("months", Json::i64(iv.months as i64)),
+            ("micros", Json::i64(iv.micros)),
+        ]),
+        Value::Timestamptz(tz) => Json::obj(vec![
+            ("$type", Json::str("timestamptz")),
+            ("micros_utc", Json::i64(tz.micros_utc)),
+            ("offset_minutes", Json::i64(tz.offset_minutes as i64)),
+        ]),
+        Value::Length(q) => quantity_json("length", q),
+        Value::Weight(q) => quantity_json("weight", q),
+        Value::Temperature(q) => quantity_json("temperature", q),
+        Value::Duration(q) => quantity_json("duration", q),
+    }
+}
+
+fn quantity_json(kind: &str, q: &vazi_types::Quantity) -> Json {
+    Json::obj(vec![
+        ("$type", Json::str(kind)),
+        ("value", Json::str(q.amount.to_string())),
+        ("unit", Json::str(q.unit.clone())),
+    ])
+}
+
+fn format_time(micros: i64) -> String {
+    let secs = micros.div_euclid(1_000_000);
+    let rem = micros.rem_euclid(1_000_000);
+    let base = format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    );
+    if rem == 0 {
+        base
+    } else {
+        format!("{base}.{rem:06}")
+    }
+}
+
+fn format_timestamp(micros: i64) -> String {
+    let days = micros.div_euclid(86_400_000_000);
+    let rem = micros.rem_euclid(86_400_000_000);
+    let (y, m, d) = Date(days as i32).to_ymd();
+    format!("{y:04}-{m:02}-{d:02}T{}Z", format_time(rem))
+}
+
+pub fn json_to_value(json: &Json) -> Result<Value> {
+    match json {
+        Json::Null => Ok(Value::Null),
+        Json::Bool(b) => Ok(Value::Bool(*b)),
+        Json::String(s) => Ok(Value::Text(s.clone())),
+        Json::Number(_) => {
+            if json.is_integer() {
+                if let Some(n) = json.as_i64() {
+                    Ok(Value::Int64(n))
+                } else if let Some(n) = json.as_u64() {
+                    Ok(Value::UInt64(n))
+                } else {
+                    Err(VaziError::invalid("integer parameter out of 64-bit range"))
+                }
+            } else {
+                json.as_f64()
+                    .map(Value::Float64)
+                    .ok_or_else(|| VaziError::invalid("invalid number parameter"))
+            }
+        }
+        Json::Array(items) => Ok(Value::Array(
+            items
+                .iter()
+                .map(json_to_value)
+                .collect::<Result<Vec<_>>>()?,
+        )),
+        Json::Raw(_) => Err(VaziError::invalid(
+            "raw JSON is a response-only form, not a parameter value",
+        )),
+        Json::Object(_) => {
+            let ty = json
+                .get("$type")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    VaziError::invalid(
+                        "object parameters need a \"$type\" field (decimal|money|uuid|date|time|timestamp|binary|json|email|phone|percentage|geo)",
+                    )
+                })?;
+            let value_str = |json: &Json| -> Result<String> {
+                json.get("value")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .ok_or_else(|| {
+                        VaziError::invalid(format!("$type {ty} needs a string \"value\""))
+                    })
+            };
+            match ty {
+                "decimal" => Ok(Value::Decimal(Decimal::parse(&value_str(json)?)?)),
+                "money" => {
+                    let currency = json
+                        .get("currency")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| VaziError::invalid("$type money needs \"currency\""))?;
+                    let minor: i128 = if let Some(minor) = json.get("minor") {
+                        match minor {
+                            Json::String(s) => s.parse().map_err(|_| {
+                                VaziError::invalid("money minor must be an integer")
+                            })?,
+                            other => other.as_i64().map(|n| n as i128).ok_or_else(|| {
+                                VaziError::invalid("money minor must be an integer")
+                            })?,
+                        }
+                    } else {
+                        let decimal = Decimal::parse(&value_str(json)?)?;
+                        // major units -> minor (scale 2), exact only.
+                        match decimal.scale {
+                            0 => decimal.scaled * 100,
+                            1 => decimal.scaled * 10,
+                            2 => decimal.scaled,
+                            _ => {
+                                return Err(VaziError::invalid(
+                                    "money value has more than 2 decimal places; use \"minor\"",
+                                ))
+                            }
+                        }
+                    };
+                    Ok(Value::Money(Money::new(minor, currency)?))
+                }
+                "uuid" => Ok(Value::Uuid(Uuid::parse(&value_str(json)?)?)),
+                "date" => {
+                    let text = value_str(json)?;
+                    let parts: Vec<&str> = text.split('-').collect();
+                    if parts.len() != 3 {
+                        return Err(VaziError::invalid(format!(
+                            "date value must be YYYY-MM-DD: {text}"
+                        )));
+                    }
+                    let parse = |s: &str| {
+                        s.parse::<i64>()
+                            .map_err(|_| VaziError::invalid(format!("bad date: {text}")))
+                    };
+                    Ok(Value::Date(Date::from_ymd(
+                        parse(parts[0])? as i32,
+                        parse(parts[1])? as u32,
+                        parse(parts[2])? as u32,
+                    )?))
+                }
+                "time" => {
+                    if let Some(micros) = json.get("micros").and_then(|v| v.as_i64()) {
+                        return Ok(Value::Time(Time(micros)));
+                    }
+                    let text = value_str(json)?;
+                    Ok(Value::Time(Time(parse_time_micros(&text)?)))
+                }
+                "timestamp" => {
+                    if let Some(micros) = json.get("micros").and_then(|v| v.as_i64()) {
+                        return Ok(Value::Timestamp(Timestamp(micros)));
+                    }
+                    let text = value_str(json)?;
+                    Ok(Value::Timestamp(Timestamp(parse_timestamp_micros(&text)?)))
+                }
+                "binary" => {
+                    let text = value_str(json)?;
+                    let bytes = codec::base64_decode(&text)
+                        .ok_or_else(|| VaziError::invalid("binary value must be base64"))?;
+                    Ok(Value::Binary(bytes))
+                }
+                "json" => {
+                    let inner = json
+                        .get("value")
+                        .ok_or_else(|| VaziError::invalid("$type json needs \"value\""))?;
+                    let text = match inner {
+                        Json::String(s) => s.clone(),
+                        other => other.to_string_compact(),
+                    };
+                    Value::json(text)
+                }
+                "email" => Value::email(value_str(json)?),
+                "phone" => Value::phone(value_str(json)?),
+                "percentage" => {
+                    if let Some(bp) = json.get("basis_points").and_then(|v| v.as_i64()) {
+                        Ok(Value::Percentage(Percentage(bp)))
+                    } else if let Some(v) = json.get("value").and_then(|v| v.as_f64()) {
+                        Ok(Value::Percentage(Percentage::from_percent_x100(
+                            (v * 100.0).round() as i64,
+                        )))
+                    } else {
+                        Err(VaziError::invalid(
+                            "$type percentage needs \"basis_points\" or numeric \"value\"",
+                        ))
+                    }
+                }
+                "float32" => json
+                    .get("value")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| Value::Float32(v as f32))
+                    .ok_or_else(|| VaziError::invalid("$type float32 needs numeric \"value\"")),
+                "enum" => Ok(Value::Enum(value_str(json)?)),
+                "array" => match json.get("value") {
+                    Some(Json::Array(items)) => Ok(Value::Array(
+                        items
+                            .iter()
+                            .map(json_to_value)
+                            .collect::<Result<Vec<_>>>()?,
+                    )),
+                    _ => Err(VaziError::invalid("$type array needs array \"value\"")),
+                },
+                "interval" => Ok(Value::Interval(vazi_types::Interval::parse(&value_str(
+                    json,
+                )?)?)),
+                "timestamptz" => {
+                    let micros =
+                        json.get("micros_utc")
+                            .and_then(|v| v.as_i64())
+                            .ok_or_else(|| {
+                                VaziError::invalid("$type timestamptz needs \"micros_utc\"")
+                            })?;
+                    let offset = json
+                        .get("offset_minutes")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) as i16;
+                    Ok(Value::Timestamptz(vazi_types::Timestamptz {
+                        micros_utc: micros,
+                        offset_minutes: offset,
+                    }))
+                }
+                "length" | "weight" | "temperature" | "duration" => {
+                    let amount = Decimal::parse(&value_str(json)?)?;
+                    let unit = json
+                        .get("unit")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(match ty {
+                            "length" => "m",
+                            "weight" => "kg",
+                            "temperature" => "C",
+                            _ => "s",
+                        });
+                    let q = vazi_types::Quantity::new(amount, unit)?;
+                    Ok(match ty {
+                        "length" => Value::Length(q),
+                        "weight" => Value::Weight(q),
+                        "temperature" => Value::Temperature(q),
+                        _ => Value::Duration(q),
+                    })
+                }
+                "geo" => {
+                    let lat = json
+                        .get("lat")
+                        .and_then(|v| v.as_f64())
+                        .ok_or_else(|| VaziError::invalid("$type geo needs numeric \"lat\""))?;
+                    let lon = json
+                        .get("lon")
+                        .and_then(|v| v.as_f64())
+                        .ok_or_else(|| VaziError::invalid("$type geo needs numeric \"lon\""))?;
+                    Ok(Value::Geo(GeoPoint::new(lat, lon)?))
+                }
+                other => Err(VaziError::invalid(format!("unknown $type {other:?}"))),
+            }
+        }
+    }
+}
+
+fn parse_time_micros(text: &str) -> Result<i64> {
+    let (hms, frac) = match text.split_once('.') {
+        Some((a, f)) => (a, f),
+        None => (text, ""),
+    };
+    let parts: Vec<&str> = hms.split(':').collect();
+    if parts.len() != 3 {
+        return Err(VaziError::invalid(format!(
+            "time value must be HH:MM:SS[.ffffff]: {text}"
+        )));
+    }
+    let parse = |s: &str| {
+        s.parse::<u32>()
+            .map_err(|_| VaziError::invalid(format!("bad time: {text}")))
+    };
+    let mut micros_frac = 0u32;
+    if !frac.is_empty() {
+        let mut padded = frac.to_string();
+        while padded.len() < 6 {
+            padded.push('0');
+        }
+        micros_frac = padded[..6]
+            .parse()
+            .map_err(|_| VaziError::invalid(format!("bad time: {text}")))?;
+    }
+    Ok(Time::from_hms_micros(
+        parse(parts[0])?,
+        parse(parts[1])?,
+        parse(parts[2])?,
+        micros_frac,
+    )?
+    .0)
+}
+
+fn parse_timestamp_micros(text: &str) -> Result<i64> {
+    // "YYYY-MM-DD[T ]HH:MM:SS[.ffffff][Z]" (UTC; offsets not accepted).
+    let text = text.trim().trim_end_matches('Z');
+    let (date, time) = text
+        .split_once(['T', ' '])
+        .ok_or_else(|| VaziError::invalid(format!("bad timestamp: {text}")))?;
+    let date_value = json_to_value(&Json::obj(vec![
+        ("$type", Json::str("date")),
+        ("value", Json::str(date)),
+    ]))?;
+    let days = match date_value {
+        Value::Date(d) => d.0 as i64,
+        _ => unreachable!(),
+    };
+    Ok(days * 86_400_000_000 + parse_time_micros(time)?)
+}
+
+// ---------------------------------------------------------------------------
+// Evolution Fabric REST (admin only; see docs/EVOLUTION_FABRIC.md)
+// ---------------------------------------------------------------------------
+
+fn evolution_coordinator(shared: &Shared) -> vazi_evolution::EvolutionCoordinator {
+    vazi_evolution::EvolutionCoordinator::new(shared.db.clone())
+}
+
+fn evolution_status(shared: &Shared, identity: &Identity) -> HttpResult {
+    require_admin(shared, identity)?;
+    let status = evolution_coordinator(shared).status()?;
+    Ok((200, Json::Raw(status.to_json())))
+}
+
+fn evolution_clients_list(shared: &Shared, identity: &Identity) -> HttpResult {
+    require_admin(shared, identity)?;
+    let fabric = evolution_coordinator(shared).fabric();
+    let clients: Vec<Json> = fabric
+        .clients()?
+        .iter()
+        .map(|c| {
+            Json::obj(vec![
+                ("id", Json::str(c.id.clone())),
+                ("name", Json::str(c.name.clone())),
+                ("version", Json::str(c.version.clone())),
+                ("revision", Json::u64(c.revision)),
+                (
+                    "queries",
+                    Json::Array(c.queries.iter().cloned().map(Json::str).collect()),
+                ),
+                (
+                    "contracts",
+                    Json::Array(c.contracts.iter().cloned().map(Json::str).collect()),
+                ),
+            ])
+        })
+        .collect();
+    Ok((200, Json::obj(vec![("clients", Json::Array(clients))])))
+}
+
+fn evolution_client_register(
+    shared: &Shared,
+    identity: &Identity,
+    request: &Request,
+) -> HttpResult {
+    require_admin(shared, identity)?;
+    let body = request.json_body()?;
+    let get_str = |key: &str| -> Result<String> {
+        body.get(key)
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .ok_or_else(|| VaziError::invalid(format!("body.{key} (string) is required")))
+    };
+    let revision = body
+        .get("revision")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| VaziError::invalid("body.revision (integer) is required"))?;
+    let mut client = vazi_evolution::RegisteredClient::new(
+        &get_str("id")?,
+        &get_str("name")?,
+        &get_str("version")?,
+        revision,
+    );
+    if let Some(queries) = body.get("queries").and_then(|v| v.as_array()) {
+        for q in queries {
+            if let Some(sql) = q.as_str() {
+                client = client.with_query(sql);
+            }
+        }
+    }
+    if let Some(contracts) = body.get("contracts").and_then(|v| v.as_array()) {
+        for c in contracts {
+            if let Some(contract) = c.as_str() {
+                client = client.with_contract(contract);
+            }
+        }
+    }
+    let fabric = evolution_coordinator(shared).fabric();
+    let client = fabric.register_client(client)?;
+    shared.audit(
+        "evolution",
+        &identity.name,
+        "fabric_register_client",
+        "success",
+        &format!("client={} revision={}", client.id, client.revision),
+    );
+    Ok((
+        201,
+        Json::obj(vec![
+            ("id", Json::str(client.id)),
+            ("revision", Json::u64(client.revision)),
+        ]),
+    ))
+}
+
+fn evolution_client_delete(shared: &Shared, identity: &Identity, client_id: &str) -> HttpResult {
+    require_admin(shared, identity)?;
+    let fabric = evolution_coordinator(shared).fabric();
+    if fabric.deregister_client(client_id)? {
+        Ok((200, Json::obj(vec![("deregistered", Json::Bool(true))])))
+    } else {
+        Err(err(
+            404,
+            ErrorCode::RecordNotFound.as_u32(),
+            format!("no registered client {client_id:?}"),
+        ))
+    }
+}
+
+fn evolution_graph(shared: &Shared, identity: &Identity) -> HttpResult {
+    require_admin(shared, identity)?;
+    let fabric = evolution_coordinator(shared).fabric();
+    Ok((200, Json::Raw(fabric.dependency_graph()?.to_json())))
+}
+
+fn evolution_validate(shared: &Shared, identity: &Identity, request: &Request) -> HttpResult {
+    require_admin(shared, identity)?;
+    let body = request.json_body()?;
+    let target = body
+        .get("target_revision")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| VaziError::invalid("body.target_revision (integer) is required"))?;
+    let retiring: Vec<u64> = body
+        .get("retiring")
+        .and_then(|v| v.as_array())
+        .map(|items| items.iter().filter_map(|v| v.as_u64()).collect())
+        .unwrap_or_default();
+    let fabric = evolution_coordinator(shared).fabric();
+    let report = fabric.validator().validate_activation(target, &retiring)?;
+    Ok((200, Json::Raw(report.to_json())))
+}
+
+fn evolution_gate_request(body: &Json, actor: &str) -> Result<vazi_evolution::GateRequest> {
+    let id = body
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| VaziError::invalid("body.id (evidence id) is required"))?
+        .to_string();
+    let description = body
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&id)
+        .to_string();
+    let change = if let Some(manifest) = body.get("manifest").and_then(|v| v.as_str()) {
+        vazi_evolution::GateChange::MigrationManifest(manifest.to_string())
+    } else if let Some(stmts) = body.get("sql").and_then(|v| v.as_array()) {
+        let stmts: Vec<String> = stmts
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect();
+        if stmts.is_empty() {
+            return Err(VaziError::invalid(
+                "body.sql must be a non-empty array of DDL statements (or body.manifest)",
+            ));
+        }
+        vazi_evolution::GateChange::Sql(stmts)
+    } else {
+        return Err(VaziError::invalid(
+            "body.manifest (string) or body.sql (array of DDL) is required",
+        ));
+    };
+    let mut workload = Vec::new();
+    if let Some(items) = body.get("workload").and_then(|v| v.as_array()) {
+        for item in items {
+            if let Some(sql) = item.as_str() {
+                workload.push(vazi_evolution::WorkloadQuery::active(sql));
+            } else if let Some(sql) = item.get("sql").and_then(|v| v.as_str()) {
+                workload.push(vazi_evolution::WorkloadQuery {
+                    sql: sql.to_string(),
+                    revision: item.get("revision").and_then(|v| v.as_u64()),
+                    client_id: item
+                        .get("client_id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                });
+            }
+        }
+    }
+    let mut thresholds = vazi_evolution::GateThresholds::default();
+    if let Some(t) = body.get("thresholds") {
+        if let Some(v) = t.get("max_broken_queries").and_then(|v| v.as_u64()) {
+            thresholds.max_broken_queries = v as usize;
+        }
+        if let Some(v) = t.get("max_changed_queries").and_then(|v| v.as_u64()) {
+            thresholds.max_changed_queries = v as usize;
+        }
+        if let Some(v) = t.get("max_perf_regression_ratio").and_then(|v| v.as_f64()) {
+            thresholds.max_perf_regression_ratio = v;
+        }
+    }
+    Ok(vazi_evolution::GateRequest {
+        id,
+        description,
+        change,
+        workload,
+        thresholds,
+        actor: actor.to_string(),
+    })
+}
+
+fn evolution_gate_evaluate(shared: &Shared, identity: &Identity, request: &Request) -> HttpResult {
+    require_admin(shared, identity)?;
+    let body = request.json_body()?;
+    let gate_request = evolution_gate_request(&body, &identity.name)?;
+    let evidence = evolution_coordinator(shared).submit_gate(&gate_request)?;
+    shared.audit(
+        "evolution",
+        &identity.name,
+        "gate_evaluate",
+        if evidence.passed {
+            "success"
+        } else {
+            "blocked"
+        },
+        &evidence.summary_en(),
+    );
+    Ok((200, Json::Raw(evidence.to_json())))
+}
+
+fn evolution_gate_approve(shared: &Shared, identity: &Identity, request: &Request) -> HttpResult {
+    require_admin(shared, identity)?;
+    let body = request.json_body()?;
+    let evidence_id = body
+        .get("evidence_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| VaziError::invalid("body.evidence_id is required"))?;
+    let approver = body
+        .get("approver")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&identity.name);
+    evolution_coordinator(shared).approve(evidence_id, approver)?;
+    Ok((
+        200,
+        Json::obj(vec![
+            ("approved", Json::Bool(true)),
+            ("evidence_id", Json::str(evidence_id)),
+            ("approver", Json::str(approver)),
+        ]),
+    ))
+}
+
+fn evolution_gate_apply(shared: &Shared, identity: &Identity, request: &Request) -> HttpResult {
+    require_admin(shared, identity)?;
+    let body = request.json_body()?;
+    let gate_request = evolution_gate_request(&body, &identity.name)?;
+    let outcome = evolution_coordinator(shared).activate(&gate_request)?;
+    shared.audit(
+        "evolution",
+        &identity.name,
+        "gate_apply",
+        "success",
+        &outcome.detail_en,
+    );
+    Ok((
+        200,
+        Json::obj(vec![
+            ("activated", Json::Bool(true)),
+            ("evidence_id", Json::str(outcome.evidence_id)),
+            (
+                "active_revision",
+                outcome.active_revision.map(Json::u64).unwrap_or(Json::Null),
+            ),
+            ("detail_en", Json::str(outcome.detail_en)),
+            ("detail_ar", Json::str(outcome.detail_ar)),
+        ]),
+    ))
+}
+
+fn evolution_twin(shared: &Shared, identity: &Identity, request: &Request) -> HttpResult {
+    require_admin(shared, identity)?;
+    let body = request.json_body()?;
+    let dest = body
+        .get("dest")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| VaziError::invalid("body.dest (twin directory) is required"))?;
+    let mut options = vazi_evolution::TwinOptions {
+        actor: identity.name.clone(),
+        ..vazi_evolution::TwinOptions::default()
+    };
+    if let Some(v) = body.get("seed").and_then(|v| v.as_u64()) {
+        options.seed = v;
+    }
+    if let Some(v) = body.get("epsilon").and_then(|v| v.as_f64()) {
+        options.epsilon_budget = v;
+    }
+    if let Some(v) = body.get("scale").and_then(|v| v.as_f64()) {
+        options.row_scale = v;
+    }
+    let report =
+        evolution_coordinator(shared).generate_twin(std::path::Path::new(dest), &options)?;
+    shared.audit(
+        "evolution",
+        &identity.name,
+        "twin_generate",
+        "success",
+        &format!("dest={} rows={}", report.dest, report.rows_twin),
+    );
+    Ok((201, Json::Raw(report.to_json())))
+}

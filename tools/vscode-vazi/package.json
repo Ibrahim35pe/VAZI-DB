@@ -1,0 +1,107 @@
+{
+  "name": "vazi-vscode",
+  "displayName": "Vazi DB",
+  "description": "Vazi DB SQL highlighting, snippets and CLI commands (validated + vsce-packaged in Phase C; not yet loaded in a real VS Code host)",
+  "version": "0.1.0",
+  "publisher": "vazi-db",
+  "license": "Apache-2.0",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets",
+    "Other"
+  ],
+  "activationEvents": [
+    "onLanguage:vazi-sql"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "vazi-sql",
+        "aliases": [
+          "VAZI SQL",
+          "vazi-sql"
+        ],
+        "extensions": [
+          ".vazi.sql",
+          ".evsql"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "vazi-sql",
+        "scopeName": "source.vazi-sql",
+        "path": "./syntaxes/vazi-sql.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "vazi-sql",
+        "path": "./snippets/vazi-sql.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "vazi.query",
+        "title": "VAZI: Run Query (selection or file)"
+      },
+      {
+        "command": "vazi.schemaList",
+        "title": "VAZI: Schema List"
+      },
+      {
+        "command": "vazi.schemaDiff",
+        "title": "VAZI: Schema Diff"
+      },
+      {
+        "command": "vazi.generateTypes",
+        "title": "VAZI: Generate Types"
+      },
+      {
+        "command": "vazi.migrationCheck",
+        "title": "VAZI: Migration Check"
+      },
+      {
+        "command": "vazi.importPlan",
+        "title": "VAZI: Import Plan (current file)"
+      },
+      {
+        "command": "vazi.configValidate",
+        "title": "VAZI: Validate vazi.yaml"
+      }
+    ],
+    "configuration": {
+      "title": "Vazi DB",
+      "properties": {
+        "vazi.cliPath": {
+          "type": "string",
+          "default": "vazi",
+          "description": "Path to the vazi CLI binary."
+        },
+        "vazi.dataDir": {
+          "type": "string",
+          "default": "./vazi-data",
+          "description": "VAZI data directory for schema/migration commands."
+        },
+        "vazi.host": {
+          "type": "string",
+          "default": "127.0.0.1"
+        },
+        "vazi.port": {
+          "type": "number",
+          "default": 7654
+        },
+        "vazi.username": {
+          "type": "string",
+          "default": "admin",
+          "description": "Username for vazi query (password via VAZI_PASSWORD env)."
+        }
+      }
+    }
+  }
+}

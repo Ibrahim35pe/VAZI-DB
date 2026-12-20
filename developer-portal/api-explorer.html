@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>API Explorer — Vazi DB Developer Portal</title><meta name="description" content="Vazi DB API Explorer — try real REST endpoints">
+<link rel="stylesheet" href="assets/portal.css"></head><body>
+<header class="top"><a class="brand" href="index.html">VAZI<span>DB</span></a>
+<nav><a href="index.html"><span data-en="Home" data-ar="الرئيسية">Home</span></a><a href="getting-started.html"><span data-en="Getting Started" data-ar="البدء">Getting Started</span></a><a href="installation.html"><span data-en="Installation" data-ar="التثبيت">Installation</span></a><a href="sql-reference.html"><span data-en="SQL Reference" data-ar="مرجع SQL">SQL Reference</span></a><a href="schema-evolution.html"><span data-en="Schema Evolution" data-ar="تطور المخطط">Schema Evolution</span></a><a href="sdk.html"><span data-en="SDKs" data-ar="حزم SDK">SDKs</span></a><a href="api-reference.html"><span data-en="API Reference" data-ar="مرجع API">API Reference</span></a><a href="compatibility.html"><span data-en="Compatibility" data-ar="التوافق">Compatibility</span></a><a href="downloads.html"><span data-en="Downloads" data-ar="التنزيلات">Downloads</span></a><a href="playground.html"><span data-en="Playground" data-ar="ساحة التجربة">Playground</span></a><a href="api-explorer.html"><span data-en="API Explorer" data-ar="مستكشف API">API Explorer</span></a></nav>
+<div class="tools"><form class="searchbox" action="search.html" method="get"><input name="q" type="search" placeholder="Search / بحث" aria-label="Search"><button type="submit">⌕</button></form>
+<button id="langToggle" type="button">العربية</button><a class="studio-link" href="/studio/">Studio</a></div></header>
+<main><section class="hero"><h1><span data-en="API Explorer" data-ar="مستكشف API">API Explorer</span></h1><p class="lead"><span data-en="Real endpoints, real server: pick an endpoint, edit the request, send it. Nothing is simulated." data-ar="نقاط نهاية حقيقية على خادم حقيقي: اختر نقطة، عدّل الطلب، وأرسله. لا محاكاة.">Real endpoints, real server: pick an endpoint, edit the request, send it. Nothing is simulated.</span></p></section>
+<section class="panel" id="explorerPanel">
+<label>Server base URL <input id="baseUrl" type="text" size="32"></label>
+<label>API token <input id="token" type="password" size="36" placeholder="vazi_… (session only)"></label>
+<p class="note">Create one: <code>vazi token create &lt;data-dir&gt; explorer admin</code>. The token is kept in sessionStorage only, like the Playground.</p>
+<label>Endpoint <select id="endpoint"></select></label>
+<p class="note" id="endpointNote"></p>
+<label>Method <select id="method"><option>GET</option><option>POST</option><option>DELETE</option></select></label>
+<label>Path <input id="path" type="text" size="48"></label>
+<label>JSON body (POST) <textarea id="body" rows="5" cols="72"></textarea></label>
+<p><button id="send" type="button">Send request</button>
+<span id="status" class="note"></span></p>
+<h2>Response</h2>
+<pre id="response"><code>(no request yet)</code></pre>
+</section>
+<p class="lang-en">Catalogue mirrors the real router and <a href="/v1/openapi.yaml">/v1/openapi.yaml</a>. Admin endpoints need an admin-role token; errors come back with stable VAZI codes. WebSocket (<code>/v1/ws</code>) is not try-it here — use the Playground/Studio or an SDK change-feed client.</p>
+<p class="lang-ar" lang="ar">القائمة تطابق الموجّه الحقيقي وعقد OpenAPI. نقاط الإدارة تحتاج رمز admin، والأخطاء تعود بأكواد VAZI ثابتة.</p></main>
+<footer><span data-en="Vazi DB — independent Rust database. Plain HTTP only (TLS planned); use on loopback/trusted networks." data-ar="Vazi DB — قاعدة بيانات Rust مستقلة. HTTP فقط حاليًا (TLS مخطط); استخدمها على شبكات موثوقة.">Vazi DB — independent Rust database. Plain HTTP only (TLS planned); use on loopback/trusted networks.</span>
+<a href="/studio/">VAZI Studio</a> · <a href="/v1/openapi.yaml">OpenAPI</a></footer>
+<script src="assets/search-index.js"></script><script src="assets/api-explorer.js"></script><script src="assets/portal.js"></script></body></html>

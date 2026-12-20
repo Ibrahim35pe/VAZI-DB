@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="440" viewBox="0 0 900 440" role="img" aria-labelledby="t d">
+<title id="t">VAZI migration lifecycle</title><desc id="d">Migration states DRAFT, VALIDATING, VALIDATED, STAGED, SERVING, DRAINING, RETIRED, with FAILED, BLOCKED and ROLLING_BACK to ROLLED_BACK branches. Rollback requires a verified inverse; retire is blocked by active leases.</desc>
+<defs><marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7d8590"/></marker><marker id="arrT" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2dd4bf"/></marker><marker id="arrC" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#58a6ff"/></marker><marker id="arrA" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#e3b341"/></marker><marker id="arrR" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#f85149"/></marker><marker id="arrG" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3fb950"/></marker><marker id="arrP" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#bc8cff"/></marker><marker id="arrK" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#f778ba"/></marker></defs>
+<rect width="900" height="440" fill="#0d1117"/>
+<text x="450.0" y="40" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="27" font-weight="700" fill="#e6edf3" text-anchor="middle" >Migration lifecycle</text>
+<text x="450.0" y="64" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#9aa7b4" text-anchor="middle" >Persisted state machine — invalid transitions are rejected, every step is auditable</text>
+<rect x="30.0" y="104" width="108" height="92" rx="12" fill="#161b22" stroke="#58a6ff" stroke-width="1.5"/>
+<rect x="40.0" y="105" width="88" height="4" rx="2" fill="#58a6ff"/>
+<text x="84.0" y="136" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="700" fill="#e6edf3" text-anchor="middle" letter-spacing="0.4" >DRAFT</text>
+<text x="84.0" y="158" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10" font-weight="400" fill="#9aa7b4" text-anchor="middle" >manifest</text>
+<text x="84.0" y="173" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10" font-weight="400" fill="#9aa7b4" text-anchor="middle" >created</text>
+<line x1="140.0" y1="150.0" x2="150.0" y2="150.0" stroke="#7d8590" stroke-width="1.8" marker-end="url(#arr)"/>
+<rect x="152.0" y="104" width="108" height="92" rx="12" fill="#161b22" stroke="#58a6ff" stroke-width="1.5"/>
+<rect x="162.0" y="105" width="88" height="4" rx="2" fill="#58a6ff"/>
+<text x="206.0" y="136" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="700" fill="#e6edf3" text-anchor="middle" letter-spacing="0.4" >VALIDATING</text>
+<text x="206.0" y="158" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10" font-weight="400" fill="#9aa7b4" text-anchor="middle" >checks + transform</text>
+<text x="206.0" y="173" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10" font-weight="400" fill="#9aa7b4" text-anchor="middle" >classification</text>
+<line x1="262.0" y1="150.0" x2="272.0" y2="150.0" stroke="#7d8590" stroke-width="1.8" marker-end="url(#arr)"/>
+<rect x="274.0" y="104" width="108" height="92" rx="12" fill="#161b22" stroke="#2dd4bf" stroke-width="1.5"/>
+<rect x="284.0" y="105" width="88" height="4" rx="2" fill="#2dd4bf"/>
+<text x="328.0" y="136" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="700" fill="#e6edf3" text-anchor="middle" letter-spacing="0.4" >VALIDATED</text>
+<text x="328.0" y="158" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10" font-weight="400" fill="#9aa7b4" text-anchor="middle" >plan ready,</text>
+<text x="328.0" y="173" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10" font-weight="400" fill="#9aa7b4" text-anchor="middle" >rollback assessed</text>
+<line x1="384.0" y1="150.0" x2="394.0" y2="150.0" stroke="#7d8590" stroke-width="1.8" marker-end="url(#arr)"/>
+<rect x="396.0" y="104" width="108" height="92" rx="12" fill="#161b22" stroke="#2dd4bf" stroke-width="1.5"/>
+<rect x="406.0" y="105" width="88" height="4" rx="2" fill="#2dd4bf"/>
+<text x="450.0" y="136" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="700" fill="#e6edf3" text-anchor="middle" letter-spacing="0.4" >STAGED</text>
+<text x="450.0" y="158" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10" font-weight="400" fill="#9aa7b4" text-anchor="middle" >new revision built,</text>
+<text x="450.0" y="173" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10" font-weight="400" fill="#9aa7b4" text-anchor="middle" >optional backfill</text>
+<line x1="506.0" y1="150.0" x2="516.0" y2="150.0" stroke="#7d8590" stroke-width="1.8" marker-end="url(#arr)"/>
+<rect x="518.0" y="104" width="108" height="92" rx="12" fill="#161b22" stroke="#3fb950" stroke-width="1.5"/>
+<rect x="528.0" y="105" width="88" height="4" rx="2" fill="#3fb950"/>
+<text x="572.0" y="136" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="700" fill="#e6edf3" text-anchor="middle" letter-spacing="0.4" >SERVING</text>
+<text x="572.0" y="158" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10" font-weight="400" fill="#9aa7b4" text-anchor="middle" >both revisions</text>
+<text x="572.0" y="173" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10" font-weight="400" fill="#9aa7b4" text-anchor="middle" >live at once</text>
+<line x1="628.0" y1="150.0" x2="638.0" y2="150.0" stroke="#7d8590" stroke-width="1.8" marker-end="url(#arr)"/>
+<rect x="640.0" y="104" width="108" height="92" rx="12" fill="#161b22" stroke="#e3b341" stroke-width="1.5"/>
+<rect x="650.0" y="105" width="88" height="4" rx="2" fill="#e3b341"/>
+<text x="694.0" y="136" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="700" fill="#e6edf3" text-anchor="middle" letter-spacing="0.4" >DRAINING</text>
+<text x="694.0" y="158" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10" font-weight="400" fill="#9aa7b4" text-anchor="middle" >no new old-revision</text>
+<text x="694.0" y="173" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10" font-weight="400" fill="#9aa7b4" text-anchor="middle" >sessions</text>
+<line x1="750.0" y1="150.0" x2="760.0" y2="150.0" stroke="#7d8590" stroke-width="1.8" marker-end="url(#arr)"/>
+<rect x="762.0" y="104" width="108" height="92" rx="12" fill="#161b22" stroke="#bc8cff" stroke-width="1.5"/>
+<rect x="772.0" y="105" width="88" height="4" rx="2" fill="#bc8cff"/>
+<text x="816.0" y="136" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="700" fill="#e6edf3" text-anchor="middle" letter-spacing="0.4" >RETIRED</text>
+<text x="816.0" y="158" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10" font-weight="400" fill="#9aa7b4" text-anchor="middle" >old revision</text>
+<text x="816.0" y="173" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10" font-weight="400" fill="#9aa7b4" text-anchor="middle" >closed</text>
+<rect x="70" y="268" width="200" height="84" rx="12" fill="#161b22" stroke="#f85149" stroke-width="1.4"/>
+<text x="170.0" y="298" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" font-weight="700" fill="#f85149" text-anchor="middle" >FAILED</text>
+<text x="170.0" y="320" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="400" fill="#9aa7b4" text-anchor="middle" >validation or backfill failed;</text>
+<text x="170.0" y="336" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="400" fill="#9aa7b4" text-anchor="middle" >fix the manifest and retry</text>
+<rect x="300" y="268" width="200" height="84" rx="12" fill="#161b22" stroke="#e3b341" stroke-width="1.4"/>
+<text x="400.0" y="298" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" font-weight="700" fill="#e3b341" text-anchor="middle" >BLOCKED</text>
+<text x="400.0" y="320" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="400" fill="#9aa7b4" text-anchor="middle" >retire held by active leases, or</text>
+<text x="400.0" y="336" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="400" fill="#9aa7b4" text-anchor="middle" >rollback has no verified inverse</text>
+<rect x="530" y="268" width="300" height="84" rx="12" fill="#161b22" stroke="#f778ba" stroke-width="1.4"/>
+<text x="680.0" y="298" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#f778ba" text-anchor="middle" >ROLLING_BACK › ROLLED_BACK</text>
+<text x="680.0" y="320" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="400" fill="#9aa7b4" text-anchor="middle" >inverse backfill runs, old head</text>
+<text x="680.0" y="336" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="400" fill="#9aa7b4" text-anchor="middle" >restored, new revision retired</text>
+<path d="M206.0,196 C206.0,232 170,232 170,264" fill="none" stroke="#f85149" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#arrR)"/>
+<path d="M450.0,196 C450.0,222 196,222 196,264" fill="none" stroke="#f85149" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#arrR)"/>
+<path d="M694.0,196 C694.0,228 440,228 440,264" fill="none" stroke="#e3b341" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#arrA)"/>
+<path d="M602.0,196 C602.0,240 640,240 640,264" fill="none" stroke="#f778ba" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#arrK)"/>
+<rect x="282" y="226" width="336" height="22" rx="4" fill="#0d1117" stroke="#0d1117" stroke-width="1.2"/>
+<text x="450" y="241" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="700" fill="#f85149" text-anchor="middle" letter-spacing="1.6" >WHEN IT DOESN&#x27;T GO STRAIGHT THROUGH</text>
+<text x="450" y="392" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" font-weight="400" fill="#9aa7b4" text-anchor="middle" >Rollback is allowed only with a verified inverse transform — otherwise the migration stops at BLOCKED with the reason recorded.</text>
+<text x="450" y="416" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" font-weight="400" fill="#9aa7b4" text-anchor="middle" >Retire is blocked while any client lease still pins the old revision.  Nothing is silently overwritten, ever.</text>
+</svg>

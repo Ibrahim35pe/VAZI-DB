@@ -1,0 +1,100 @@
+//! vazi-server binary: VZP/1 server in the foreground.
+//! Usage: vazi-server [--config file] [--host H] [--port P]
+//!        [--data-dir D] [--database NAME] [--allow-anonymous]
+//! Environment VAZI_* overrides config file values; flags override both.
+//! First admin: VAZI_ADMIN_USER / VAZI_ADMIN_PASSWORD (created only
+//! when no users exist). Stop with SIGINT/SIGTERM (graceful).
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use vazi_server::{serve_forever, ServerConfig};
+
+fn main() -> ExitCode {
+    vazi_core::apply_legacy_env_aliases();
+    let args: Vec<String> = std::env::args().collect();
+    match run(&args[1..]) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("vazi-server: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    let mut config = ServerConfig::default();
+    let mut i = 0;
+    // First pass: --config so file values load before env/flags.
+    while i < args.len() {
+        if args[i] == "--config" {
+            let path = args.get(i + 1).ok_or("--config needs a value")?;
+            config = ServerConfig::from_file(&PathBuf::from(path)).map_err(|e| e.to_string())?;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    config.apply_env();
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let value = |i: usize| {
+            args.get(i + 1)
+                .cloned()
+                .ok_or(format!("{flag} needs a value"))
+        };
+        match flag {
+            "--config" => i += 2,
+            "--host" => {
+                config.host = value(i)?;
+                i += 2;
+            }
+            "--port" => {
+                config.port = value(i)?.parse().map_err(|_| "invalid --port")?;
+                i += 2;
+            }
+            "--data-dir" => {
+                config.data_dir = PathBuf::from(value(i)?);
+                i += 2;
+            }
+            "--database" => {
+                config.database = Some(value(i)?);
+                i += 2;
+            }
+            "--allow-anonymous" => {
+                config.allow_anonymous = true;
+                i += 1;
+            }
+            "--http-port" => {
+                config
+                    .set("http_port", &value(i)?)
+                    .map_err(|e| e.to_string())?;
+                i += 2;
+            }
+            "--pg-port" => {
+                config
+                    .set("pg_port", &value(i)?)
+                    .map_err(|e| e.to_string())?;
+                i += 2;
+            }
+            "--rate-limit" => {
+                config.rate_limit_per_minute =
+                    value(i)?.parse().map_err(|_| "invalid --rate-limit")?;
+                i += 2;
+            }
+            "--help" | "-h" => {
+                println!(
+                    "vazi-server {}\nusage: vazi-server [--config file] [--host H] [--port P] [--http-port P|off] [--pg-port P|off] [--rate-limit N] [--data-dir D] [--database NAME] [--allow-anonymous]\nenv: VAZI_HOST VAZI_PORT VAZI_HTTP_PORT VAZI_PG_PORT VAZI_RATE_LIMIT_PER_MINUTE VAZI_DATA_DIR VAZI_DATABASE VAZI_ADMIN_USER VAZI_ADMIN_PASSWORD VAZI_ALLOW_ANONYMOUS",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return Ok(());
+            }
+            "--version" | "-V" => {
+                println!("vazi-server {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            other => return Err(format!("unknown flag {other}; try --help")),
+        }
+    }
+    serve_forever(config).map_err(|e| e.to_string())
+}

@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- UNTESTED-NO-TOOLCHAIN: never built (no Java/Maven here). -->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>io.vazi</groupId>
+  <artifactId>vazi-java</artifactId>
+  <version>0.1.0</version>
+  <packaging>jar</packaging>
+  <name>Vazi DB Java SDK (UNTESTED-NO-TOOLCHAIN)</name>
+  <description>Vazi DB Java client SDK over VZP/1 (NOT PUBLISHED; UNTESTED-NO-TOOLCHAIN until CI runs it)</description>
+  <url>https://github.com/Ibrahim35pe/vazi</url>
+  <licenses>
+    <license><name>Apache License, Version 2.0</name>
+      <url>https://www.apache.org/licenses/LICENSE-2.0.txt</url></license>
+  </licenses>
+  <developers>
+    <developer><id>ibrahim</id><name>Ibrahim</name></developer>
+  </developers>
+  <scm>
+    <connection>scm:git:https://github.com/Ibrahim35pe/vazi.git</connection>
+    <developerConnection>scm:git:https://github.com/Ibrahim35pe/vazi.git</developerConnection>
+    <url>https://github.com/Ibrahim35pe/vazi</url>
+  </scm>
+  <properties>
+    <maven.compiler.release>17</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <junit.version>5.10.2</junit.version>
+  </properties>
+  <dependencies>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <version>${junit.version}</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <version>3.2.5</version>
+      </plugin>
+      <!-- Maven Central requires sources + javadoc jars. These run on
+           `mvn verify`; signing/deploy stay gated in the release
+           workflow (see packaging/PUBLISHING.md). NOT PUBLISHED. -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-source-plugin</artifactId>
+        <version>3.3.1</version>
+        <executions><execution><id>attach-sources</id>
+          <goals><goal>jar-no-fork</goal></goals></execution></executions>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-javadoc-plugin</artifactId>
+        <version>3.6.3</version>
+        <executions><execution><id>attach-javadocs</id>
+          <goals><goal>jar</goal></goals></execution></executions>
+        <configuration><doclint>none</doclint></configuration>
+      </plugin>
+    </plugins>
+  </build>
+</project>

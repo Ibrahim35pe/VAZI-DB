@@ -1,0 +1,52 @@
+name: Start VAZI server
+description: >-
+  Build vazi-server (debug) and start it in the background with a
+  throwaway data dir and admin user, for SDK live-conformance tests.
+  The seven non-Rust/TS/Python SDKs and the JDBC driver expect a
+  server already running: VAZI_TEST_PORT + VAZI_PASSWORD (admin).
+  This action has never run yet — first run is on Ibrahim's repo.
+
+inputs:
+  port:
+    description: VZP/1 port
+    default: "17654"
+  http-port:
+    description: HTTP REST port (health check)
+    default: "17655"
+  password:
+    description: Admin password (CI-only throwaway)
+    default: "ci-admin-password"
+
+runs:
+  using: composite
+  steps:
+    - name: Build vazi-server
+      shell: bash
+      run: cargo build -p vazi-server
+    - name: Start vazi-server in background
+      shell: bash
+      env:
+        VAZI_ADMIN_PASSWORD: ${{ inputs.password }}
+        # Test-speed hashing only; never use 1000 outside CI.
+        VAZI_PBKDF2_ITERATIONS: "1000"
+      run: |
+        mkdir -p "$RUNNER_TEMP/vazi-data"
+        nohup ./target/debug/vazi-server \
+          --data-dir "$RUNNER_TEMP/vazi-data" \
+          --host 127.0.0.1 \
+          --port "${{ inputs.port }}" \
+          --http-port "${{ inputs.http-port }}" \
+          > "$RUNNER_TEMP/vazi-server.log" 2>&1 &
+        echo $! > "$RUNNER_TEMP/vazi-server.pid"
+        for i in $(seq 1 100); do
+          if curl -fsS "http://127.0.0.1:${{ inputs.http-port }}/v1/health" >/dev/null 2>&1; then
+            echo "vazi-server healthy on VZP ${{ inputs.port }} / HTTP ${{ inputs.http-port }}"
+            curl -fsS "http://127.0.0.1:${{ inputs.http-port }}/v1/health"
+            echo
+            exit 0
+          fi
+          sleep 0.2
+        done
+        echo "vazi-server did not become healthy; log:"
+        cat "$RUNNER_TEMP/vazi-server.log"
+        exit 1

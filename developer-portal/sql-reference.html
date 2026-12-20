@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SQL Reference — Vazi DB Developer Portal</title><meta name="description" content="Vazi DB SQL Reference">
+<link rel="stylesheet" href="assets/portal.css"></head><body>
+<header class="top"><a class="brand" href="index.html">VAZI<span>DB</span></a>
+<nav><a href="index.html"><span data-en="Home" data-ar="الرئيسية">Home</span></a><a href="getting-started.html"><span data-en="Getting Started" data-ar="البدء">Getting Started</span></a><a href="installation.html"><span data-en="Installation" data-ar="التثبيت">Installation</span></a><a href="sql-reference.html" class=active><span data-en="SQL Reference" data-ar="مرجع SQL">SQL Reference</span></a><a href="schema-evolution.html"><span data-en="Schema Evolution" data-ar="تطور المخطط">Schema Evolution</span></a><a href="sdk.html"><span data-en="SDKs" data-ar="حزم SDK">SDKs</span></a><a href="api-reference.html"><span data-en="API Reference" data-ar="مرجع API">API Reference</span></a><a href="compatibility.html"><span data-en="Compatibility" data-ar="التوافق">Compatibility</span></a><a href="downloads.html"><span data-en="Downloads" data-ar="التنزيلات">Downloads</span></a><a href="playground.html"><span data-en="Playground" data-ar="ساحة التجربة">Playground</span></a><a href="api-explorer.html"><span data-en="API Explorer" data-ar="مستكشف API">API Explorer</span></a></nav>
+<div class="tools"><form class="searchbox" action="search.html" method="get"><input name="q" type="search" placeholder="Search / بحث" aria-label="Search"><button type="submit">⌕</button></form>
+<button id="langToggle" type="button">العربية</button><a class="studio-link" href="/studio/">Studio</a></div></header>
+<main><section class="hero"><h1><span data-en="SQL reference" data-ar="مرجع SQL">SQL reference</span></h1><p class="lead"><span data-en="The implemented subset — tested — plus the limits, stated plainly." data-ar="الجزء المنفّذ والمُختبَر — والحدود مذكورة بوضوح.">The implemented subset — tested — plus the limits, stated plainly.</span></p></section><h2 data-en="Statements" data-ar="العبارات">Statements</h2>
+<table><thead><tr><th>Statement</th><th data-en="Notes" data-ar="ملاحظات">Notes</th></tr></thead><tbody>
+<tr><td><code>CREATE TABLE t (col TYPE [PRIMARY KEY|NOT NULL|UNIQUE|DEFAULT v], …)</code></td><td>Commits a new schema revision; allocates stable FieldIDs</td></tr>
+<tr><td><code>ALTER TABLE t RENAME TO … / RENAME COLUMN a TO b / ADD COLUMN … / DROP COLUMN … / ALTER COLUMN c TYPE …</code></td><td>Rename keeps FieldId; drop retires (history kept); type change flags transform_required</td></tr>
+<tr><td><code>DROP TABLE t</code> · <code>CREATE [UNIQUE] INDEX i ON t (col)</code></td><td>Single-column indexes; B+Tree rebuilt from heap on open</td></tr>
+<tr><td><code>INSERT INTO t [(cols)] VALUES (…), (…) [RETURNING …]</code></td><td>Multi-row; params <code>?</code> / <code>$1</code>; INSERT..SELECT</td></tr>
+<tr><td><code>SELECT … FROM t [JOIN|LEFT JOIN … ON …] WHERE … GROUP BY … HAVING … ORDER BY … LIMIT n OFFSET m</code></td><td>Aggregates COUNT/SUM/AVG/MIN/MAX; DISTINCT</td></tr>
+<tr><td><code>UPDATE t SET c = v WHERE …</code> · <code>DELETE FROM t WHERE …</code></td><td>MVCC write-write conflicts are errors, never silent overwrites</td></tr>
+<tr><td><code>BEGIN [ISOLATION LEVEL READ COMMITTED|REPEATABLE READ|SERIALIZABLE]</code> · <code>COMMIT</code> · <code>ROLLBACK</code></td><td>SERIALIZABLE = SSI-lite read-set validation (exact rule in FEATURE_STATUS)</td></tr>
+<tr><td><code>EXPLAIN [ANALYZE] SELECT …</code></td><td>ANALYZE reports measured rows and time</td></tr>
+</tbody></table>
+<h2 data-en="Types" data-ar="الأنواع">Types</h2>
+<pre><code>BOOLEAN  SMALLINT/INT16  INTEGER/INT32  BIGINT/INT64  UINT64  DOUBLE/FLOAT64
+DECIMAL(p,s)  TEXT  BINARY/BLOB  UUID  JSON  DATE  TIME  TIMESTAMP
+MONEY(USD)  PERCENTAGE  EMAIL  PHONE  GEO</code></pre><p class="lang-en">Semantic types are validated on write (email/phone shape, geo ranges, money minor units + currency) and travel over REST as <code>$type</code>-wrapped JSON, e.g. <code>{"$type":"money","minor":"1050","currency":"USD","value":"10.50"}</code>.</p><p class="lang-ar" lang="ar">الأنواع الدلالية تُتحقق عند الكتابة وتنتقل عبر REST بصيغة JSON موسومة بـ<code>$type</code>.</p><h2 data-en="Known limits (today)" data-ar="حدود معروفة (اليوم)">Known limits (today)</h2>
+<ul>
+<li data-en="DDL is non-transactional; single-column PK/indexes; no FK / CHECK / subqueries / UNION yet." data-ar="DDL غير معاملاتي؛ لا مفاتيح خارجية أو استعلامات فرعية بعد.">DDL is non-transactional; single-column PK/indexes; no FK / CHECK / subqueries / UNION yet.</li>
+<li data-en="Records must fit in one ~8 KB page (no overflow pages yet); old MVCC versions are not vacuumed yet." data-ar="السجلات يجب أن تناسب صفحة ~8KB.">Records must fit in one ~8 KB page (no overflow pages yet); old MVCC versions are not vacuumed yet.</li>
+<li data-en="JSON is structurally validated; no JSON path query engine yet." data-ar="JSON مُتحقق بنيويًا فقط.">JSON is structurally validated; no JSON path query engine yet.</li>
+</ul>
+<p><a href="playground.html" data-en="Run these statements live in the Playground →" data-ar="شغّلها حيًا في ساحة التجربة ←">Run these statements live in the Playground →</a></p></main>
+<footer><span data-en="Vazi DB — independent Rust database. Plain HTTP only (TLS planned); use on loopback/trusted networks." data-ar="Vazi DB — قاعدة بيانات Rust مستقلة. HTTP فقط حاليًا (TLS مخطط); استخدمها على شبكات موثوقة.">Vazi DB — independent Rust database. Plain HTTP only (TLS planned); use on loopback/trusted networks.</span>
+<a href="/studio/">VAZI Studio</a> · <a href="/v1/openapi.yaml">OpenAPI</a></footer>
+<script src="assets/search-index.js"></script><script src="assets/portal.js"></script></body></html>

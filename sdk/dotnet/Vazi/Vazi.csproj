@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- UNTESTED-NO-TOOLCHAIN: never built (no .NET SDK here). -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Vazi</RootNamespace>
+    <AssemblyName>Vazi</AssemblyName>
+    <PackageId>Vazi.Database</PackageId>
+    <Version>0.1.0</Version>
+    <Description>Vazi DB .NET client SDK over VZP/1 (UNTESTED-NO-TOOLCHAIN)</Description>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <Authors>Ibrahim</Authors>
+    <Company>Ibrahim</Company>
+    <Product>Vazi DB</Product>
+    <PackageProjectUrl>https://github.com/Ibrahim35pe/vazi</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/Ibrahim35pe/vazi.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>database;sql;vazi;schema-evolution;mvcc</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <!-- Deterministic, symbol package for NuGet readiness. NOT PUBLISHED. -->
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="../README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+</Project>

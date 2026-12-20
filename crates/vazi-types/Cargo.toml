@@ -1,0 +1,17 @@
+[package]
+name = "vazi-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# Intended for crates.io once Ibrahim publishes (NOT PUBLISHED yet).
+publish = true
+description = "Vazi DB Phase 0: core data types and versioned binary value encoding"
+
+[dependencies]
+vazi-core = { path = "../vazi-core", version = "0.1.0" }
+
+[lints]
+workspace = true

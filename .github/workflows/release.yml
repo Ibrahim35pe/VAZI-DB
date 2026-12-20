@@ -1,0 +1,446 @@
+# Vazi DB release workflow.
+#
+# STATUS: never run (no GitHub remote from the build machine), and
+# NOTHING has been published to any registry. Safety model:
+#
+#   * Pushing a v* tag only builds binaries + checksums + SBOM and
+#     creates a DRAFT GitHub Release. Ibrahim reviews and publishes
+#     the draft by hand.
+#   * Registry publishing (crates.io, npm, PyPI, Maven, NuGet,
+#     pub.dev, GHCR, VS Code Marketplace) NEVER happens on tag push.
+#     It requires ALL of: manual workflow_dispatch on a v* tag ref,
+#     the publish_registries input set to true, the protected
+#     `release` environment (configure required reviewers in repo
+#     settings), and the registry secrets being present — each job
+#     fails closed if its secret is missing.
+#   * Packagist and Go modules have no push step: they index the
+#     GitHub repo/tag (see packaging/PUBLISHING.md).
+#
+# Checklist of Ibrahim's account steps: packaging/PUBLISHING.md.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish_registries:
+        description: "Publish to registries (requires v* tag ref, release environment approval, and secrets)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-versions:
+    name: Tag matches manifest versions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check versions against tag
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          echo "tag version: $tag"
+          python3 scripts/check-versions.py --expect "$tag"
+
+  build-binaries:
+    name: Build binaries (${{ matrix.target }})
+    needs: verify-versions
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release --locked --target ${{ matrix.target }} -p vazi-cli -p vazi-server
+      - name: Package archive (unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          stage="vazi-db-${version}-${{ matrix.target }}"
+          mkdir -p "dist/$stage"
+          cp "target/${{ matrix.target }}/release/vazi" "dist/$stage/"
+          cp "target/${{ matrix.target }}/release/vazi-server" "dist/$stage/"
+          cp LICENSE README.md CHANGELOG.md "dist/$stage/"
+          tar -czf "dist/${stage}.tar.gz" -C dist "$stage"
+          rm -rf "dist/$stage"
+          ls -l dist
+      - name: Package archive (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME -replace '^v',''
+          $stage = "vazi-db-$version-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force "dist/$stage" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/vazi.exe" "dist/$stage/"
+          Copy-Item "target/${{ matrix.target }}/release/vazi-server.exe" "dist/$stage/"
+          Copy-Item LICENSE, README.md, CHANGELOG.md "dist/$stage/"
+          Compress-Archive -Path "dist/$stage" -DestinationPath "dist/$stage.zip"
+          Remove-Item -Recurse "dist/$stage"
+          Get-ChildItem dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  sbom:
+    name: SBOM (SPDX JSON)
+    needs: verify-versions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate SBOM with Syft
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: vazi-db-sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: vazi-db-sbom.spdx.json
+          if-no-files-found: error
+
+  github-release:
+    name: Draft GitHub Release (manual publish)
+    needs: [build-binaries, sbom]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Checksums
+        working-directory: artifacts
+        run: |
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create DRAFT release (Ibrahim publishes by hand)
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: artifacts/*
+          body: |
+            Vazi DB ${{ github.ref_name }} — DRAFT, review before publishing.
+
+            Binaries: `vazi` (CLI) + `vazi-server` per platform archive.
+            Verify downloads against `SHA256SUMS`. SBOM: `vazi-db-sbom.spdx.json`.
+
+            Registry packages (crates.io/npm/PyPI/...) are NOT published
+            by this workflow unless separately dispatched with
+            publish_registries=true; see packaging/PUBLISHING.md.
+
+  # ---- Registry publishing: gated, fail-closed ---------------------
+  # Every job below requires: workflow_dispatch + publish_registries
+  # + v* tag ref + `release` environment approval + its secret.
+
+  publish-crates:
+    name: Publish crates.io (gated)
+    needs: verify-versions
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.publish_registries &&
+      startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require CARGO_REGISTRY_TOKEN secret
+        env:
+          TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::CARGO_REGISTRY_TOKEN secret is not set; refusing to publish."
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Publish in dependency order (retry for index propagation)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          for crate in vazi-core vazi-types vazi-crypto vazi-wal \
+              vazi-storage vazi-catalog vazi-transform vazi-schema \
+              vazi-txn vazi-sql vazi-evolution vazi-consensus \
+              vazi-protocol vazi-server \
+              vazi-rs vazi-cli; do
+            echo "=== publishing $crate"
+            for attempt in 1 2 3 4 5; do
+              if cargo publish -p "$crate" --locked; then
+                break
+              fi
+              if [ "$attempt" = "5" ]; then
+                echo "::error::cargo publish failed for $crate"
+                exit 1
+              fi
+              echo "retrying $crate in 30s (index propagation?)"
+              sleep 30
+            done
+          done
+
+  publish-npm:
+    name: Publish npm @vazi/database (gated)
+    needs: verify-versions
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.publish_registries &&
+      startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require NPM_TOKEN secret
+        env:
+          TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::NPM_TOKEN secret is not set; refusing to publish."
+            exit 1
+          fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: npm publish
+        working-directory: sdk/typescript
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public
+
+  publish-pypi:
+    name: Publish PyPI vazi-python (gated)
+    needs: verify-versions
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.publish_registries &&
+      startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require PYPI_API_TOKEN secret (or configure trusted publishing and remove this check)
+        env:
+          TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::PYPI_API_TOKEN secret is not set; refusing to publish."
+            exit 1
+          fi
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build sdist/wheel
+        run: |
+          python3 -m pip install --upgrade build
+          python3 -m build sdk/python --outdir dist-pypi
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-pypi
+          password: ${{ secrets.PYPI_API_TOKEN }}
+
+  publish-maven:
+    name: Publish Maven Central java/kotlin/jdbc (gated)
+    needs: verify-versions
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.publish_registries &&
+      startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require Maven Central + GPG secrets
+        env:
+          MAVEN_USERNAME: ${{ secrets.MAVEN_USERNAME }}
+          MAVEN_PASSWORD: ${{ secrets.MAVEN_PASSWORD }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          for v in MAVEN_USERNAME MAVEN_PASSWORD GPG_PRIVATE_KEY GPG_PASSPHRASE; do
+            if [ -z "${!v}" ]; then
+              echo "::error::$v secret is not set; refusing to publish."
+              exit 1
+            fi
+          done
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+          server-id: central
+          server-username: MAVEN_USERNAME
+          server-password: MAVEN_PASSWORD
+          gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+          gpg-passphrase: GPG_PASSPHRASE
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      # NOTE: the exact Central Portal deploy plugin/endpoint must be
+      # confirmed when Ibrahim creates the io.vazi namespace; these
+      # commands are the standard shape, not a proven publish.
+      - name: Deploy Java SDK + JDBC (Maven) and Kotlin SDK (Gradle)
+        env:
+          MAVEN_USERNAME: ${{ secrets.MAVEN_USERNAME }}
+          MAVEN_PASSWORD: ${{ secrets.MAVEN_PASSWORD }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          mvn -B -f sdk/java/pom.xml deploy -DskipTests
+          mvn -B -f drivers/jdbc/pom.xml deploy -DskipTests
+          gradle -p sdk/kotlin publish --console=plain
+
+  publish-nuget:
+    name: Publish NuGet Vazi.Database (gated)
+    needs: verify-versions
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.publish_registries &&
+      startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require NUGET_API_KEY secret
+        env:
+          TOKEN: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::NUGET_API_KEY secret is not set; refusing to publish."
+            exit 1
+          fi
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Pack + push
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          dotnet pack sdk/dotnet/Vazi/Vazi.csproj -c Release -o dist-nuget
+          dotnet nuget push "dist-nuget/*.nupkg" \
+            --api-key "$NUGET_API_KEY" \
+            --source https://api.nuget.org/v3/index.json
+
+  publish-pubdev:
+    name: Publish pub.dev vazi (gated)
+    needs: verify-versions
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.publish_registries &&
+      startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require PUB_CREDENTIALS secret
+        env:
+          TOKEN: ${{ secrets.PUB_CREDENTIALS }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::PUB_CREDENTIALS secret is not set; refusing to publish."
+            exit 1
+          fi
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+      - name: dart pub publish
+        working-directory: sdk/dart
+        env:
+          PUB_CREDENTIALS: ${{ secrets.PUB_CREDENTIALS }}
+        run: |
+          mkdir -p "$HOME/.config/dart"
+          printf '%s' "$PUB_CREDENTIALS" > "$HOME/.config/dart/pub-credentials.json"
+          dart pub get
+          dart pub publish --force
+
+  publish-docker:
+    name: Publish GHCR image (gated)
+    needs: verify-versions
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.publish_registries &&
+      startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Log in to GHCR (built-in GITHUB_TOKEN; no extra secret)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compute lowercase image name (GHCR requires lowercase)
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - name: Build + push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.image.outputs.name }}:${{ github.ref_name }}
+            ${{ steps.image.outputs.name }}:latest
+
+  publish-vscode:
+    name: Publish VS Code Marketplace (gated)
+    needs: verify-versions
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.publish_registries &&
+      startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require VSCE_PAT secret
+        env:
+          TOKEN: ${{ secrets.VSCE_PAT }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::VSCE_PAT secret is not set; refusing to publish."
+            exit 1
+          fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: vsce publish
+        working-directory: tools/vscode-vazi
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: npx --yes @vscode/vsce publish --pat "$VSCE_PAT"

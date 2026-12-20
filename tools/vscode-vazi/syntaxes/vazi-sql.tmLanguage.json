@@ -1,0 +1,98 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "VAZI SQL",
+  "scopeName": "source.vazi-sql",
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#types"
+    },
+    {
+      "include": "#functions"
+    },
+    {
+      "include": "#parameters"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-dash.vazi-sql",
+          "match": "--.*$"
+        },
+        {
+          "name": "comment.block.vazi-sql",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.single.vazi-sql",
+          "begin": "'",
+          "end": "'",
+          "patterns": [
+            {
+              "name": "constant.character.escape.vazi-sql",
+              "match": "''"
+            }
+          ]
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.vazi-sql",
+          "match": "\\b\\d+(\\.\\d+)?\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.vazi-sql",
+          "match": "(?i)\\b(SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|ALTER|DROP|INDEX|UNIQUE|PRIMARY|KEY|NOT|NULL|DEFAULT|JOIN|LEFT|ON|GROUP|BY|HAVING|ORDER|LIMIT|OFFSET|DISTINCT|AS|AND|OR|IS|IN|LIKE|BETWEEN|BEGIN|COMMIT|ROLLBACK|TRANSACTION|ISOLATION|LEVEL|EXPLAIN|ANALYZE|SHOW|TABLES|DESCRIBE|RENAME|COLUMN|ADD|TO|ASC|DESC|COUNT|SUM|AVG|MIN|MAX)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.vazi-sql",
+          "match": "(?i)\\b(BIGINT|INT|SMALLINT|UBIGINT|TEXT|VARCHAR|BOOLEAN|DOUBLE|DECIMAL|UUID|JSON|DATE|TIME|TIMESTAMP|MONEY|PERCENTAGE|EMAIL|PHONE|GEO|BINARY)\\b"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "support.function.vazi-sql",
+          "match": "(?i)\\b(lower|upper|length|abs|coalesce|now|gen_random_uuid)\\s*(?=\\()"
+        }
+      ]
+    },
+    "parameters": {
+      "patterns": [
+        {
+          "name": "variable.parameter.vazi-sql",
+          "match": "(\\?|\\$\\d+)"
+        }
+      ]
+    }
+  }
+}

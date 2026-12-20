@@ -1,0 +1,36 @@
+# Vazi DB GitLab CI. NOTE: not run yet (no GitLab remote connected
+# from the build machine); commands mirror the local test commands.
+stages:
+  - test
+
+rust:
+  stage: test
+  image: rust:1-slim
+  script:
+    - rustup component add clippy rustfmt
+    - cargo fmt --all -- --check
+    - cargo clippy --workspace --all-targets -- -D warnings
+    - cargo build -p vazi-server -p vazi-cli
+    - cargo test --workspace
+
+typescript:
+  stage: test
+  image: node:22-bookworm
+  before_script:
+    - apt-get update && apt-get install -y curl build-essential
+    - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+    - export PATH="$HOME/.cargo/bin:$PATH"
+  script:
+    - cargo build -p vazi-server -p vazi-cli
+    - node --test sdk/typescript/test/*.test.js
+
+python:
+  stage: test
+  image: python:3.12-slim
+  before_script:
+    - apt-get update && apt-get install -y curl build-essential
+    - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+    - export PATH="$HOME/.cargo/bin:$PATH"
+  script:
+    - cargo build -p vazi-server -p vazi-cli
+    - python3 -m unittest discover -s sdk/python/tests -v

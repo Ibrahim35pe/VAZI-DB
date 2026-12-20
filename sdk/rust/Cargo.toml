@@ -1,0 +1,30 @@
+[package]
+name = "vazi-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# Intended for crates.io once Ibrahim publishes (NOT PUBLISHED yet).
+publish = true
+description = "Vazi DB Rust client SDK over VZP/1 (Phase 8)"
+
+[lib]
+name = "vazi_rs"
+
+[dependencies]
+vazi-core = { path = "../../crates/vazi-core", version = "0.1.0" }
+vazi-types = { path = "../../crates/vazi-types", version = "0.1.0" }
+vazi-protocol = { path = "../../crates/vazi-protocol", version = "0.1.0" }
+
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = "1.16"
+
+[dev-dependencies]
+vazi-server = { path = "../../crates/vazi-server", version = "0.1.0" }
+vazi-sql = { path = "../../crates/vazi-sql", version = "0.1.0" }
+vazi-crypto = { path = "../../crates/vazi-crypto", version = "0.1.0" }
+
+[lints]
+workspace = true

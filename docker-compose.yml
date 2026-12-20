@@ -1,0 +1,82 @@
+# Vazi DB local stack — UNBUILT on the build machine (no Docker
+# daemon there); first real build is the CI docker job. The server
+# entrypoint/env and the studio proxy were proven natively
+# (docs/CI.md). Nothing here is published to any registry.
+#
+#   docker compose up --build
+#   VAZI Studio (embedded):  http://127.0.0.1:7655/studio/
+#   VAZI Studio (service):   http://127.0.0.1:8078/
+#   Demo game صيّاد النجوم:    http://127.0.0.1:8077/
+#   REST health:              http://127.0.0.1:7655/v1/health
+#
+# Set a real admin password before first start:
+#   VAZI_ADMIN_PASSWORD='...' docker compose up --build
+# The default below is a DEV-ONLY placeholder; ports are bound to
+# loopback so it is not reachable from the network as-is. The admin
+# user is created on first start only (empty data volume).
+
+services:
+  vazi:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: vazi-db:0.1.0
+    environment:
+      VAZI_HOST: "0.0.0.0"
+      VAZI_PORT: "7654"
+      VAZI_HTTP_PORT: "7655"
+      VAZI_DATA_DIR: "/data"
+      VAZI_ADMIN_USER: "${VAZI_ADMIN_USER:-admin}"
+      # DEV-ONLY default — override in your shell/.env for real use.
+      VAZI_ADMIN_PASSWORD: "${VAZI_ADMIN_PASSWORD:-vazi-dev-password-change-me}"
+      # TLS (optional): mount certs and set these, e.g.
+      # VAZI_TLS_CERT: "/certs/cert.pem"
+      # VAZI_TLS_KEY: "/certs/key.pem"
+      # VAZI_TLS_REQUIRE: "true"
+      # Or dev self-signed: VAZI_TLS_SELF_SIGNED: "true"
+    ports:
+      - "127.0.0.1:7654:7654"   # VZP/1
+      - "127.0.0.1:7655:7655"   # HTTP REST + WebSocket + /studio + /portal
+    volumes:
+      - vazi-data:/data
+    restart: unless-stopped
+
+  # Standalone Studio UI. Studio is also embedded in the vazi image
+  # at :7655/studio/ — this service exists so the UI can run/scale
+  # separately; it proxies /v1 to vazi (REST has no CORS headers).
+  studio:
+    build:
+      context: .
+      dockerfile: studio/Dockerfile
+    image: vazi-studio:0.1.0
+    environment:
+      VAZI_HTTP_URL: "http://vazi:7655"
+    ports:
+      - "127.0.0.1:8078:8078"
+    depends_on:
+      vazi:
+        condition: service_healthy
+    restart: unless-stopped
+
+  demo-game:
+    build:
+      context: .
+      dockerfile: examples/demo-game/Dockerfile
+    image: vazi-demo-game:0.1.0
+    environment:
+      VAZI_HOST: "vazi"
+      VAZI_PORT: "7654"
+      VAZI_HTTP_PORT: "7655"
+      VAZI_USER: "${VAZI_ADMIN_USER:-admin}"
+      VAZI_PASSWORD: "${VAZI_ADMIN_PASSWORD:-vazi-dev-password-change-me}"
+      GAME_HOST: "0.0.0.0"
+      GAME_PORT: "8077"
+    ports:
+      - "127.0.0.1:8077:8077"
+    depends_on:
+      vazi:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  vazi-data:

@@ -1,0 +1,19 @@
+[package]
+name = "vazi-fuzz"
+version = "0.1.0"
+publish = false
+edition = "2021"
+license = "Apache-2.0"
+description = "Deterministic mutation fuzz harness for the VAZI SQL parser and VZP/1 frame parser (no external crates)"
+
+# Detached from the main workspace on purpose: this crate must never
+# change the shipped workspace members or Cargo.lock.
+[workspace]
+
+[dependencies]
+vazi-sql = { path = "../crates/vazi-sql" }
+vazi-protocol = { path = "../crates/vazi-protocol" }
+vazi-types = { path = "../crates/vazi-types" }
+
+[profile.release]
+opt-level = 2

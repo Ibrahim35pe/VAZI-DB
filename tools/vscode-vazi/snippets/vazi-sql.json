@@ -1,0 +1,54 @@
+{
+  "Create table": {
+    "prefix": "vazi-create-table",
+    "body": [
+      "CREATE TABLE ${1:users} (",
+      "    id BIGINT PRIMARY KEY,",
+      "    name TEXT NOT NULL,",
+      "    balance MONEY(${2:USD}) DEFAULT 0",
+      ");"
+    ],
+    "description": "VAZI CREATE TABLE with semantic money type"
+  },
+  "Insert with params": {
+    "prefix": "vazi-insert",
+    "body": [
+      "INSERT INTO ${1:users} (id, name, balance) VALUES (?, ?, ?);"
+    ],
+    "description": "Parameterized INSERT (? placeholders)"
+  },
+  "Select pinned revision note": {
+    "prefix": "vazi-select",
+    "body": [
+      "SELECT ${1:*} FROM ${2:users} WHERE ${3:id} = ? ORDER BY ${3:id} LIMIT ${4:100};"
+    ],
+    "description": "Parameterized SELECT"
+  },
+  "Transaction": {
+    "prefix": "vazi-transaction",
+    "body": [
+      "BEGIN ISOLATION LEVEL ${1|SERIALIZABLE,REPEATABLE READ,READ COMMITTED|};",
+      "$0",
+      "COMMIT;"
+    ],
+    "description": "Transaction with isolation level"
+  },
+  "Migration manifest": {
+    "prefix": "vazi-migration",
+    "body": [
+      "id: ${1:price-to-money}",
+      "description: ${2:price_cents BIGINT to price Money USD}",
+      "from_revision: ${3:1}",
+      "operations:",
+      "  - type: type-change",
+      "    table: ${4:products}",
+      "    field: ${5:price_cents}",
+      "    new_name: ${6:price}",
+      "    new_type: Money<${7:USD}>",
+      "    transformation:",
+      "      forward: \"decimal(${5:price_cents})/100\"",
+      "      inverse: \"to_int_exact(${6:price}*100)\""
+    ],
+    "description": "VAZI migration manifest (type-change with transform)"
+  }
+}

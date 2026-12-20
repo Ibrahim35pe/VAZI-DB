@@ -1,0 +1,1461 @@
+//! Phase 13: backup / restore / WAL archive / PITR / logical export /
+//! audit-log reading.
+//!
+//! Backup model (honest scope): a backup is a directory containing a
+//! checkpointed copy of the data file (`data.vazi`), the post-checkpoint
+//! WAL, auth/token/audit files when present, a logical SQL export, a
+//! schema-only export, `manifest.txt` and `SHA256SUMS` covering every
+//! file.
+//!
+//! Phase B additions:
+//! - **Encrypted backups** (`--encrypt`, passphrase from
+//!   `VAZI_BACKUP_PASSPHRASE`): every payload file is sealed with
+//!   ChaCha20-Poly1305 (key via Argon2id KDF) as `<name>.enc`; the
+//!   manifest records `encrypted=true`. Restore/verify require the
+//!   passphrase and fail closed without it. Note a plaintext backup of
+//!   an encrypted database still contains `logical.sql` in plaintext —
+//!   use `--encrypt` for backups of encrypted databases.
+//! - **Hot backup**: `POST /v1/admin/backup` on the running server
+//!   (admin) checkpoints and copies under the engine lock, so the
+//!   snapshot is consistent while the server keeps serving (writers
+//!   block during the copy). `vazi backup hot` is the CLI client.
+//!   Plain `backup create` from a second process remains the
+//!   offline/quiesced path.
+//! - **Incremental backup** (`backup incremental --base <prev>`):
+//!   copies only WAL frames with LSN above the previous backup's
+//!   `through_lsn`/`base_lsn`. Restore applies a chain:
+//!   `backup restore <full> <dest> --incremental <inc1> [--incremental
+//!   <inc2> ...]`, validating LSN continuity. If a checkpoint has
+//!   already truncated the needed WAL frames, incremental creation
+//!   fails loudly and a fresh full backup is required.
+//!
+//! PITR: the manifest records `base_lsn` (the checkpoint LSN captured in
+//! the data file). Writes after the backup land in `wal.log` with LSNs
+//! above `base_lsn`; `backup archive-wal` copies that WAL segment out
+//! with checksums. `backup restore --wal-archive <file> --target-lsn N`
+//! restores the base files and installs only WAL frames with
+//! `lsn <= N`; on open, recovery replays committed transactions whose
+//! Commit frame is within the target and discards the rest. Targets
+//! below `base_lsn` are rejected: the base already contains that state
+//! and VAZI has no undo log to go further back.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use vazi_types::Value;
+
+pub const HELP: &str = "vazi backup create <data-dir> <backup-dir> [--encrypt]\n  \
+    vazi backup hot <backup-dir> [--host H] [--http-port P] [--encrypt]   (running server; token: VAZI_TOKEN)\n  \
+    vazi backup incremental <data-dir> <backup-dir> --base <previous-backup-dir> [--encrypt]\n  \
+    vazi backup list <backups-root>\n  \
+    vazi backup verify <backup-dir>\n  \
+    vazi backup restore <backup-dir> <dest-data-dir> [--incremental <dir>]... [--wal-archive <file>] [--target-lsn N] [--force]\n  \
+    vazi backup archive-wal <data-dir> <archive-dir>\n  \
+    vazi backup export <data-dir> <out.sql> [--schema-only]\n  \
+    vazi audit list <data-dir> [--limit N] [--category auth|permission|schema|migration|backup|restore|admin]\n  \
+    vazi database create <root> <name> | list <root> | encrypt <data-dir> | decrypt <data-dir>\n  \
+    vazi diagnostics <data-dir>";
+
+type CmdResult = Result<(), String>;
+
+pub fn dispatch(args: &[String]) -> Option<CmdResult> {
+    match args.first().map(|s| s.as_str()) {
+        Some("backup") => Some(backup_command(&args[1..])),
+        Some("database") => Some(database_command(&args[1..])),
+        Some("diagnostics") => Some(diagnostics_command(&args[1..])),
+        Some("audit") => Some(audit_command(&args[1..])),
+        _ => None,
+    }
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    vazi_protocol::crypto::hex(&vazi_protocol::crypto::sha256(data))
+}
+
+fn now_micros() -> i64 {
+    vazi_core::audit::now_micros()
+}
+
+fn audit(dir: &Path, category: &str, action: &str, outcome: &str, detail: &str) {
+    let _ = vazi_core::audit::append(dir, category, "vazi-cli", action, outcome, detail);
+}
+
+// ---------------------------------------------------------------------------
+// Logical / schema export
+// ---------------------------------------------------------------------------
+
+fn sql_literal(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".into(),
+        Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
+        Value::Int16(v) => v.to_string(),
+        Value::Int32(v) => v.to_string(),
+        Value::Int64(v) => v.to_string(),
+        Value::UInt64(v) => v.to_string(),
+        Value::Float64(v) => {
+            if v.is_finite() {
+                format!("{v:?}")
+            } else {
+                "NULL".into() // non-finite floats have no SQL literal; noted in export header
+            }
+        }
+        Value::Decimal(d) => d.to_string(),
+        Value::Text(s) | Value::Email(s) | Value::Phone(s) | Value::Json(s) => {
+            format!("'{}'", s.replace('\'', "''"))
+        }
+        Value::Binary(b) => format!("'{}'", String::from_utf8_lossy(b).replace('\'', "''")),
+        Value::Uuid(u) => format!("'{u}'"),
+        Value::Date(_) | Value::Time(_) | Value::Timestamp(_) => {
+            format!("'{}'", vazi_sql::format_value(value))
+        }
+        Value::Money(m) => {
+            let exponent: u32 = match m.currency_str().as_str() {
+                "JPY" | "KRW" => 0,
+                "KWD" | "BHD" | "OMR" => 3,
+                _ => 2,
+            };
+            let sign = if m.minor < 0 { "-" } else { "" };
+            let abs = m.minor.unsigned_abs();
+            let scale = 10u128.pow(exponent);
+            if exponent == 0 {
+                format!("{sign}{abs}")
+            } else {
+                format!(
+                    "{sign}{}.{:0width$}",
+                    abs / scale,
+                    abs % scale,
+                    width = exponent as usize
+                )
+            }
+        }
+        Value::Percentage(p) => {
+            // Stored as basis points; SQL literal is the plain percent value.
+            let sign = if p.0 < 0 { "-" } else { "" };
+            let abs = p.0.unsigned_abs();
+            format!("{sign}{}.{:02}", abs / 100, abs % 100)
+        }
+        Value::Geo(g) => format!("'({},{})'", g.lat, g.lon),
+        Value::Float32(v) => {
+            if v.is_finite() {
+                format!("{v:?}")
+            } else {
+                "NULL".into()
+            }
+        }
+        Value::Enum(label) => format!("'{}'", label.replace('\'', "''")),
+        Value::Array(items) => format!(
+            "ARRAY[{}]",
+            items.iter().map(sql_literal).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Interval(iv) => format!("INTERVAL '{iv}'"),
+        Value::Timestamptz(_) => {
+            format!("TIMESTAMPTZ '{}'", vazi_sql::format_value(value))
+        }
+        // Semantic quantities export as the plain amount; the column's
+        // declared unit re-applies on replay (stored unit == column unit).
+        Value::Length(q) | Value::Weight(q) | Value::Temperature(q) | Value::Duration(q) => {
+            q.amount.to_string()
+        }
+    }
+}
+
+/// Schema-only DDL from the live catalog (active tables/columns/indexes).
+pub fn schema_export(db: &vazi_sql::VaziDb) -> String {
+    let catalog = db.catalog_snapshot();
+    let mut out = String::from(
+        "-- Vazi DB schema-only export (Phase 13)\n-- FieldIDs are comments; a logical restore allocates fresh ids in table order.\n",
+    );
+    if let Some(rev) = db.active_schema_revision() {
+        out.push_str(&format!(
+            "-- active schema revision {} fingerprint {}\n",
+            rev.id.0,
+            rev.fingerprint_hex()
+        ));
+    }
+    for table in &catalog.tables {
+        let columns = table.active_columns();
+        if columns.is_empty() {
+            continue;
+        }
+        out.push_str(&format!(
+            "\n-- table {} table_id={}\nCREATE TABLE {} (\n",
+            table.name, table.id, table.name
+        ));
+        let pk_columns: Vec<&str> = columns
+            .iter()
+            .filter(|c| c.primary_key)
+            .map(|c| c.name.as_str())
+            .collect();
+        let composite_pk = pk_columns.len() > 1;
+        for (i, col) in columns.iter().enumerate() {
+            out.push_str(&format!("    {} {}", col.name, col.ty.display()));
+            if col.primary_key && !composite_pk {
+                out.push_str(" PRIMARY KEY");
+            }
+            if !col.nullable && !col.primary_key {
+                out.push_str(" NOT NULL");
+            }
+            if col.unique && !col.primary_key {
+                out.push_str(" UNIQUE");
+            }
+            if let Some(default) = &col.default {
+                out.push_str(&format!(" DEFAULT {}", sql_literal(default)));
+            }
+            let more = i + 1 < columns.len()
+                || composite_pk
+                || !table.foreign_keys.is_empty()
+                || !table.checks.is_empty();
+            if more {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                " -- field_id={} canonical_id={}\n",
+                col.field_id.0, col.canonical_id.0
+            ));
+        }
+        let mut constraints: Vec<String> = Vec::new();
+        if composite_pk {
+            constraints.push(format!("    PRIMARY KEY ({})", pk_columns.join(", ")));
+        }
+        for fk in &table.foreign_keys {
+            let cols: Vec<String> = fk
+                .columns
+                .iter()
+                .filter_map(|fid| table.column_by_field(*fid).map(|c| c.name.clone()))
+                .collect();
+            let (ref_table, ref_cols) = match catalog.table_by_id(fk.ref_table_id) {
+                Some(rt) => (
+                    rt.name.clone(),
+                    fk.ref_columns
+                        .iter()
+                        .filter_map(|fid| rt.column_by_field(*fid).map(|c| c.name.clone()))
+                        .collect::<Vec<_>>(),
+                ),
+                None => (format!("table_{}", fk.ref_table_id), Vec::new()),
+            };
+            constraints.push(format!(
+                "    CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) ON DELETE {} ON UPDATE {}",
+                fk.name,
+                cols.join(", "),
+                ref_table,
+                ref_cols.join(", "),
+                fk.on_delete.as_str().replace('_', " "),
+                fk.on_update.as_str().replace('_', " ")
+            ));
+        }
+        for check in &table.checks {
+            constraints.push(format!(
+                "    CONSTRAINT {} CHECK ({})",
+                check.name, check.expr_sql
+            ));
+        }
+        if !constraints.is_empty() {
+            out.push_str(&constraints.join(",\n"));
+            out.push('\n');
+        }
+        out.push_str(");\n");
+    }
+    for view in &catalog.views {
+        out.push_str(&format!("\nCREATE VIEW {} AS {};\n", view.name, view.sql));
+    }
+    for index in &catalog.indexes {
+        // Skip auto pk/unique indexes: CREATE TABLE already recreates them.
+        if index.name.starts_with("pk_") || index.name.starts_with("uq_") {
+            continue;
+        }
+        if let Some(table) = catalog.table_by_id(index.table_id) {
+            let cols: Vec<String> = index
+                .field_ids
+                .iter()
+                .filter_map(|fid| table.column_by_field(*fid).map(|c| c.name.clone()))
+                .collect();
+            if !cols.is_empty() {
+                out.push_str(&format!(
+                    "CREATE {}INDEX {} ON {} ({});\n",
+                    if index.unique { "UNIQUE " } else { "" },
+                    index.name,
+                    table.name,
+                    cols.join(", ")
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Full logical export: schema DDL + one INSERT per row (active revision).
+pub fn logical_export(db: &std::sync::Arc<vazi_sql::VaziDb>) -> Result<String, String> {
+    let catalog = db.catalog_snapshot();
+    let mut out = String::from(
+        "-- Vazi DB logical SQL export (Phase 13). Replay with: vazi sql <new-dir> \"<file contents>\" or statement by statement.\n",
+    );
+    out.push_str(&schema_export(db));
+    let mut session = db.session();
+    for table in &catalog.tables {
+        let columns = table.active_columns();
+        if columns.is_empty() {
+            continue;
+        }
+        let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+        let result = session
+            .execute(
+                &format!("SELECT {} FROM {}", names.join(", "), table.name),
+                &[],
+            )
+            .map_err(|e| e.to_string())?;
+        out.push_str(&format!(
+            "\n-- {} row(s) in {}\n",
+            result.rows.len(),
+            table.name
+        ));
+        for row in &result.rows {
+            let literals: Vec<String> = row.iter().map(sql_literal).collect();
+            out.push_str(&format!(
+                "INSERT INTO {} ({}) VALUES ({});\n",
+                table.name,
+                names.join(", "),
+                literals.join(", ")
+            ));
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Backup create / list / verify / restore / archive-wal
+// ---------------------------------------------------------------------------
+
+const BACKUP_FILES: &[&str] = &[
+    "data.vazi",
+    "wal.log",
+    "users.vazi",
+    "tokens.vazi",
+    "audit.log",
+    "logical.sql",
+    "schema.sql",
+];
+
+fn write_checksums(dir: &Path, files: &[String]) -> Result<(), String> {
+    let mut lines = String::new();
+    for name in files {
+        let data = std::fs::read(dir.join(name)).map_err(|e| format!("read {name}: {e}"))?;
+        lines.push_str(&format!("{}  {}\n", sha256_hex(&data), name));
+    }
+    std::fs::write(dir.join("SHA256SUMS"), lines).map_err(|e| e.to_string())
+}
+
+fn read_manifest(dir: &Path) -> Result<HashMap<String, String>, String> {
+    let text = std::fs::read_to_string(dir.join("manifest.txt"))
+        .map_err(|_| format!("no manifest.txt in {} (not an VAZI backup?)", dir.display()))?;
+    Ok(text
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect())
+}
+
+/// Verify SHA256SUMS; returns manifest on success.
+fn verify_checksums(dir: &Path) -> Result<HashMap<String, String>, String> {
+    let manifest = read_manifest(dir)?;
+    let sums = std::fs::read_to_string(dir.join("SHA256SUMS"))
+        .map_err(|_| format!("no SHA256SUMS in {}", dir.display()))?;
+    let mut checked = 0usize;
+    for line in sums.lines() {
+        let Some((expected, name)) = line.split_once("  ") else {
+            return Err(format!("malformed SHA256SUMS line: {line}"));
+        };
+        let data =
+            std::fs::read(dir.join(name)).map_err(|_| format!("backup file {name} is missing"))?;
+        let actual = sha256_hex(&data);
+        if actual != expected {
+            return Err(format!(
+                "checksum mismatch for {name}: expected {expected}, got {actual} (backup is corrupt)"
+            ));
+        }
+        checked += 1;
+    }
+    if checked == 0 {
+        return Err("SHA256SUMS is empty".into());
+    }
+    Ok(manifest)
+}
+
+/// Open a restored copy and report table row counts (query proof).
+fn query_proof(dir: &Path) -> Result<Vec<(String, u64)>, String> {
+    let db = vazi_sql::VaziDb::open(dir).map_err(|e| e.to_string())?;
+    let catalog = db.catalog_snapshot();
+    let mut session = db.session();
+    let mut counts = Vec::new();
+    for table in &catalog.tables {
+        if table.active_columns().is_empty() {
+            continue;
+        }
+        let result = session
+            .execute(&format!("SELECT COUNT(*) FROM {}", table.name), &[])
+            .map_err(|e| e.to_string())?;
+        let count = match result.rows.first().and_then(|r| r.first()) {
+            Some(Value::Int64(n)) => *n as u64,
+            Some(Value::UInt64(n)) => *n,
+            _ => 0,
+        };
+        counts.push((table.name.clone(), count));
+    }
+    Ok(counts)
+}
+
+// ---------------------------------------------------------------------------
+// Phase B: encrypted backups, incremental backups, hot-backup client
+// ---------------------------------------------------------------------------
+
+fn backup_passphrase() -> Option<String> {
+    std::env::var("VAZI_BACKUP_PASSPHRASE")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            std::env::var("VAZI_ENCRYPTION_PASSPHRASE")
+                .ok()
+                .filter(|v| !v.is_empty())
+        })
+}
+
+/// Derive the database at-rest key from the environment (for inspecting
+/// an encrypted WAL's frame LSNs). None for plaintext databases.
+fn db_encryption_key(data_dir: &Path) -> Result<Option<vazi_crypto::AeadKey>, String> {
+    let header = vazi_storage::buffer_pool::read_enc_header(&data_dir.join("data.vazi"))
+        .map_err(|e| e.to_string())?;
+    match header {
+        None => Ok(None),
+        Some(header) => {
+            if let Ok(hex) = std::env::var("VAZI_ENCRYPTION_KEY_HEX") {
+                return vazi_crypto::key_from_hex(&hex)
+                    .map(Some)
+                    .map_err(|e| e.to_string());
+            }
+            let pass = std::env::var("VAZI_ENCRYPTION_PASSPHRASE")
+                .map_err(|_| "database is encrypted; set VAZI_ENCRYPTION_PASSPHRASE".to_string())?;
+            vazi_crypto::derive_key(&pass, &header.salt, header.params)
+                .map(Some)
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// Seal every listed file in `dir` as `<name>.enc` and remove the
+/// plaintext. Returns the stored (`.enc`) names.
+fn seal_backup_files(
+    dir: &Path,
+    files: &[String],
+    passphrase: &str,
+) -> Result<Vec<String>, String> {
+    let salt = vazi_crypto::random_bytes(16).map_err(|e| e.to_string())?;
+    let key = vazi_crypto::derive_key(passphrase, &salt, vazi_crypto::Argon2Params::default())
+        .map_err(|e| e.to_string())?;
+    let mut stored = Vec::new();
+    for name in files {
+        let src = std::fs::File::open(dir.join(name)).map_err(|e| format!("open {name}: {e}"))?;
+        let enc_name = format!("{name}.enc");
+        let dst = std::fs::File::create(dir.join(&enc_name))
+            .map_err(|e| format!("create {enc_name}: {e}"))?;
+        vazi_crypto::seal_stream(&key, &salt, src, dst).map_err(|e| e.to_string())?;
+        std::fs::remove_file(dir.join(name)).map_err(|e| e.to_string())?;
+        stored.push(enc_name);
+    }
+    Ok(stored)
+}
+
+/// For an encrypted backup, decrypt its payload files into a temp dir
+/// and return it (caller removes it). Plaintext backups return the
+/// backup dir itself with `owned=false`.
+fn materialize_backup(
+    backup_dir: &Path,
+    manifest: &HashMap<String, String>,
+) -> Result<(PathBuf, bool), String> {
+    if manifest.get("encrypted").map(|v| v.as_str()) != Some("true") {
+        return Ok((backup_dir.to_path_buf(), false));
+    }
+    let passphrase = backup_passphrase()
+        .ok_or("backup is encrypted; set VAZI_BACKUP_PASSPHRASE to restore/verify it")?;
+    let tmp = std::env::temp_dir().join(format!(
+        "vazi-backup-decrypt-{}-{}",
+        std::process::id(),
+        now_micros()
+    ));
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let result = (|| -> Result<(), String> {
+        let files = manifest.get("files").cloned().unwrap_or_default();
+        for name in files.split(',').filter(|n| !n.is_empty()) {
+            let plain_name = name.strip_suffix(".enc").unwrap_or(name);
+            let mut src = std::fs::File::open(backup_dir.join(name))
+                .map_err(|e| format!("open {name}: {e}"))?;
+            let (salt, header) =
+                vazi_crypto::encrypted_file_salt(&mut src).map_err(|e| e.to_string())?;
+            let key =
+                vazi_crypto::derive_key(&passphrase, &salt, vazi_crypto::Argon2Params::default())
+                    .map_err(|e| e.to_string())?;
+            let dst = std::fs::File::create(tmp.join(plain_name)).map_err(|e| e.to_string())?;
+            vazi_crypto::open_stream(&key, &header, src, dst).map_err(|e| {
+                format!("decrypt {name} failed (wrong VAZI_BACKUP_PASSPHRASE?): {e}")
+            })?;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => Ok((tmp, true)),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp);
+            Err(e)
+        }
+    }
+}
+
+fn manifest_through_lsn(manifest: &HashMap<String, String>) -> Result<u64, String> {
+    manifest
+        .get("through_lsn")
+        .or_else(|| manifest.get("base_lsn"))
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| "manifest has no valid base_lsn/through_lsn".to_string())
+}
+
+fn ensure_empty_dest(dest: &Path, what: &str) -> Result<(), String> {
+    if dest.exists()
+        && std::fs::read_dir(dest)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(false)
+    {
+        return Err(format!(
+            "{what} destination {} already exists and is not empty",
+            dest.display()
+        ));
+    }
+    std::fs::create_dir_all(dest).map_err(|e| e.to_string())
+}
+
+/// Incremental backup: WAL frames above the previous backup's
+/// through_lsn. Fails loudly if a checkpoint already truncated the
+/// needed frames (a fresh full backup is then required).
+fn backup_incremental(
+    data_dir: &Path,
+    backup_dir: &Path,
+    base_dir: &Path,
+    encrypt: bool,
+) -> CmdResult {
+    let base_manifest = verify_checksums(base_dir)?;
+    let through = manifest_through_lsn(&base_manifest)?;
+    ensure_empty_dest(backup_dir, "incremental backup")?;
+    let wal_path = data_dir.join("wal.log");
+    let key = db_encryption_key(data_dir)?;
+    let frames = vazi_wal::frame_ranges(&wal_path, key.as_ref()).map_err(|e| e.to_string())?;
+    let new_frames: Vec<&(u64, usize, usize)> =
+        frames.iter().filter(|(lsn, _, _)| *lsn > through).collect();
+    let wal_data = std::fs::read(&wal_path).unwrap_or_default();
+    let (segment, wal_offset_start, new_through) = match (new_frames.first(), new_frames.last()) {
+        (Some(first), Some(last)) => {
+            if first.0 != through + 1 {
+                return Err(format!(
+                    "cannot create incremental backup: WAL frames after LSN {through} are missing (next available frame is LSN {}); a checkpoint truncated them — take a fresh full backup",
+                    first.0
+                ));
+            }
+            (wal_data[first.1..last.2].to_vec(), first.1 as u64, last.0)
+        }
+        _ => (Vec::new(), wal_data.len() as u64, through),
+    };
+    std::fs::write(backup_dir.join("wal-incremental.log"), &segment).map_err(|e| e.to_string())?;
+    let mut copied = vec!["wal-incremental.log".to_string()];
+    for name in ["users.vazi", "tokens.vazi", "audit.log"] {
+        let src = data_dir.join(name);
+        if src.exists() {
+            std::fs::copy(&src, backup_dir.join(name)).map_err(|e| e.to_string())?;
+            copied.push(name.to_string());
+        }
+    }
+    let database = base_manifest
+        .get("database")
+        .cloned()
+        .unwrap_or_else(|| "?".into());
+    let stored = if encrypt {
+        let pass = backup_passphrase().ok_or("--encrypt needs VAZI_BACKUP_PASSPHRASE set")?;
+        seal_backup_files(backup_dir, &copied, &pass)?
+    } else {
+        copied
+    };
+    let manifest = format!(
+        "format=vazi-backup-v1\ntype=incremental\ncreated_at_micros={}\ndatabase={database}\nbase_lsn={through}\nthrough_lsn={new_through}\nwal_offset_start={wal_offset_start}\nencrypted={}\nvazi_version={}\nfiles={}\n",
+        now_micros(),
+        encrypt,
+        env!("CARGO_PKG_VERSION"),
+        stored.join(",")
+    );
+    std::fs::write(backup_dir.join("manifest.txt"), manifest).map_err(|e| e.to_string())?;
+    let mut summed = stored.clone();
+    summed.push("manifest.txt".into());
+    write_checksums(backup_dir, &summed)?;
+    audit(
+        data_dir,
+        "backup",
+        "create-incremental",
+        "success",
+        &format!(
+            "base_lsn={through} through_lsn={new_through} dest={}",
+            backup_dir.display()
+        ),
+    );
+    println!(
+        "incremental backup created at {} base_lsn={through} through_lsn={new_through} wal_bytes={} encrypted={encrypt}",
+        backup_dir.display(),
+        segment.len()
+    );
+    Ok(())
+}
+
+/// Hot backup client: asks the running server (admin token in
+/// VAZI_TOKEN) to snapshot itself consistently into `dest`.
+fn backup_hot(dest: &Path, host: &str, http_port: u16, encrypt: bool) -> CmdResult {
+    use std::io::{Read as _, Write as _};
+    let token = std::env::var("VAZI_TOKEN")
+        .map_err(|_| "hot backup needs an admin API token in VAZI_TOKEN".to_string())?;
+    let dest_abs = if dest.is_absolute() {
+        dest.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .join(dest)
+    };
+    let body = format!(
+        "{{\"dest\":\"{}\",\"encrypt\":{}}}",
+        dest_abs
+            .display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\""),
+        encrypt
+    );
+    let mut stream = std::net::TcpStream::connect((host, http_port))
+        .map_err(|e| format!("cannot connect to server http://{host}:{http_port}: {e}"))?;
+    let request = format!(
+        "POST /v1/admin/backup HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .map_err(|e| e.to_string())?;
+    let status = response.lines().next().unwrap_or("").to_string();
+    let payload = response.split("\r\n\r\n").nth(1).unwrap_or("");
+    if !status.contains(" 200") && !status.contains(" 201") {
+        return Err(format!("hot backup failed: {status} {payload}"));
+    }
+    println!("hot backup created by server: {payload}");
+    Ok(())
+}
+
+fn backup_create(data_dir: &Path, backup_dir: &Path, encrypt: bool) -> CmdResult {
+    if !data_dir.join("data.vazi").exists() {
+        return Err(format!(
+            "no VAZI database at {} (data.vazi missing)",
+            data_dir.display()
+        ));
+    }
+    if backup_dir.exists()
+        && std::fs::read_dir(backup_dir)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(false)
+    {
+        return Err(format!(
+            "backup destination {} already exists and is not empty",
+            backup_dir.display()
+        ));
+    }
+    std::fs::create_dir_all(backup_dir).map_err(|e| e.to_string())?;
+
+    // Checkpoint first: heap file then contains all committed work up to
+    // base_lsn, and the WAL restarts empty above it.
+    let db = vazi_sql::VaziDb::open(data_dir).map_err(|e| e.to_string())?;
+    let logical = logical_export(&db)?;
+    let schema = schema_export(&db);
+    let revision = db
+        .active_schema_revision()
+        .map(|r| r.id.0.to_string())
+        .unwrap_or_else(|| "-".into());
+    db.checkpoint().map_err(|e| e.to_string())?;
+    let base_lsn = db.engine().current_lsn();
+    let database = db.database_name().to_string();
+    drop(db);
+
+    audit(
+        data_dir,
+        "backup",
+        "create",
+        "success",
+        &format!("base_lsn={base_lsn} dest={}", backup_dir.display()),
+    );
+
+    let mut copied: Vec<String> = Vec::new();
+    for name in [
+        "data.vazi",
+        "wal.log",
+        "users.vazi",
+        "tokens.vazi",
+        "audit.log",
+    ] {
+        let src = data_dir.join(name);
+        if src.exists() {
+            std::fs::copy(&src, backup_dir.join(name)).map_err(|e| format!("copy {name}: {e}"))?;
+            copied.push(name.to_string());
+        }
+    }
+    std::fs::write(backup_dir.join("logical.sql"), &logical).map_err(|e| e.to_string())?;
+    std::fs::write(backup_dir.join("schema.sql"), &schema).map_err(|e| e.to_string())?;
+    copied.push("logical.sql".into());
+    copied.push("schema.sql".into());
+
+    let stored = if encrypt {
+        let pass = backup_passphrase().ok_or("--encrypt needs VAZI_BACKUP_PASSPHRASE set")?;
+        seal_backup_files(backup_dir, &copied, &pass)?
+    } else {
+        copied
+    };
+    let manifest = format!(
+        "format=vazi-backup-v1\ntype=full\ncreated_at_micros={}\ndatabase={database}\nbase_lsn={base_lsn}\nthrough_lsn={base_lsn}\nschema_revision={revision}\nencrypted={encrypt}\nvazi_version={}\nfiles={}\n",
+        now_micros(),
+        env!("CARGO_PKG_VERSION"),
+        stored.join(",")
+    );
+    std::fs::write(backup_dir.join("manifest.txt"), manifest).map_err(|e| e.to_string())?;
+    let mut summed = stored.clone();
+    summed.push("manifest.txt".into());
+    write_checksums(backup_dir, &summed)?;
+    println!(
+        "backup created at {} base_lsn={base_lsn} schema_revision={revision} encrypted={encrypt} files={}",
+        backup_dir.display(),
+        stored.join(",")
+    );
+    Ok(())
+}
+
+fn backup_list(root: &Path) -> CmdResult {
+    let mut found = 0;
+    let mut entries: Vec<PathBuf> = Vec::new();
+    if root.join("manifest.txt").exists() {
+        entries.push(root.to_path_buf());
+    }
+    if let Ok(read) = std::fs::read_dir(root) {
+        for entry in read.flatten() {
+            let path = entry.path();
+            if path.is_dir() && path.join("manifest.txt").exists() {
+                entries.push(path);
+            }
+        }
+    }
+    entries.sort();
+    for path in entries {
+        if let Ok(manifest) = read_manifest(&path) {
+            found += 1;
+            println!(
+                "{} database={} base_lsn={} schema_revision={} created_at_micros={}",
+                path.display(),
+                manifest.get("database").map(|s| s.as_str()).unwrap_or("?"),
+                manifest.get("base_lsn").map(|s| s.as_str()).unwrap_or("?"),
+                manifest
+                    .get("schema_revision")
+                    .map(|s| s.as_str())
+                    .unwrap_or("?"),
+                manifest
+                    .get("created_at_micros")
+                    .map(|s| s.as_str())
+                    .unwrap_or("?")
+            );
+        }
+    }
+    if found == 0 {
+        println!("no VAZI backups under {}", root.display());
+    }
+    Ok(())
+}
+
+fn backup_verify(backup_dir: &Path) -> CmdResult {
+    let manifest = verify_checksums(backup_dir)?;
+    if manifest.get("type").map(|v| v.as_str()) == Some("incremental") {
+        // An incremental alone cannot be query-proved; verify checksums
+        // + decryptability + WAL segment parse instead.
+        let (materialized, owned) = materialize_backup(backup_dir, &manifest)?;
+        let segment = materialized.join("wal-incremental.log");
+        let frames = std::fs::read(&segment).map(|d| d.len()).unwrap_or(0);
+        if owned {
+            let _ = std::fs::remove_dir_all(&materialized);
+        }
+        println!(
+            "incremental backup OK {} base_lsn={} through_lsn={} wal_segment_bytes={frames} checksums verified (restore with its full backup to query-prove)",
+            backup_dir.display(),
+            manifest.get("base_lsn").map(|v| v.as_str()).unwrap_or("?"),
+            manifest.get("through_lsn").map(|v| v.as_str()).unwrap_or("?"),
+        );
+        return Ok(());
+    }
+    let (materialized, owned) = materialize_backup(backup_dir, &manifest)?;
+    // Query proof on a throwaway copy so verification never mutates the backup.
+    let tmp = std::env::temp_dir().join(format!(
+        "vazi-backup-verify-{}-{}",
+        std::process::id(),
+        now_micros()
+    ));
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let result = (|| -> Result<Vec<(String, u64)>, String> {
+        for name in ["data.vazi", "wal.log"] {
+            let src = materialized.join(name);
+            if src.exists() {
+                std::fs::copy(&src, tmp.join(name)).map_err(|e| e.to_string())?;
+            }
+        }
+        query_proof(&tmp)
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    if owned {
+        let _ = std::fs::remove_dir_all(&materialized);
+    }
+    let counts = result?;
+    println!(
+        "backup OK {} base_lsn={} checksums verified, restored-copy query proof:",
+        backup_dir.display(),
+        manifest.get("base_lsn").map(|s| s.as_str()).unwrap_or("?")
+    );
+    for (table, count) in counts {
+        println!("  {table}: {count} row(s)");
+    }
+    Ok(())
+}
+
+/// Parse WAL frames, returning (first_lsn, last_lsn, frame byte ranges).
+fn wal_frames(data: &[u8]) -> Result<Vec<(u64, usize, usize)>, String> {
+    let mut frames = Vec::new();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        if data.len() - pos < 8 {
+            break; // torn tail: stop, like recovery
+        }
+        let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        if len > 64 * 1024 * 1024 || pos + 8 + len > data.len() || len < 17 {
+            break;
+        }
+        let lsn = u64::from_le_bytes(data[pos + 8..pos + 16].try_into().unwrap());
+        frames.push((lsn, pos, pos + 8 + len));
+        pos += 8 + len;
+    }
+    Ok(frames)
+}
+
+fn archive_wal(data_dir: &Path, archive_dir: &Path) -> CmdResult {
+    let wal_path = data_dir.join("wal.log");
+    let data =
+        std::fs::read(&wal_path).map_err(|_| format!("no wal.log in {}", data_dir.display()))?;
+    let key = db_encryption_key(data_dir)?;
+    let frames = vazi_wal::frame_ranges(&wal_path, key.as_ref()).map_err(|e| e.to_string())?;
+    if frames.is_empty() {
+        return Err("WAL is empty (nothing since the last checkpoint/backup to archive)".into());
+    }
+    let first = frames.first().unwrap().0;
+    let last = frames.last().unwrap().0;
+    std::fs::create_dir_all(archive_dir).map_err(|e| e.to_string())?;
+    let name = format!("wal-{first}-{last}.log");
+    let dest = archive_dir.join(&name);
+    std::fs::write(&dest, &data).map_err(|e| e.to_string())?;
+    std::fs::write(
+        archive_dir.join(format!("{name}.sha256")),
+        format!("{}  {}\n", sha256_hex(&data), name),
+    )
+    .map_err(|e| e.to_string())?;
+    audit(
+        data_dir,
+        "backup",
+        "archive-wal",
+        "success",
+        &format!("lsn_range={first}-{last} file={}", dest.display()),
+    );
+    println!(
+        "WAL archived {} lsn_range={first}-{last} bytes={}",
+        dest.display(),
+        data.len()
+    );
+    Ok(())
+}
+
+fn backup_restore(
+    backup_dir: &Path,
+    dest: &Path,
+    wal_archive: Option<&Path>,
+    target_lsn: Option<u64>,
+    force: bool,
+    incrementals: &[PathBuf],
+) -> CmdResult {
+    let manifest = verify_checksums(backup_dir)?;
+    if manifest.get("type").map(|v| v.as_str()) == Some("incremental") {
+        return Err(
+            "this is an incremental backup; restore its full backup first and pass this directory with --incremental"
+                .into(),
+        );
+    }
+    let (materialized, owned) = materialize_backup(backup_dir, &manifest)?;
+    let result = backup_restore_inner(
+        &materialized,
+        &manifest,
+        dest,
+        wal_archive,
+        target_lsn,
+        force,
+        incrementals,
+        backup_dir,
+    );
+    if owned {
+        let _ = std::fs::remove_dir_all(&materialized);
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn backup_restore_inner(
+    materialized: &Path,
+    manifest: &HashMap<String, String>,
+    dest: &Path,
+    wal_archive: Option<&Path>,
+    target_lsn: Option<u64>,
+    force: bool,
+    incrementals: &[PathBuf],
+    backup_dir: &Path,
+) -> CmdResult {
+    let base_lsn: u64 = manifest
+        .get("base_lsn")
+        .and_then(|v| v.parse().ok())
+        .ok_or("manifest has no valid base_lsn")?;
+    if let Some(target) = target_lsn {
+        if target < base_lsn {
+            return Err(format!(
+                "target LSN {target} is before the backup base LSN {base_lsn}: PITR cannot go before the base backup (no undo log)"
+            ));
+        }
+    }
+    if dest.exists()
+        && std::fs::read_dir(dest)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(false)
+        && !force
+    {
+        return Err(format!(
+            "destination {} is not empty; pass --force to overwrite it",
+            dest.display()
+        ));
+    }
+    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    for name in BACKUP_FILES {
+        if *name == "logical.sql" || *name == "schema.sql" {
+            continue; // exports stay in the backup, not the data dir
+        }
+        let src = materialized.join(name);
+        if src.exists() {
+            std::fs::copy(&src, dest.join(name)).map_err(|e| format!("copy {name}: {e}"))?;
+        }
+    }
+
+    // Incremental chain: append each segment's WAL frames in order,
+    // validating LSN continuity and (for encrypted WALs, whose frames
+    // are AAD-bound to their byte offset) offset continuity.
+    let mut chain_through = manifest_through_lsn(manifest)?;
+    for inc_dir in incrementals {
+        let inc_manifest = verify_checksums(inc_dir)?;
+        if inc_manifest.get("type").map(|v| v.as_str()) != Some("incremental") {
+            return Err(format!(
+                "{} is not an incremental backup (manifest type != incremental)",
+                inc_dir.display()
+            ));
+        }
+        let inc_base: u64 = inc_manifest
+            .get("base_lsn")
+            .and_then(|v| v.parse().ok())
+            .ok_or("incremental manifest has no base_lsn")?;
+        if inc_base != chain_through {
+            return Err(format!(
+                "incremental chain broken: {} starts at LSN {inc_base} but the restored state is at LSN {chain_through}; apply incrementals in order without gaps",
+                inc_dir.display()
+            ));
+        }
+        let (inc_materialized, inc_owned) = materialize_backup(inc_dir, &inc_manifest)?;
+        let apply = (|| -> Result<u64, String> {
+            let segment = std::fs::read(inc_materialized.join("wal-incremental.log"))
+                .map_err(|e| format!("read wal-incremental.log: {e}"))?;
+            let dest_wal = dest.join("wal.log");
+            let current_len = std::fs::metadata(&dest_wal).map(|m| m.len()).unwrap_or(0);
+            if let Some(expected) = inc_manifest
+                .get("wal_offset_start")
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                if !segment.is_empty() && current_len != expected {
+                    return Err(format!(
+                        "incremental WAL offset mismatch: segment starts at byte {expected} in the source WAL but restored wal.log is {current_len} bytes (a checkpoint intervened?); refusing to append frames at the wrong offset"
+                    ));
+                }
+            }
+            if !segment.is_empty() {
+                use std::io::Write as _;
+                let mut wal = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&dest_wal)
+                    .map_err(|e| e.to_string())?;
+                wal.write_all(&segment).map_err(|e| e.to_string())?;
+                wal.sync_all().map_err(|e| e.to_string())?;
+            }
+            for name in ["users.vazi", "tokens.vazi"] {
+                let src = inc_materialized.join(name);
+                if src.exists() {
+                    std::fs::copy(&src, dest.join(name)).map_err(|e| e.to_string())?;
+                }
+            }
+            manifest_through_lsn(&inc_manifest)
+        })();
+        if inc_owned {
+            let _ = std::fs::remove_dir_all(&inc_materialized);
+        }
+        chain_through = apply?;
+    }
+
+    // PITR: replace wal.log with archived frames up to the target LSN.
+    let mut applied_through = chain_through;
+    if let Some(archive) = wal_archive {
+        let data = std::fs::read(archive)
+            .map_err(|e| format!("cannot read WAL archive {}: {e}", archive.display()))?;
+        // Verify sidecar checksum when present.
+        let sidecar = PathBuf::from(format!("{}.sha256", archive.display()));
+        if let Ok(text) = std::fs::read_to_string(&sidecar) {
+            if let Some((expected, _)) = text.trim().split_once("  ") {
+                if sha256_hex(&data) != expected {
+                    return Err(format!(
+                        "WAL archive {} checksum mismatch (corrupt archive)",
+                        archive.display()
+                    ));
+                }
+            }
+        }
+        let frames = wal_frames(&data)?;
+        let target = target_lsn.unwrap_or(u64::MAX);
+        let mut filtered = Vec::new();
+        for (lsn, start, end) in &frames {
+            if *lsn <= target {
+                filtered.extend_from_slice(&data[*start..*end]);
+                applied_through = applied_through.max(*lsn);
+            }
+        }
+        std::fs::write(dest.join("wal.log"), &filtered).map_err(|e| e.to_string())?;
+    } else if target_lsn.is_some() {
+        return Err(
+            "--target-lsn needs --wal-archive (the backup WAL alone cannot reach past base_lsn)"
+                .into(),
+        );
+    }
+
+    // Open (recovery replays committed WAL <= target), checkpoint, prove.
+    let counts = query_proof(dest)?;
+    {
+        let db = vazi_sql::VaziDb::open(dest).map_err(|e| e.to_string())?;
+        db.checkpoint().map_err(|e| e.to_string())?;
+    }
+    audit(
+        dest,
+        "restore",
+        "restore",
+        "success",
+        &format!(
+            "from={} base_lsn={base_lsn} applied_through_lsn={applied_through}",
+            backup_dir.display()
+        ),
+    );
+    println!(
+        "restored {} -> {} base_lsn={base_lsn} applied_through_lsn={applied_through}",
+        backup_dir.display(),
+        dest.display()
+    );
+    for (table, count) in counts {
+        println!("  {table}: {count} row(s)");
+    }
+    Ok(())
+}
+
+fn backup_command(args: &[String]) -> CmdResult {
+    match args {
+        [cmd, data_dir, backup_dir, rest @ ..] if cmd == "create" => {
+            let encrypt = rest.iter().any(|a| a == "--encrypt");
+            if rest.iter().any(|a| a != "--encrypt") {
+                return Err(format!("usage:\n  {HELP}"));
+            }
+            backup_create(Path::new(data_dir), Path::new(backup_dir), encrypt)
+        }
+        [cmd, data_dir, backup_dir, rest @ ..] if cmd == "incremental" => {
+            let mut base: Option<PathBuf> = None;
+            let mut encrypt = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--base" => {
+                        base = Some(PathBuf::from(
+                            rest.get(i + 1).ok_or("--base needs a backup directory")?,
+                        ));
+                        i += 2;
+                    }
+                    "--encrypt" => {
+                        encrypt = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown incremental flag {other}")),
+                }
+            }
+            let base = base.ok_or("backup incremental needs --base <previous-backup-dir>")?;
+            backup_incremental(Path::new(data_dir), Path::new(backup_dir), &base, encrypt)
+        }
+        [cmd, backup_dir, rest @ ..] if cmd == "hot" => {
+            let mut host = "127.0.0.1".to_string();
+            let mut http_port: u16 = 7655;
+            let mut encrypt = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--host" => {
+                        host = rest.get(i + 1).ok_or("--host needs a value")?.clone();
+                        i += 2;
+                    }
+                    "--http-port" => {
+                        http_port = rest
+                            .get(i + 1)
+                            .and_then(|v| v.parse().ok())
+                            .ok_or("--http-port needs a number")?;
+                        i += 2;
+                    }
+                    "--encrypt" => {
+                        encrypt = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown hot flag {other}")),
+                }
+            }
+            backup_hot(Path::new(backup_dir), &host, http_port, encrypt)
+        }
+        [cmd, root] if cmd == "list" => backup_list(Path::new(root)),
+        [cmd, backup_dir] if cmd == "verify" => backup_verify(Path::new(backup_dir)),
+        [cmd, data_dir, archive_dir] if cmd == "archive-wal" => {
+            archive_wal(Path::new(data_dir), Path::new(archive_dir))
+        }
+        [cmd, data_dir, out, rest @ ..] if cmd == "export" => {
+            let schema_only = rest.iter().any(|a| a == "--schema-only");
+            let db = vazi_sql::VaziDb::open(Path::new(data_dir)).map_err(|e| e.to_string())?;
+            let text = if schema_only {
+                schema_export(&db)
+            } else {
+                logical_export(&db)?
+            };
+            std::fs::write(out, &text).map_err(|e| e.to_string())?;
+            audit(
+                Path::new(data_dir),
+                "backup",
+                if schema_only {
+                    "export-schema"
+                } else {
+                    "export-logical"
+                },
+                "success",
+                &format!("out={out} bytes={}", text.len()),
+            );
+            println!("exported {} bytes -> {out}", text.len());
+            Ok(())
+        }
+        [cmd, backup_dir, dest, rest @ ..] if cmd == "restore" => {
+            let mut wal_archive: Option<PathBuf> = None;
+            let mut target_lsn: Option<u64> = None;
+            let mut force = false;
+            let mut incrementals: Vec<PathBuf> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--wal-archive" => {
+                        wal_archive = Some(PathBuf::from(
+                            rest.get(i + 1).ok_or("--wal-archive needs a file")?,
+                        ));
+                        i += 2;
+                    }
+                    "--target-lsn" => {
+                        target_lsn = Some(
+                            rest.get(i + 1)
+                                .and_then(|v| v.parse().ok())
+                                .ok_or("--target-lsn needs a number")?,
+                        );
+                        i += 2;
+                    }
+                    "--force" => {
+                        force = true;
+                        i += 1;
+                    }
+                    "--incremental" => {
+                        incrementals.push(PathBuf::from(
+                            rest.get(i + 1)
+                                .ok_or("--incremental needs a backup directory")?,
+                        ));
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown restore flag {other}")),
+                }
+            }
+            backup_restore(
+                Path::new(backup_dir),
+                Path::new(dest),
+                wal_archive.as_deref(),
+                target_lsn,
+                force,
+                &incrementals,
+            )
+        }
+        _ => Err(format!("usage:\n  {HELP}")),
+    }
+}
+
+fn audit_command(args: &[String]) -> CmdResult {
+    match args {
+        [cmd, dir, rest @ ..] if cmd == "list" => {
+            let mut limit = 100usize;
+            let mut category: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--limit" => {
+                        limit = rest
+                            .get(i + 1)
+                            .and_then(|v| v.parse().ok())
+                            .ok_or("--limit needs a number")?;
+                        i += 2;
+                    }
+                    "--category" => {
+                        category = Some(rest.get(i + 1).ok_or("--category needs a value")?.clone());
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown audit flag {other}")),
+                }
+            }
+            if let Some(cat) = &category {
+                if !matches!(
+                    cat.as_str(),
+                    "auth" | "permission" | "schema" | "migration" | "backup" | "restore" | "admin"
+                ) {
+                    return Err(vazi_core::audit::invalid_category(cat).to_string());
+                }
+            }
+            let events = vazi_core::audit::read(Path::new(dir), category.as_deref(), limit)
+                .map_err(|e| e.to_string())?;
+            if events.is_empty() {
+                println!("no audit events in {dir}");
+            }
+            for event in events {
+                println!("{}", event.describe());
+            }
+            Ok(())
+        }
+        _ => Err(format!("usage:\n  {HELP}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase B: database create/list/encrypt/decrypt + diagnostics
+// ---------------------------------------------------------------------------
+
+fn database_command(args: &[String]) -> Result<(), String> {
+    let (sub, rest) = args
+        .split_first()
+        .ok_or("usage: vazi database create <root> <name> | list <root> | encrypt <data-dir> | decrypt <data-dir>")?;
+    match sub.as_str() {
+        "create" => {
+            let root = Path::new(
+                rest.first()
+                    .ok_or("usage: vazi database create <root> <name>")?,
+            );
+            let name = rest
+                .get(1)
+                .ok_or("usage: vazi database create <root> <name>")?;
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Err(format!(
+                    "invalid database name {name:?} (letters, digits, '-' and '_' only)"
+                ));
+            }
+            let dir = root.join(name);
+            if dir.join("data.vazi").exists() {
+                return Err(format!(
+                    "database {name} already exists at {}",
+                    dir.display()
+                ));
+            }
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let db = vazi_sql::VaziDb::open_named(&dir, name).map_err(|e| e.to_string())?;
+            db.checkpoint().map_err(|e| e.to_string())?;
+            let encrypted = db.engine().is_encrypted();
+            println!(
+                "created database {name} at {} encrypted_at_rest={encrypted}",
+                dir.display()
+            );
+            Ok(())
+        }
+        "list" => {
+            let root = Path::new(rest.first().ok_or("usage: vazi database list <root>")?);
+            let mut found = Vec::new();
+            let entries = std::fs::read_dir(root)
+                .map_err(|e| format!("cannot read {}: {e}", root.display()))?;
+            for entry in entries.flatten() {
+                let dir = entry.path();
+                if dir.join("data.vazi").exists() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    let wal = std::fs::metadata(dir.join("wal.log"))
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    found.push(format!(
+                        "{name}\t{}\tbytes={}\twal_bytes={}\tencrypted_at_rest={}",
+                        dir.display(),
+                        vazi_core::disk::dir_bytes(&dir),
+                        wal,
+                        vazi_storage::is_encrypted(&dir)
+                    ));
+                }
+            }
+            found.sort();
+            if found.is_empty() {
+                println!("no databases under {}", root.display());
+            } else {
+                for line in found {
+                    println!("{line}");
+                }
+            }
+            Ok(())
+        }
+        "encrypt" | "decrypt" => {
+            let dir = Path::new(
+                rest.first()
+                    .ok_or("usage: vazi database encrypt|decrypt <data-dir> (passphrase: VAZI_ENCRYPTION_PASSPHRASE or VAZI_ENCRYPTION_KEY_HEX; server must be stopped)")?,
+            );
+            let encryption = vazi_storage::DatabaseConfig::encryption_from_env()
+                .ok_or("set VAZI_ENCRYPTION_PASSPHRASE or VAZI_ENCRYPTION_KEY_HEX")?;
+            // Refuse while a server pidfile says it is running.
+            if let Ok(pid_text) = std::fs::read_to_string(dir.join("vazi.pid")) {
+                if let Some(pid) = pid_text.lines().find_map(|l| l.strip_prefix("pid=")) {
+                    if Path::new(&format!("/proc/{pid}")).exists() {
+                        return Err(format!(
+                            "server pid {pid} is running on {}; stop it before converting encryption",
+                            dir.display()
+                        ));
+                    }
+                }
+            }
+            if sub == "encrypt" {
+                vazi_storage::Database::encrypt_existing(dir, &encryption)
+                    .map_err(|e| e.to_string())?;
+                println!(
+                    "encrypted database at {} (ChaCha20-Poly1305 at rest)",
+                    dir.display()
+                );
+            } else {
+                vazi_storage::Database::decrypt_existing(dir, &encryption)
+                    .map_err(|e| e.to_string())?;
+                println!("decrypted database at {} to plaintext", dir.display());
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown database command {other}; expected create|list|encrypt|decrypt"
+        )),
+    }
+}
+
+fn diagnostics_command(args: &[String]) -> Result<(), String> {
+    let dir = Path::new(args.first().ok_or("usage: vazi diagnostics <data-dir>")?);
+    if !dir.join("data.vazi").exists() {
+        return Err(format!("no VAZI database at {}", dir.display()));
+    }
+    println!("diagnostics for {}", dir.display());
+    println!("encrypted_at_rest={}", vazi_storage::is_encrypted(dir));
+    if let Some(space) = vazi_core::disk::disk_space(dir) {
+        println!(
+            "disk_total_bytes={} disk_available_bytes={} disk_used_percent={}",
+            space.total_bytes,
+            space.available_bytes,
+            space.used_percent()
+        );
+    } else {
+        println!("disk_space=unavailable-on-this-platform");
+    }
+    println!("data_dir_bytes={}", vazi_core::disk::dir_bytes(dir));
+    for name in [
+        "data.vazi",
+        "wal.log",
+        "users.txt",
+        "tokens.txt",
+        "audit.log",
+    ] {
+        let size = std::fs::metadata(dir.join(name))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        println!("file {name} bytes={size}");
+    }
+    println!("tls_cert_present={}", dir.join("tls/cert.pem").exists());
+    // WAL health (key-aware when encryption env is set).
+    let wal_path = dir.join("wal.log");
+    let key = db_encryption_key(dir).unwrap_or(None);
+    match vazi_wal::frame_ranges(&wal_path, key.as_ref()) {
+        Ok(frames) => {
+            let last_lsn = frames.last().map(|f| f.0).unwrap_or(0);
+            println!(
+                "wal_frames={} wal_last_lsn={} wal_health={}",
+                frames.len(),
+                last_lsn,
+                if std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) > 64 * 1024 * 1024 {
+                    "warn"
+                } else {
+                    "ok"
+                }
+            );
+        }
+        Err(e) => println!("wal_health=error detail={e}"),
+    }
+    // Server running? Then do not open the database from this process.
+    let server_running = std::fs::read_to_string(dir.join("vazi.pid"))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|l| l.strip_prefix("pid=").map(|p| p.to_string()))
+        })
+        .map(|pid| Path::new(&format!("/proc/{pid}")).exists())
+        .unwrap_or(false);
+    println!("server_running={server_running}");
+    if server_running {
+        println!("catalog=skipped (server running; use vazi query / metrics endpoint)");
+        return Ok(());
+    }
+    let db = vazi_sql::VaziDb::open(dir).map_err(|e| e.to_string())?;
+    let catalog = db.catalog_snapshot();
+    println!(
+        "database={} active_revision={} tables={} views={}",
+        db.database_name(),
+        db.active_schema_revision()
+            .map(|r| r.id.0.to_string())
+            .unwrap_or_else(|| "-".into()),
+        catalog.tables.len(),
+        catalog.views.len()
+    );
+    let mut session = db.session();
+    for table in &catalog.tables {
+        let count = session
+            .execute(&format!("SELECT COUNT(*) FROM {}", table.name), &[])
+            .ok()
+            .and_then(|r| r.rows.first().and_then(|row| row.first().cloned()))
+            .map(|v| format!("{v:?}"))
+            .unwrap_or_else(|| "?".into());
+        println!("table {} rows={count}", table.name);
+    }
+    println!("change_seq={}", db.latest_change_seq());
+    Ok(())
+}

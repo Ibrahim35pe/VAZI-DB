@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vazi-core",
+    "crates/vazi-crypto",
+    "crates/vazi-types",
+    "crates/vazi-wal",
+    "crates/vazi-storage",
+    "crates/vazi-catalog",
+    "crates/vazi-schema",
+    "crates/vazi-transform",
+    "crates/vazi-protocol",
+    "crates/vazi-server",
+    "crates/vazi-cli",
+    "crates/vazi-txn",
+    "crates/vazi-sql",
+    "crates/vazi-consensus",
+    "crates/vazi-evolution",
+    "sdk/rust",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/Ibrahim35pe/vazi"
+keywords = ["database", "sql", "mvcc", "schema-evolution"]
+categories = ["database"]
+
+[workspace.lints.clippy]
+all = "warn"
+
+[profile.release]
+opt-level = 3

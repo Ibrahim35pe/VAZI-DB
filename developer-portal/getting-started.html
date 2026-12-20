@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Getting Started — Vazi DB Developer Portal</title><meta name="description" content="Vazi DB Getting Started">
+<link rel="stylesheet" href="assets/portal.css"></head><body>
+<header class="top"><a class="brand" href="index.html">VAZI<span>DB</span></a>
+<nav><a href="index.html"><span data-en="Home" data-ar="الرئيسية">Home</span></a><a href="getting-started.html" class=active><span data-en="Getting Started" data-ar="البدء">Getting Started</span></a><a href="installation.html"><span data-en="Installation" data-ar="التثبيت">Installation</span></a><a href="sql-reference.html"><span data-en="SQL Reference" data-ar="مرجع SQL">SQL Reference</span></a><a href="schema-evolution.html"><span data-en="Schema Evolution" data-ar="تطور المخطط">Schema Evolution</span></a><a href="sdk.html"><span data-en="SDKs" data-ar="حزم SDK">SDKs</span></a><a href="api-reference.html"><span data-en="API Reference" data-ar="مرجع API">API Reference</span></a><a href="compatibility.html"><span data-en="Compatibility" data-ar="التوافق">Compatibility</span></a><a href="downloads.html"><span data-en="Downloads" data-ar="التنزيلات">Downloads</span></a><a href="playground.html"><span data-en="Playground" data-ar="ساحة التجربة">Playground</span></a><a href="api-explorer.html"><span data-en="API Explorer" data-ar="مستكشف API">API Explorer</span></a></nav>
+<div class="tools"><form class="searchbox" action="search.html" method="get"><input name="q" type="search" placeholder="Search / بحث" aria-label="Search"><button type="submit">⌕</button></form>
+<button id="langToggle" type="button">العربية</button><a class="studio-link" href="/studio/">Studio</a></div></header>
+<main><section class="hero"><h1><span data-en="Getting started" data-ar="البدء">Getting started</span></h1><p class="lead"><span data-en="From source to your first query in minutes." data-ar="من المصدر إلى أول استعلام في دقائق.">From source to your first query in minutes.</span></p></section><p class="lang-en"><strong>Prerequisite:</strong> a Rust toolchain (<code>cargo</code>). Node 22+ and Python 3.12 are only needed for those SDKs. There are no published binaries yet (see Downloads).</p><p class="lang-ar" lang="ar"><strong>المتطلب:</strong> أدوات Rust (<code>cargo</code>). لا توجد ملفات تنفيذية منشورة بعد.</p><h2 data-en="1. Build and test" data-ar="١. البناء والاختبار">1. Build and test</h2>
+<pre><code>export PATH="$HOME/.cargo/bin:$PATH"
+cargo build --workspace
+cargo test --workspace</code></pre>
+<h2 data-en="2. Run SQL from the CLI" data-ar="٢. تشغيل SQL من سطر الأوامر">2. Run SQL from the CLI</h2>
+<pre><code>cargo run -p vazi-cli -- sql /tmp/vazi-demo \
+  "CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT NOT NULL, balance MONEY(EGP) DEFAULT 0);
+   INSERT INTO users VALUES (1, 'Ibrahim', 1500.50), (2, 'Sara', 200)"
+cargo run -p vazi-cli -- sql /tmp/vazi-demo \
+  "SELECT name, balance FROM users ORDER BY balance DESC"
+cargo run -p vazi-cli -- schema list /tmp/vazi-demo</code></pre><p class="lang-en">Every DDL statement commits an immutable schema revision. <code>schema list</code> shows them; <code>schema diff &lt;dir&gt; 1 2</code> compares two revisions field by field.</p><p class="lang-ar" lang="ar">كل عبارة DDL تنشئ مراجعة مخطط ثابتة. يعرضها <code>schema list</code> ويقارنها <code>schema diff</code>.</p><h2 data-en="3. Start the server" data-ar="٣. بدء الخادم">3. Start the server</h2>
+<pre><code>VAZI_ADMIN_PASSWORD='choose-a-password' \
+  cargo run -p vazi-cli -- server start --data-dir /tmp/vazi-demo
+# VZP/1 binary protocol :7654 · HTTP REST + WebSocket :7655
+# This portal:  http://127.0.0.1:7655/portal/
+# VAZI Studio: http://127.0.0.1:7655/studio/</code></pre>
+<h2 data-en="4. Query over REST" data-ar="٤. الاستعلام عبر REST">4. Query over REST</h2>
+<pre><code>cargo run -p vazi-cli -- token create /tmp/vazi-demo ci readonly
+curl -H "Authorization: Bearer &lt;token&gt;" localhost:7655/v1/health
+curl -H "Authorization: Bearer &lt;token&gt;" -X POST localhost:7655/v1/query \
+  -d '{"sql":"SELECT * FROM users"}'</code></pre><p class="lang-en">Then open the <a href="playground.html">Playground</a> and paste an admin token to run the §27 migration demo against this same server.</p><p class="lang-ar" lang="ar">ثم افتح <a href="playground.html">ساحة التجربة</a> والصق رمز مسؤول لتشغيل عرض ترحيل §27 على نفس الخادم.</p></main>
+<footer><span data-en="Vazi DB — independent Rust database. Plain HTTP only (TLS planned); use on loopback/trusted networks." data-ar="Vazi DB — قاعدة بيانات Rust مستقلة. HTTP فقط حاليًا (TLS مخطط); استخدمها على شبكات موثوقة.">Vazi DB — independent Rust database. Plain HTTP only (TLS planned); use on loopback/trusted networks.</span>
+<a href="/studio/">VAZI Studio</a> · <a href="/v1/openapi.yaml">OpenAPI</a></footer>
+<script src="assets/search-index.js"></script><script src="assets/portal.js"></script></body></html>

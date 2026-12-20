@@ -1,0 +1,87 @@
+# Changelog
+
+## Unreleased (NOT PUBLISHED to any registry)
+
+Rename (2026-12-20): **EVORA DB → Vazi DB** (فازي), Ibrahim's chosen
+name after a preliminary check found EVORA crowded in software
+(docs/TRADEMARK_PRELIMINARY.md; official trademark clearance for
+Vazi still pending — the name remains temporary until then).
+Crates `vazi-*`, CLI binary `vazi`, packages `@vazi/database` etc.,
+env vars `VAZI_*`, protocol display name VZP/1. Compatibility kept:
+legacy `EVORA_*` env vars are honoured as aliases at binary startup;
+data files `data.evora`/`users.evora`/`tokens.evora` are migrated to
+`.vazi` names on open; on-disk/wire magic bytes (`EVPG`, `EVP1`,
+encryption headers/AAD, catalog/schema/compat headers, meta-blob
+keys and sidecar filenames) are unchanged or read in both forms, so
+pre-rename databases and clients keep working. Historical entries
+below keep the EVORA name as written at the time.
+
+Evolution wave (2026-12-20): Schema Compatibility Fabric, Verified
+Evolution Gate, Privacy-Preserving Data Twin, Evolution Coordinator
+(crates/evora-evolution, CLI + REST); parallel query execution with
+measured benchmarks; Raft-style consensus HA crate; complete CI for all
+10 SDKs + JDBC/ODBC + Docker + gated release workflow; production
+Dockerfile/compose; publishing metadata + checklist for all registries;
+Prisma runtime adapter; preliminary EVORA trademark check. Honest limits
+in docs/EVOLUTION_FABRIC.md, docs/CONSENSUS_HA.md, docs/CI.md.
+
+Gap-closure and feature waves after v0.1.0, all tested locally where
+a toolchain exists (see docs/FEATURE_STATUS.md for honest status):
+
+- Phase A engine depth: larger records, persistent indexes, FK/CHECK,
+  subqueries/views and the other spec gaps from the gap audit.
+- Phase B security/ops: Argon2id password hashing, TLS (rustls) on
+  all listeners with self-signed dev certs and tls_require, grants,
+  encryption at rest, hot/incremental/encrypted backups, monitoring.
+- Phase C ecosystem: SDK pools/query-builders/WebSocket clients
+  (Rust/Python/TypeScript), SQLAlchemy/Flask/FastAPI/Django and
+  Express/Fastify/Drizzle integrations with real packages, window
+  functions, triggers, transactional DDL, fault-injection tests,
+  API Explorer, `evora init --framework`, VS Code extension validation.
+- Phase D original features: compat check, semantic diff (EN/AR),
+  AS OF REVISION time-travel, workload replay, translated change
+  feed, branchable databases, data contracts, error hints, plain
+  EXPLAIN, embedded docs, FTS/TTL/geo/materialized views.
+- Phase E demo game: صيّاد النجوم (Star Hunter) web game built on
+  EVORA DB as an external developer would, live schema evolution
+  mid-game, developer friction report.
+- Phases F/G/H: savepoints, sequences/identity/generated columns,
+  UPSERT, cursors, COPY, ANALYZE, flashback, persistent FTS/geo,
+  strict permissions, dump/restore, partitioning, collations,
+  AT TIME ZONE, result limits, TTL sweeper; GraphQL layer, Prisma
+  schema generator, SDK parity helpers, timed quickstart.
+- Replication: WAL-shipping standby + manual failover; fuzz harness
+  (param-overflow panic and parser nesting fixed).
+- Release engineering: full GitHub Actions CI (Rust/TS/Python/
+  integrations + first-compile jobs for Go/Java/Kotlin/PHP/.NET/
+  Swift/Dart SDKs, JDBC, ODBC compile check, Docker build+smoke),
+  gated release workflow (binaries, checksums, SBOM, draft GitHub
+  Release; registry publishing manual-only), production Dockerfile
+  + compose stack (server/studio/demo-game), complete publishing
+  metadata for every registry, version-consistency script.
+  Still NOT PUBLISHED anywhere; Docker image UNBUILT and the seven
+  SDKs UNTESTED-NO-TOOLCHAIN until CI runs on Ibrahim's repo.
+
+## v0.1.0 — 2026-12-19 (first release, NOT PUBLISHED to any registry)
+Phases 0–13 built and tested on the build machine:
+- Core semantic types + versioned encoding, stable FieldIDs (Phase 0)
+- Page storage, heap, WAL + recovery, buffer pool, checkpoint, B+Tree (1)
+- MVCC transactions, READ COMMITTED / REPEATABLE READ / SERIALIZABLE-lite (2)
+- SQL engine: DDL/DML/SELECT/JOIN/GROUP BY/EXPLAIN over MVCC (3)
+- Versioned schema revisions, branches, diff/merge (4)
+- Semantic transformation engine with classification + reversibility checks (5)
+- Multi-version compatibility runtime: revision-pinned sessions + leases (6)
+- Migration engine: manifest lifecycle, backfill, drain/retire/rollback (7)
+- EVP/1 protocol + server + auth/roles; Rust/TypeScript/Python SDKs (8)
+- HTTP REST + WebSocket change feed + PG-wire frontend + integrations (9)
+- SDK breadth sources (Go/Java/Kotlin/PHP/.NET/Swift/Dart, UNTESTED-NO-TOOLCHAIN),
+  codegen, project generator, import tools, VS Code/Docker/CI configs (10)
+- Developer Portal embedded at /portal (11)
+- EVORA Studio admin UI embedded at /studio (12)
+- Backup/restore/verify/list, WAL archive + PITR to target LSN, logical
+  and schema-only export, persisted audit log + admin REST/CLI read,
+  kill -9 crash test, measured benchmarks, release packaging (13)
+
+Known limits are listed in docs/FEATURE_STATUS.md and
+docs/FINAL_REPORT.md — notably no TLS, no replication, no encryption
+at rest, in-memory indexes, one-page record limit.

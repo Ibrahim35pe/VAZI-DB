@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VAZI Studio</title><meta name="description" content="Vazi DB admin studio">
+<link rel="stylesheet" href="assets/studio.css"></head><body>
+<header class="top"><a class="brand" href="/studio/">VAZI<span>Studio</span></a>
+<nav id="tabs">
+<button data-tab="overview" class="active" type="button"><span data-en="Overview" data-ar="نظرة عامة">Overview</span></button>
+<button data-tab="schema" type="button"><span data-en="Schema" data-ar="المخطط">Schema</span></button>
+<button data-tab="migrations" type="button"><span data-en="Migrations" data-ar="الترحيلات">Migrations</span></button>
+<button data-tab="query" type="button"><span data-en="Query" data-ar="الاستعلام">Query</span></button>
+<button data-tab="monitoring" type="button"><span data-en="Monitoring" data-ar="المراقبة">Monitoring</span></button>
+<button data-tab="security" type="button"><span data-en="Security" data-ar="الأمان">Security</span></button>
+<button data-tab="apps" type="button"><span data-en="Connected apps" data-ar="التطبيقات المتصلة">Connected apps</span></button>
+</nav>
+<div class="tools"><button id="langToggle" type="button">العربية</button>
+<a class="portal-link" href="/portal/">Portal</a>
+<button id="logoutBtn" type="button" hidden><span data-en="Log out" data-ar="خروج">Log out</span></button></div></header>
+
+<section id="login" class="panel login">
+<h1><span data-en="Log in to VAZI Studio" data-ar="تسجيل الدخول إلى الاستوديو">Log in to VAZI Studio</span></h1>
+<p class="note" data-en="Use an admin API token (Bearer). Create one with: vazi token create &lt;data-dir&gt; studio admin — the token is verified against the real server and kept in sessionStorage only." data-ar="استخدم رمز API بصلاحية مسؤول. يُتحقق منه على الخادم الحقيقي ويُحفظ في جلسة التبويب فقط.">Use an admin API token (Bearer). Create one with: vazi token create &lt;data-dir&gt; studio admin — verified against the real server, kept in sessionStorage only.</p>
+<label><span data-en="Server base URL" data-ar="رابط الخادم">Server base URL</span>
+<input id="baseUrl" type="url" placeholder="http://127.0.0.1:7655"></label>
+<label><span data-en="Admin API token" data-ar="رمز المسؤول">Admin API token</span>
+<input id="token" type="password" autocomplete="off" placeholder="vazi_…"></label>
+<button id="loginBtn" type="button"><span data-en="Log in" data-ar="دخول">Log in</span></button>
+<p id="loginError" class="err" role="alert"></p>
+<div id="serverDown" class="warn" hidden>
+<strong data-en="Server not reachable. Start it:" data-ar="الخادم غير متاح. ابدأه:">Server not reachable. Start it:</strong>
+<pre><code>VAZI_ADMIN_PASSWORD='choose-a-password' \
+  cargo run -p vazi-cli -- server start --data-dir /tmp/vazi-demo
+# Studio: http://127.0.0.1:7655/studio/</code></pre></div>
+</section>
+
+<main id="app" hidden>
+<section data-panel="overview">
+<h2><span data-en="Overview" data-ar="نظرة عامة">Overview</span>
+<button class="refresh" data-refresh="overview" type="button">↻</button></h2>
+<div id="overviewCards" class="grid"></div>
+<div id="overviewDetail"></div>
+</section>
+
+<section data-panel="schema" hidden>
+<h2><span data-en="Schema explorer" data-ar="مستكشف المخطط">Schema explorer</span>
+<button class="refresh" data-refresh="schema" type="button">↻</button></h2>
+<div id="schemaTables"></div>
+<h3><span data-en="Revisions" data-ar="المراجعات">Revisions</span></h3>
+<div id="revisionList"></div>
+<h3><span data-en="Revision detail &amp; diff" data-ar="تفاصيل المراجعة والمقارنة">Revision detail &amp; diff</span></h3>
+<div class="row">
+<label>From <select id="diffFrom"></select></label>
+<label>To <select id="diffTo"></select></label>
+<button id="diffBtn" type="button"><span data-en="Diff revisions" data-ar="قارن المراجعات">Diff revisions</span></button>
+</div>
+<div id="diffResult"></div>
+</section>
+
+<section data-panel="migrations" hidden>
+<h2><span data-en="Migration center" data-ar="مركز الترحيل">Migration center</span>
+<button class="refresh" data-refresh="migrations" type="button">↻</button></h2>
+<div id="migrationList"></div>
+<h3><span data-en="Create migration (manifest YAML/JSON)" data-ar="إنشاء ترحيل">Create migration (manifest YAML/JSON)</span></h3>
+<textarea id="manifest" rows="14" spellcheck="false" placeholder="id: my-migration&#10;description: …&#10;from_revision: 1&#10;operations:&#10;  - type: rename&#10;    table: users&#10;    field: name&#10;    new_name: full_name"></textarea>
+<button id="createMigBtn" type="button"><span data-en="Create (DRAFT)" data-ar="إنشاء">Create (DRAFT)</span></button>
+<div id="migrationResult" aria-live="polite"></div>
+</section>
+
+<section data-panel="query" hidden>
+<h2><span data-en="Query workspace" data-ar="مساحة الاستعلام">Query workspace</span></h2>
+<div class="row"><label><span data-en="Schema revision pin" data-ar="تثبيت المراجعة">Schema revision pin</span>
+<select id="queryRevision"><option value="">active head</option></select></label></div>
+<textarea id="sql" rows="6" spellcheck="false">SELECT * FROM playground_users</textarea>
+<div class="row">
+<button id="runBtn" type="button"><span data-en="Run" data-ar="تشغيل">Run</span></button>
+<button id="explainBtn" type="button">EXPLAIN</button>
+<button id="explainAnalyzeBtn" type="button">EXPLAIN ANALYZE</button>
+</div>
+<div id="queryResult" aria-live="polite"></div>
+</section>
+
+<section data-panel="monitoring" hidden>
+<h2><span data-en="Monitoring" data-ar="المراقبة">Monitoring</span>
+<button class="refresh" data-refresh="monitoring" type="button">↻</button></h2>
+<div id="metricsCards" class="grid"></div>
+<h3><span data-en="Active sessions (leases)" data-ar="الجلسات النشطة">Active sessions (leases)</span></h3>
+<div id="sessionList"></div>
+<h3><span data-en="Recent changes" data-ar="أحدث التغييرات">Recent changes</span></h3>
+<div id="changeList"></div>
+</section>
+
+<section data-panel="security" hidden>
+<h2><span data-en="Security — users &amp; tokens" data-ar="الأمان — المستخدمون والرموز">Security — users &amp; tokens</span>
+<button class="refresh" data-refresh="security" type="button">↻</button></h2>
+<h3><span data-en="Users" data-ar="المستخدمون">Users</span></h3>
+<div id="userList"></div>
+<div class="row">
+<label>Username <input id="newUsername" type="text"></label>
+<label>Password <input id="newPassword" type="password"></label>
+<label>Role <select id="newUserRole"><option>readonly</option><option>readwrite</option><option>admin</option></select></label>
+<button id="createUserBtn" type="button"><span data-en="Create user" data-ar="إنشاء مستخدم">Create user</span></button>
+</div>
+<h3><span data-en="API tokens" data-ar="رموز API">API tokens</span></h3>
+<div id="tokenList"></div>
+<div class="row">
+<label>Name <input id="newTokenName" type="text"></label>
+<label>Role <select id="newTokenRole"><option>readonly</option><option>readwrite</option><option>admin</option></select></label>
+<label>TTL secs (optional) <input id="newTokenTtl" type="number" min="1"></label>
+<button id="createTokenBtn" type="button"><span data-en="Create token" data-ar="إنشاء رمز">Create token</span></button>
+</div>
+<div id="securityResult" aria-live="polite"></div>
+<p class="note" data-en="Tokens are shown once at creation and stored server-side only as SHA-256 hashes. Passwords use PBKDF2-HMAC-SHA256. Transport is plain HTTP — no TLS yet; loopback/trusted networks only." data-ar="الرموز تظهر مرة واحدة وتُحفظ مجزأة. النقل غير مشفّر بعد.">Tokens are shown once at creation and stored server-side only as SHA-256 hashes. Transport is plain HTTP — no TLS yet.</p>
+</section>
+
+<section data-panel="apps" hidden>
+<h2><span data-en="Connected apps" data-ar="التطبيقات المتصلة">Connected apps</span>
+<button class="refresh" data-refresh="apps" type="button">↻</button></h2>
+<p class="note" data-en="Grouped live from active session leases (client name/version + pinned revision). REST one-shot queries open short-lived sessions, so they appear only while running." data-ar="مجموعة حيًا من عقود الجلسات النشطة.">Grouped live from active session leases (client name/version + pinned revision).</p>
+<div id="appList"></div>
+</section>
+</main>
+<footer><span data-en="VAZI Studio — every number on this page comes from the live server API. No fake metrics." data-ar="كل رقم هنا من API الخادم الحي. بدون أرقام وهمية.">VAZI Studio — every number comes from the live server API. No fake metrics.</span></footer>
+<script src="assets/studio.js"></script>
+</body></html>

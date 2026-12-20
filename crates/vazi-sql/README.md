@@ -1,0 +1,8 @@
+# vazi-sql
+
+Vazi DB Phase 3: SQL lexer/parser, planner and executor over MVCC.
+
+Part of [Vazi DB](https://github.com/Ibrahim35pe/vazi) — an independent database engine with
+immutable schema versions and verified semantic transforms.
+Status: **NOT PUBLISHED** to crates.io yet; see `packaging/PUBLISHING.md`
+in the repository.

@@ -1,0 +1,1371 @@
+//! VAZI server: VZP/1 over TCP (Phase 8) + HTTP REST / WebSocket
+//! change feed / PostgreSQL-wire frontend (Phase 9), thread per
+//! connection. HTTP/1.1, RFC 6455 WebSocket and the PG frontend are
+//! own implementations in `http`, `ws`, `pg`. Each connection/session
+//! gets its own pinned schema revision + lease + transaction state via
+//! the Phase-6 session API.
+//!
+//! Phase B: TLS via rustls (ring) for all listeners when configured
+//! (`tls_cert`/`tls_key` or `tls_self_signed`; see `tls` module),
+//! Argon2id password hashing, optional encryption at rest. Plaintext
+//! remains the default transport: loopback/trusted networks only, and
+//! `tls_require` makes the server refuse to start without TLS.
+
+pub mod auth;
+pub mod backup;
+pub(crate) mod codec;
+pub mod http;
+pub mod json;
+pub mod pg;
+pub mod static_files;
+pub mod tls;
+pub mod tokens;
+pub mod ws;
+
+use auth::AuthStore;
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use tls::ConnStream;
+use vazi_core::{ErrorCode, Result, RevisionId, VaziError};
+use vazi_protocol::msg;
+use vazi_protocol::{
+    count_parameters, protocol_error, read_frame, write_frame, AuthOk, ErrorMessage, Hello,
+    HelloOk, Reader, Role, Writer, DEFAULT_MAX_FRAME, HARD_MAX_FRAME, MAX_SUPPORTED_VERSION,
+    MIN_SUPPORTED_VERSION,
+};
+use vazi_sql::{parse_all, ConnectOptions, QueryResult, Session, Statement, VaziDb};
+use vazi_types::Value;
+
+pub const SERVER_NAME: &str = "vazi-server";
+pub const ROW_BATCH_SIZE: usize = 128;
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    pub data_dir: PathBuf,
+    /// Logical database name; None = data-dir basename.
+    pub database: Option<String>,
+    pub max_frame: usize,
+    pub max_connections: usize,
+    /// Dev only: skip AUTH, sessions get the admin role. Default false.
+    pub allow_anonymous: bool,
+    pub lease_ttl_millis: Option<u64>,
+    pub pbkdf2_iterations: u32,
+    pub read_timeout_secs: u64,
+    /// Bootstrap admin (created only if the auth store is empty).
+    /// Prefer env VAZI_ADMIN_PASSWORD; never hardcode in a repo.
+    /// Phase 9 HTTP REST + WebSocket port. None = disabled,
+    /// Some(0) = ephemeral (tests). Default 7655.
+    pub http_port: Option<u16>,
+    /// Phase 9 PostgreSQL-wire frontend port. None = disabled
+    /// (default; opt-in), Some(0) = ephemeral.
+    pub pg_port: Option<u16>,
+    /// Phase 9 per-identity (token/user/IP) HTTP request budget per
+    /// minute; 0 = unlimited. Default 600.
+    pub rate_limit_per_minute: u32,
+    /// Phase 9 max HTTP request body / WebSocket message bytes.
+    pub max_request_bytes: usize,
+    /// Phase 9 REST transaction idle lifetime in seconds.
+    pub rest_txn_ttl_secs: u64,
+    /// Phase B TLS: PEM certificate chain path (with tls_key).
+    pub tls_cert: Option<PathBuf>,
+    /// Phase B TLS: PEM private key path (with tls_cert).
+    pub tls_key: Option<PathBuf>,
+    /// Phase B TLS: generate/reuse a self-signed dev certificate in
+    /// <data_dir>/tls/ (clients must pin it; no insecure mode).
+    pub tls_self_signed: bool,
+    /// Phase B: refuse to start unless TLS is configured.
+    pub tls_require: bool,
+    /// Phase B Argon2id password-hashing parameters.
+    pub argon2_m_kib: u32,
+    pub argon2_t_cost: u32,
+    pub argon2_p_lanes: u32,
+    /// Phase B encryption-at-rest passphrase (env only, never config
+    /// file). None = plaintext storage (documented default), unless
+    /// VAZI_ENCRYPTION_KEY_HEX is set.
+    pub encryption_passphrase: Option<String>,
+    pub admin_username: String,
+    pub admin_password: Option<String>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 7654,
+            data_dir: PathBuf::from("vazi-data"),
+            database: None,
+            max_frame: DEFAULT_MAX_FRAME,
+            max_connections: 128,
+            allow_anonymous: false,
+            lease_ttl_millis: None,
+            pbkdf2_iterations: auth::DEFAULT_ITERATIONS,
+            read_timeout_secs: 0,
+            http_port: Some(7655),
+            pg_port: None,
+            rate_limit_per_minute: 600,
+            max_request_bytes: 1_048_576,
+            rest_txn_ttl_secs: 300,
+            tls_cert: None,
+            tls_key: None,
+            tls_self_signed: false,
+            tls_require: false,
+            argon2_m_kib: vazi_crypto::Argon2Params::default().m_kib,
+            argon2_t_cost: vazi_crypto::Argon2Params::default().t_cost,
+            argon2_p_lanes: vazi_crypto::Argon2Params::default().p_lanes,
+            encryption_passphrase: None,
+            admin_username: "admin".to_string(),
+            admin_password: None,
+        }
+    }
+}
+
+impl ServerConfig {
+    /// TOML-ish config: `key = value` lines, `#` comments, optional
+    /// `[section]` headers (ignored). Values: strings (quoted or bare),
+    /// integers, booleans. Unknown keys are an error (typos must not
+    /// silently change security posture).
+    pub fn from_file(path: &Path) -> Result<ServerConfig> {
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            VaziError::new(
+                ErrorCode::Io,
+                format!("cannot read config {}: {e}", path.display()),
+            )
+        })?;
+        let mut config = ServerConfig::default();
+        for (lineno, raw) in text.lines().enumerate() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+                continue;
+            }
+            let (key, value) = line.split_once('=').ok_or_else(|| {
+                VaziError::invalid(format!(
+                    "config line {} is not key = value: {raw:?}",
+                    lineno + 1
+                ))
+            })?;
+            config.set(key.trim(), value.trim().trim_matches('"'))?;
+        }
+        Ok(config)
+    }
+
+    pub fn set(&mut self, key: &str, value: &str) -> Result<()> {
+        let bad = |what: &str| VaziError::invalid(format!("invalid {what} value {value:?}"));
+        match key {
+            "host" => self.host = value.to_string(),
+            "port" => self.port = value.parse().map_err(|_| bad("port"))?,
+            "data_dir" => self.data_dir = PathBuf::from(value),
+            "database" => self.database = Some(value.to_string()),
+            "max_frame" => self.max_frame = value.parse().map_err(|_| bad("max_frame"))?,
+            "max_connections" => {
+                self.max_connections = value.parse().map_err(|_| bad("max_connections"))?
+            }
+            "allow_anonymous" => {
+                self.allow_anonymous = parse_bool(value).ok_or_else(|| bad("allow_anonymous"))?
+            }
+            "lease_ttl_millis" => {
+                self.lease_ttl_millis = Some(value.parse().map_err(|_| bad("lease_ttl_millis"))?)
+            }
+            "pbkdf2_iterations" => {
+                self.pbkdf2_iterations = value.parse().map_err(|_| bad("pbkdf2_iterations"))?
+            }
+            "read_timeout_secs" => {
+                self.read_timeout_secs = value.parse().map_err(|_| bad("read_timeout_secs"))?
+            }
+            "http_port" => {
+                self.http_port = parse_optional_port(value).ok_or_else(|| bad("http_port"))?
+            }
+            "pg_port" => self.pg_port = parse_optional_port(value).ok_or_else(|| bad("pg_port"))?,
+            "rate_limit_per_minute" => {
+                self.rate_limit_per_minute =
+                    value.parse().map_err(|_| bad("rate_limit_per_minute"))?
+            }
+            "max_request_bytes" => {
+                self.max_request_bytes = value.parse().map_err(|_| bad("max_request_bytes"))?
+            }
+            "rest_txn_ttl_secs" => {
+                self.rest_txn_ttl_secs = value.parse().map_err(|_| bad("rest_txn_ttl_secs"))?
+            }
+            "tls_cert" => self.tls_cert = Some(PathBuf::from(value)),
+            "tls_key" => self.tls_key = Some(PathBuf::from(value)),
+            "tls_self_signed" => {
+                self.tls_self_signed = parse_bool(value).ok_or_else(|| bad("tls_self_signed"))?
+            }
+            "tls_require" => {
+                self.tls_require = parse_bool(value).ok_or_else(|| bad("tls_require"))?
+            }
+            "argon2_m_kib" => {
+                self.argon2_m_kib = value.parse().map_err(|_| bad("argon2_m_kib"))?
+            }
+            "argon2_t_cost" => {
+                self.argon2_t_cost = value.parse().map_err(|_| bad("argon2_t_cost"))?
+            }
+            "argon2_p_lanes" => {
+                self.argon2_p_lanes = value.parse().map_err(|_| bad("argon2_p_lanes"))?
+            }
+            "encryption_passphrase" => {
+                return Err(VaziError::invalid(
+                    "encryption_passphrase must come from VAZI_ENCRYPTION_PASSPHRASE, not the config file",
+                ))
+            }
+            "admin_username" => self.admin_username = value.to_string(),
+            // Deliberately not accepted from a config file: secrets come
+            // from the environment or the CLI, not a file in a repo.
+            "admin_password" => {
+                return Err(VaziError::invalid(
+                    "admin_password must come from VAZI_ADMIN_PASSWORD, not the config file",
+                ))
+            }
+            other => return Err(VaziError::invalid(format!("unknown config key {other:?}"))),
+        }
+        Ok(())
+    }
+
+    /// Environment overrides: VAZI_HOST/PORT/DATA_DIR/DATABASE/
+    /// MAX_FRAME/MAX_CONNECTIONS/ALLOW_ANONYMOUS/LEASE_TTL_MILLIS/
+    /// PBKDF2_ITERATIONS/READ_TIMEOUT_SECS/ADMIN_USER/ADMIN_PASSWORD.
+    pub fn apply_env(&mut self) {
+        let pairs = [
+            ("VAZI_HOST", "host"),
+            ("VAZI_PORT", "port"),
+            ("VAZI_DATA_DIR", "data_dir"),
+            ("VAZI_DATABASE", "database"),
+            ("VAZI_MAX_FRAME", "max_frame"),
+            ("VAZI_MAX_CONNECTIONS", "max_connections"),
+            ("VAZI_ALLOW_ANONYMOUS", "allow_anonymous"),
+            ("VAZI_LEASE_TTL_MILLIS", "lease_ttl_millis"),
+            ("VAZI_PBKDF2_ITERATIONS", "pbkdf2_iterations"),
+            ("VAZI_READ_TIMEOUT_SECS", "read_timeout_secs"),
+            ("VAZI_ADMIN_USER", "admin_username"),
+            ("VAZI_HTTP_PORT", "http_port"),
+            ("VAZI_PG_PORT", "pg_port"),
+            ("VAZI_RATE_LIMIT_PER_MINUTE", "rate_limit_per_minute"),
+            ("VAZI_MAX_REQUEST_BYTES", "max_request_bytes"),
+            ("VAZI_REST_TXN_TTL_SECS", "rest_txn_ttl_secs"),
+            ("VAZI_TLS_CERT", "tls_cert"),
+            ("VAZI_TLS_KEY", "tls_key"),
+            ("VAZI_TLS_SELF_SIGNED", "tls_self_signed"),
+            ("VAZI_TLS_REQUIRE", "tls_require"),
+            ("VAZI_ARGON2_M_KIB", "argon2_m_kib"),
+            ("VAZI_ARGON2_T_COST", "argon2_t_cost"),
+            ("VAZI_ARGON2_P_LANES", "argon2_p_lanes"),
+        ];
+        for (env, key) in pairs {
+            if let Ok(value) = std::env::var(env) {
+                if let Err(e) = self.set(key, &value) {
+                    log(
+                        "warn",
+                        "config_env_ignored",
+                        &format!("env={env} error={e}"),
+                    );
+                }
+            }
+        }
+        if let Ok(passphrase) = std::env::var("VAZI_ENCRYPTION_PASSPHRASE") {
+            if !passphrase.is_empty() {
+                self.encryption_passphrase = Some(passphrase);
+            }
+        }
+        if let Ok(password) = std::env::var("VAZI_ADMIN_PASSWORD") {
+            if !password.is_empty() {
+                self.admin_password = Some(password);
+            }
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.max_frame == 0 || self.max_frame > HARD_MAX_FRAME {
+            return Err(VaziError::invalid(format!(
+                "max_frame must be 1..={HARD_MAX_FRAME}"
+            )));
+        }
+        if self.max_connections == 0 {
+            return Err(VaziError::invalid("max_connections must be > 0"));
+        }
+        if self.max_request_bytes == 0 || self.max_request_bytes > 64 * 1024 * 1024 {
+            return Err(VaziError::invalid("max_request_bytes must be 1..=67108864"));
+        }
+        if self.rest_txn_ttl_secs == 0 {
+            return Err(VaziError::invalid("rest_txn_ttl_secs must be > 0"));
+        }
+        if self.tls_cert.is_some() != self.tls_key.is_some() {
+            return Err(VaziError::invalid(
+                "tls_cert and tls_key must be configured together",
+            ));
+        }
+        if self.tls_require && self.tls_cert.is_none() && !self.tls_self_signed {
+            return Err(VaziError::invalid(
+                "tls_require is on but no TLS certificate is configured (set tls_cert/tls_key or tls_self_signed)",
+            ));
+        }
+        if self.argon2_m_kib < 8 || self.argon2_t_cost == 0 || self.argon2_p_lanes == 0 {
+            return Err(VaziError::invalid(
+                "argon2 parameters must be m_kib >= 8, t_cost >= 1, p_lanes >= 1 (OWASP default m=19456,t=2,p=1)",
+            ));
+        }
+        if self.pbkdf2_iterations < 1000 {
+            return Err(VaziError::invalid(
+                "pbkdf2_iterations must be >= 1000 (default 210000)",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn vazi_storage_env_key() -> Option<vazi_sql::EncryptionKey> {
+    // VAZI_ENCRYPTION_KEY_HEX (passphrase is handled via config).
+    std::env::var("VAZI_ENCRYPTION_KEY_HEX")
+        .ok()
+        .and_then(|hex| vazi_crypto::key_from_hex(&hex).ok())
+        .map(vazi_sql::EncryptionKey::RawKey)
+}
+
+fn parse_optional_port(value: &str) -> Option<Option<u16>> {
+    match value.to_ascii_lowercase().as_str() {
+        "off" | "none" | "disabled" => Some(None),
+        _ => value.parse::<u16>().ok().map(Some),
+    }
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Some(true),
+        "false" | "0" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Structured log line to stderr: `ts_micros=.. level=.. event=.. k=v..`
+pub fn log(level: &str, event: &str, fields: &str) {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros())
+        .unwrap_or(0);
+    let _ = writeln!(
+        std::io::stderr(),
+        "ts_micros={ts} level={level} event={event} {fields}"
+    );
+}
+
+/// Real counters behind GET /v1/metrics (Phase 9). All listeners
+/// (VZP/HTTP/WebSocket/PG) feed the same counters.
+#[derive(Default)]
+pub(crate) struct Metrics {
+    pub queries_total: AtomicU64,
+    pub errors_total: AtomicU64,
+    pub connections_total: AtomicU64,
+    pub http_requests_total: AtomicU64,
+    pub websocket_connections_total: AtomicU64,
+    pub pg_connections_total: AtomicU64,
+    pub rate_limited_total: AtomicU64,
+}
+
+impl Metrics {
+    pub fn query(&self) {
+        self.queries_total.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn error(&self) {
+        self.errors_total.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Authenticated identity for HTTP/WebSocket/PG requests.
+#[derive(Debug, Clone)]
+pub(crate) struct Identity {
+    pub name: String,
+    pub role: Role,
+    /// "token" | "user" | "anonymous"
+    pub kind: &'static str,
+}
+
+impl Identity {
+    pub fn rate_key(&self) -> String {
+        format!("{}:{}", self.kind, self.name)
+    }
+}
+
+pub(crate) struct RestTxn {
+    pub session: Session,
+    pub owner: String,
+    pub expires_at: Instant,
+}
+
+pub(crate) struct Shared {
+    pub db: Arc<VaziDb>,
+    pub auth: AuthStore,
+    pub tokens: tokens::TokenStore,
+    pub config: ServerConfig,
+    pub active_connections: AtomicUsize,
+    pub metrics: Metrics,
+    pub started_at: Instant,
+    /// REST transactions by id (Phase 9).
+    pub rest_txns: Mutex<HashMap<String, RestTxn>>,
+    /// Fixed-window rate limiter: key -> (window_start_unix_secs, count).
+    pub rate_windows: Mutex<HashMap<String, (u64, u32)>>,
+    /// WebSocket broadcast subscribers: (id, channel, sender of JSON text).
+    pub broadcast: Mutex<Vec<(u64, String, std::sync::mpsc::Sender<String>)>>,
+    pub next_subscriber: AtomicU64,
+    /// Phase B TLS server config (None = plaintext listeners).
+    pub tls: Option<Arc<rustls::ServerConfig>>,
+    /// Certificate path in use (for health/diagnostics reporting).
+    pub tls_cert_path: Option<PathBuf>,
+}
+
+impl Shared {
+    /// Phase 13 audit append (persisted in the data dir, no secrets).
+    pub fn audit(&self, category: &str, actor: &str, action: &str, outcome: &str, detail: &str) {
+        self.db.audit(category, actor, action, outcome, detail);
+    }
+
+    /// Fixed-window (60s) per-key rate limit. 0 configured = unlimited.
+    pub fn rate_check(&self, key: &str) -> Result<()> {
+        let limit = self.config.rate_limit_per_minute;
+        if limit == 0 {
+            return Ok(());
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let window = now - (now % 60);
+        let mut windows = self.rate_windows.lock().unwrap();
+        // Opportunistic cleanup so the map cannot grow unboundedly.
+        if windows.len() > 4096 {
+            windows.retain(|_, (start, _)| *start == window);
+        }
+        let entry = windows.entry(key.to_string()).or_insert((window, 0));
+        if entry.0 != window {
+            *entry = (window, 0);
+        }
+        entry.1 += 1;
+        if entry.1 > limit {
+            self.metrics
+                .rate_limited_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(VaziError::new(
+                ErrorCode::RateLimited,
+                format!("rate limit exceeded: {limit} requests/minute for this identity"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Push a JSON text message to WebSocket subscribers of `channel`
+    /// ("migrations" / "server"). Dead subscribers are pruned.
+    pub fn broadcast(&self, channel: &str, message: String) {
+        let mut subscribers = self.broadcast.lock().unwrap();
+        subscribers.retain(|(_, ch, sender)| ch != channel || sender.send(message.clone()).is_ok());
+    }
+
+    /// Authenticate an HTTP-style request: `Authorization: Bearer
+    /// <token>` or `Authorization: Basic base64(user:password)`, or a
+    /// `?token=` query parameter (WebSocket browser clients cannot set
+    /// headers). Anonymous mode (dev only) yields the admin role.
+    pub fn authenticate(
+        &self,
+        authorization: Option<&str>,
+        query_token: Option<&str>,
+    ) -> Result<Identity> {
+        let result = self.authenticate_inner(authorization, query_token);
+        match &result {
+            Err(_) => {
+                self.audit("auth", "unknown", "http_authenticate", "failure", "");
+            }
+            Ok(identity) if identity.kind != "anonymous" => {
+                // Phase B: HTTP auth successes are audited too (the
+                // audit log rotates, bounding growth).
+                self.audit(
+                    "auth",
+                    &identity.name,
+                    "http_authenticate",
+                    "success",
+                    &format!("kind={} role={}", identity.kind, identity.role.as_str()),
+                );
+            }
+            Ok(_) => {}
+        }
+        result
+    }
+
+    fn authenticate_inner(
+        &self,
+        authorization: Option<&str>,
+        query_token: Option<&str>,
+    ) -> Result<Identity> {
+        if let Some(header) = authorization {
+            let header = header.trim();
+            if let Some(token) = header
+                .strip_prefix("Bearer ")
+                .or_else(|| header.strip_prefix("bearer "))
+            {
+                let record = self.tokens.verify(token.trim())?;
+                return Ok(Identity {
+                    name: record.name,
+                    role: record.role,
+                    kind: "token",
+                });
+            }
+            if let Some(encoded) = header
+                .strip_prefix("Basic ")
+                .or_else(|| header.strip_prefix("basic "))
+            {
+                let decoded = codec::base64_decode(encoded.trim()).ok_or_else(|| {
+                    VaziError::new(
+                        ErrorCode::AuthenticationFailed,
+                        "malformed Basic authorization header",
+                    )
+                })?;
+                let text = String::from_utf8_lossy(&decoded).into_owned();
+                let (username, password) = text.split_once(':').ok_or_else(|| {
+                    VaziError::new(
+                        ErrorCode::AuthenticationFailed,
+                        "malformed Basic authorization header",
+                    )
+                })?;
+                let role = self.auth.verify(username, password)?;
+                return Ok(Identity {
+                    name: username.to_string(),
+                    role,
+                    kind: "user",
+                });
+            }
+            return Err(VaziError::new(
+                ErrorCode::AuthenticationFailed,
+                "unsupported Authorization scheme (use Bearer <api-token> or Basic)",
+            ));
+        }
+        if let Some(token) = query_token {
+            let record = self.tokens.verify(token)?;
+            return Ok(Identity {
+                name: record.name,
+                role: record.role,
+                kind: "token",
+            });
+        }
+        if self.config.allow_anonymous {
+            return Ok(Identity {
+                name: "anonymous".to_string(),
+                role: Role::Admin,
+                kind: "anonymous",
+            });
+        }
+        Err(VaziError::new(
+            ErrorCode::AuthenticationFailed,
+            "authentication required: Authorization: Bearer <api-token> or Basic <user:password>",
+        ))
+    }
+
+    /// Like `open_session`, with the authenticated identity attached
+    /// for table/column grant enforcement (Phase B).
+    pub fn open_session_as(
+        &self,
+        client_name: &str,
+        revision: Option<u64>,
+        allow_retired: bool,
+        identity: Option<&Identity>,
+    ) -> Result<Session> {
+        let mut options = ConnectOptions::new(client_name, env!("CARGO_PKG_VERSION"));
+        options.database = Some(self.db.database_name().to_string());
+        options.schema_revision = revision.map(RevisionId);
+        options.allow_retired = allow_retired;
+        options.lease_ttl_millis = self.config.lease_ttl_millis;
+        let mut session = self.db.connect(options)?;
+        if let Some(identity) = identity {
+            session.set_identity(&identity.name, identity.role == Role::Admin);
+        }
+        Ok(session)
+    }
+}
+
+pub struct ServerHandle {
+    /// VZP/1 listener address.
+    pub addr: std::net::SocketAddr,
+    /// HTTP REST + WebSocket listener address, if enabled.
+    pub http_addr: Option<std::net::SocketAddr>,
+    /// PostgreSQL-wire listener address, if enabled.
+    pub pg_addr: Option<std::net::SocketAddr>,
+    shutdown: Arc<AtomicBool>,
+    joins: Vec<std::thread::JoinHandle<()>>,
+    pub db: Arc<VaziDb>,
+}
+
+impl ServerHandle {
+    /// Graceful shutdown: stop accepting on all listeners, let the
+    /// accept loops exit. In-flight connection threads finish their
+    /// current request and exit on the next frame boundary / client
+    /// disconnect; committed work is WAL-durable regardless.
+    pub fn shutdown(mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        // Wake the accept loops.
+        let _ = TcpStream::connect(self.addr);
+        if let Some(addr) = self.http_addr {
+            let _ = TcpStream::connect(addr);
+        }
+        if let Some(addr) = self.pg_addr {
+            let _ = TcpStream::connect(addr);
+        }
+        for join in self.joins.drain(..) {
+            let _ = join.join();
+        }
+        log("info", "server_stopped", &format!("addr={}", self.addr));
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListenerKind {
+    Evp,
+    Http,
+    Pg,
+}
+
+/// Bind and start serving on background threads (VZP always; HTTP and
+/// PG-wire per config).
+pub fn start(config: ServerConfig) -> Result<ServerHandle> {
+    config.validate()?;
+    std::fs::create_dir_all(&config.data_dir)?;
+    let encryption = match &config.encryption_passphrase {
+        Some(passphrase) => Some(vazi_sql::EncryptionKey::Passphrase(passphrase.clone())),
+        None => vazi_storage_env_key(),
+    };
+    let db_name = config.database.clone().unwrap_or_else(|| {
+        config
+            .data_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "vazi".to_string())
+    });
+    let db = VaziDb::open_named_with_encryption(&config.data_dir, &db_name, encryption)?;
+    let auth = AuthStore::open_with_params(
+        &config.data_dir,
+        config.pbkdf2_iterations,
+        vazi_crypto::Argon2Params {
+            m_kib: config.argon2_m_kib,
+            t_cost: config.argon2_t_cost,
+            p_lanes: config.argon2_p_lanes,
+        },
+    )?;
+    let token_store = tokens::TokenStore::open(&config.data_dir)?;
+    if auth.is_empty() && !config.allow_anonymous {
+        match &config.admin_password {
+            Some(password) => {
+                auth.create_user(&config.admin_username, password, Role::Admin)?;
+                log(
+                    "info",
+                    "admin_created",
+                    &format!("username={} source=env", config.admin_username),
+                );
+            }
+            None => {
+                return Err(VaziError::new(
+                    ErrorCode::AuthenticationFailed,
+                    "no users exist and VAZI_ADMIN_PASSWORD is not set; \
+                     create the first admin with `vazi user create <data-dir> <name> admin` \
+                     (password via VAZI_USER_PASSWORD) or set VAZI_ADMIN_PASSWORD, \
+                     or explicitly enable allow_anonymous for local development",
+                ));
+            }
+        }
+    }
+    if config.allow_anonymous {
+        log(
+            "warn",
+            "anonymous_access_enabled",
+            "msg=\"allow_anonymous is on: unauthenticated clients get the admin role (local development only)\"",
+        );
+    }
+    // Phase B TLS: bring-your-own cert, or generated self-signed dev cert.
+    let (tls_config, tls_cert_path) =
+        if let (Some(cert), Some(key)) = (&config.tls_cert, &config.tls_key) {
+            (
+                Some(tls::load_server_config(cert, key)?),
+                Some(cert.clone()),
+            )
+        } else if config.tls_self_signed {
+            let (cert, key) = tls::ensure_self_signed(&config.data_dir, &[])?;
+            (Some(tls::load_server_config(&cert, &key)?), Some(cert))
+        } else {
+            (None, None)
+        };
+    let evp_listener = TcpListener::bind((config.host.as_str(), config.port))?;
+    let addr = evp_listener.local_addr()?;
+    let http_listener = match config.http_port {
+        Some(port) => Some(TcpListener::bind((config.host.as_str(), port))?),
+        None => None,
+    };
+    let http_addr = http_listener.as_ref().map(|l| l.local_addr()).transpose()?;
+    let pg_listener = match config.pg_port {
+        Some(port) => Some(TcpListener::bind((config.host.as_str(), port))?),
+        None => None,
+    };
+    let pg_addr = pg_listener.as_ref().map(|l| l.local_addr()).transpose()?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shared = Arc::new(Shared {
+        db: db.clone(),
+        auth,
+        tokens: token_store,
+        config,
+        active_connections: AtomicUsize::new(0),
+        metrics: Metrics::default(),
+        started_at: Instant::now(),
+        rest_txns: Mutex::new(HashMap::new()),
+        rate_windows: Mutex::new(HashMap::new()),
+        broadcast: Mutex::new(Vec::new()),
+        next_subscriber: AtomicU64::new(1),
+        tls: tls_config,
+        tls_cert_path: tls_cert_path.clone(),
+    });
+    log(
+        "info",
+        "server_listening",
+        &format!(
+            "addr={addr} http_addr={} pg_addr={} database={} protocol=VZP/1+HTTP/1.1+WS tls={}",
+            http_addr
+                .map(|a| a.to_string())
+                .unwrap_or_else(|| "off".into()),
+            pg_addr
+                .map(|a| a.to_string())
+                .unwrap_or_else(|| "off".into()),
+            db.database_name(),
+            if tls_cert_path.is_some() {
+                "rustls"
+            } else {
+                "none-plain-tcp"
+            }
+        ),
+    );
+    let mut joins = Vec::new();
+    for (listener, kind) in [
+        (Some(evp_listener), ListenerKind::Evp),
+        (http_listener, ListenerKind::Http),
+        (pg_listener, ListenerKind::Pg),
+    ] {
+        if let Some(listener) = listener {
+            let shared = shared.clone();
+            let shutdown = shutdown.clone();
+            joins.push(std::thread::spawn(move || {
+                accept_loop(listener, shared, shutdown, kind)
+            }));
+        }
+    }
+    Ok(ServerHandle {
+        addr,
+        http_addr,
+        pg_addr,
+        shutdown,
+        joins,
+        db,
+    })
+}
+
+fn accept_loop(
+    listener: TcpListener,
+    shared: Arc<Shared>,
+    shutdown: Arc<AtomicBool>,
+    kind: ListenerKind,
+) {
+    for stream in listener.incoming() {
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        match stream {
+            Ok(stream) => {
+                shared
+                    .metrics
+                    .connections_total
+                    .fetch_add(1, Ordering::Relaxed);
+                let active = shared.active_connections.fetch_add(1, Ordering::SeqCst) + 1;
+                if active > shared.config.max_connections {
+                    shared.active_connections.fetch_sub(1, Ordering::SeqCst);
+                    log(
+                        "warn",
+                        "connection_rejected",
+                        &format!("reason=max_connections active={active} kind={kind:?}"),
+                    );
+                    if kind == ListenerKind::Evp && shared.tls.is_none() {
+                        let mut stream = ConnStream::plain(stream);
+                        let _ = send_error(
+                            &mut stream,
+                            ErrorCode::ProtocolError.as_u32(),
+                            "server at max_connections; try again later",
+                            true,
+                        );
+                    }
+                    continue;
+                }
+                let shared = shared.clone();
+                std::thread::spawn(move || {
+                    let peer = stream
+                        .peer_addr()
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|_| "?".into());
+                    // Phase B: TLS wrap (handshake) before protocol code.
+                    // PG-wire has its own SSLRequest negotiation, handled
+                    // inside pg::handle_pg_connection with the raw socket.
+                    let result = match kind {
+                        ListenerKind::Pg => pg::handle_pg_connection(stream, &shared),
+                        ListenerKind::Evp | ListenerKind::Http => {
+                            let conn = match &shared.tls {
+                                Some(tls_config) => {
+                                    match ConnStream::accept_tls(stream, tls_config.clone()) {
+                                        Ok(conn) => conn,
+                                        Err(e) => {
+                                            log(
+                                                "info",
+                                                "tls_handshake_failed",
+                                                &format!("peer={peer} kind={kind:?} error=\"{e}\""),
+                                            );
+                                            shared
+                                                .active_connections
+                                                .fetch_sub(1, Ordering::SeqCst);
+                                            return;
+                                        }
+                                    }
+                                }
+                                None => ConnStream::plain(stream),
+                            };
+                            match kind {
+                                ListenerKind::Evp => handle_connection(conn, &shared),
+                                _ => http::handle_http_connection(conn, &shared),
+                            }
+                        }
+                    };
+                    if let Err(e) = result {
+                        log(
+                            "info",
+                            "client_disconnected",
+                            &format!("peer={peer} kind={kind:?} error=\"{e}\""),
+                        );
+                    }
+                    shared.active_connections.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+            Err(e) => {
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                log("error", "accept_failed", &format!("error=\"{e}\""));
+            }
+        }
+    }
+}
+
+// --- graceful shutdown on SIGINT/SIGTERM (Unix, std-only FFI) -------------
+static SIGNAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn on_signal(_signum: i32) {
+    SIGNAL_SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_signal_handlers() {
+    extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+    }
+    unsafe {
+        signal(2, on_signal as *const () as usize); // SIGINT
+        signal(15, on_signal as *const () as usize); // SIGTERM
+    }
+}
+
+/// Serve in the foreground until SIGINT/SIGTERM (Unix) — used by the
+/// `vazi-server` binary and `vazi server start`.
+pub fn serve_forever(config: ServerConfig) -> Result<()> {
+    let handle = start(config)?;
+    #[cfg(unix)]
+    install_signal_handlers();
+    while !SIGNAL_SHUTDOWN.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    log("info", "shutdown_signal", "");
+    handle.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Connection handling
+// ---------------------------------------------------------------------------
+
+struct Connection {
+    hello: Option<Hello>,
+    username: Option<String>,
+    role: Option<Role>,
+    session: Option<Session>,
+    prepared: HashMap<u64, String>,
+    next_prepared: u64,
+}
+
+fn send_error(stream: &mut ConnStream, code: u32, message: &str, fatal: bool) -> Result<()> {
+    let payload = ErrorMessage {
+        code,
+        message: message.to_string(),
+        fatal,
+    }
+    .encode();
+    write_frame(stream, msg::ERROR, &payload)
+}
+
+fn handle_connection(mut stream: ConnStream, shared: &Shared) -> Result<()> {
+    let _ = stream.set_nodelay();
+    if shared.config.read_timeout_secs > 0 {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(shared.config.read_timeout_secs)));
+    }
+    let mut conn = Connection {
+        hello: None,
+        username: None,
+        role: None,
+        session: None,
+        prepared: HashMap::new(),
+        next_prepared: 1,
+    };
+    loop {
+        let frame = match read_frame(&mut stream, shared.config.max_frame) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break, // clean EOF
+            Err(e) => {
+                let _ = send_error(&mut stream, e.code.as_u32(), &e.message, true);
+                break;
+            }
+        };
+        match dispatch(
+            &mut stream,
+            shared,
+            &mut conn,
+            frame.msg_type,
+            &frame.payload,
+        ) {
+            Ok(true) => continue,
+            Ok(false) => break, // BYE
+            Err(e) => {
+                shared.metrics.error();
+                let fatal =
+                    e.code == ErrorCode::ProtocolError || e.code == ErrorCode::UnsupportedVersion;
+                let _ = send_error(&mut stream, e.code.as_u32(), &e.message, fatal);
+                if fatal {
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(mut session) = conn.session.take() {
+        session.disconnect(); // rolls back open txn, releases lease
+    }
+    Ok(())
+}
+
+/// Returns Ok(false) when the connection should close (BYE).
+fn dispatch(
+    stream: &mut ConnStream,
+    shared: &Shared,
+    conn: &mut Connection,
+    msg_type: u8,
+    payload: &[u8],
+) -> Result<bool> {
+    match msg_type {
+        msg::HELLO => {
+            if conn.hello.is_some() {
+                return Err(protocol_error("duplicate HELLO"));
+            }
+            let hello = Hello::decode(payload)?;
+            if hello.min_version > hello.max_version
+                || hello.max_version < MIN_SUPPORTED_VERSION
+                || hello.min_version > MAX_SUPPORTED_VERSION
+            {
+                return Err(VaziError::new(
+                    ErrorCode::UnsupportedVersion,
+                    format!(
+                        "no common VZP version: client {}..={}, server {}..={}",
+                        hello.min_version,
+                        hello.max_version,
+                        MIN_SUPPORTED_VERSION,
+                        MAX_SUPPORTED_VERSION
+                    ),
+                ));
+            }
+            if hello.client_name.trim().is_empty() || hello.client_version.trim().is_empty() {
+                return Err(VaziError::invalid(
+                    "client_name and client_version are required in HELLO",
+                ));
+            }
+            if !hello.database.is_empty() && hello.database != shared.db.database_name() {
+                return Err(VaziError::new(
+                    ErrorCode::UndefinedTable,
+                    format!(
+                        "database {:?} does not exist (this is {:?})",
+                        hello.database,
+                        shared.db.database_name()
+                    ),
+                ));
+            }
+            let negotiated = hello.max_version.min(MAX_SUPPORTED_VERSION);
+            conn.hello = Some(hello);
+            let mut hello_ok = HelloOk {
+                negotiated_version: negotiated,
+                server_name: SERVER_NAME.to_string(),
+                server_version: env!("CARGO_PKG_VERSION").to_string(),
+                database: shared.db.database_name().to_string(),
+                active_revision: shared.db.active_schema_revision().map(|r| r.id.0),
+                auth_required: !shared.config.allow_anonymous,
+                max_frame: shared.config.max_frame as u32,
+                pinned_revision: None,
+                lease_id: None,
+                role: None,
+            };
+            if shared.config.allow_anonymous {
+                conn.username = Some("anonymous".to_string());
+                conn.role = Some(Role::Admin);
+                let session = open_session(shared, conn)?;
+                hello_ok.pinned_revision = session.schema_revision().map(|r| r.0);
+                hello_ok.lease_id = session.lease_id();
+                hello_ok.role = Some(Role::Admin);
+                conn.session = Some(session);
+            }
+            write_frame(stream, msg::HELLO_OK, &hello_ok.encode())?;
+            Ok(true)
+        }
+        msg::AUTH => {
+            let hello = conn
+                .hello
+                .as_ref()
+                .ok_or_else(|| protocol_error("AUTH before HELLO"))?;
+            let _ = hello;
+            if conn.session.is_some() {
+                return Err(protocol_error("already authenticated"));
+            }
+            let mut r = Reader::new(payload);
+            let username = r.string()?;
+            let password = r.string()?;
+            r.finish()?;
+            let role = match shared.auth.verify(&username, &password) {
+                Ok(role) => role,
+                Err(e) => {
+                    shared.audit("auth", &username, "evp_login", "failure", "");
+                    return Err(e);
+                }
+            };
+            shared.audit(
+                "auth",
+                &username,
+                "evp_login",
+                "success",
+                &format!("role={}", role.as_str()),
+            );
+            conn.username = Some(username.clone());
+            conn.role = Some(role);
+            let session = open_session(shared, conn)?;
+            let auth_ok = AuthOk {
+                username: username.clone(),
+                role,
+                pinned_revision: session.schema_revision().map(|r| r.0),
+                lease_id: session.lease_id(),
+            };
+            conn.session = Some(session);
+            log(
+                "info",
+                "client_authenticated",
+                &format!(
+                    "username={username} role={} revision={:?}",
+                    role.as_str(),
+                    auth_ok.pinned_revision
+                ),
+            );
+            write_frame(stream, msg::AUTH_OK, &auth_ok.encode())?;
+            Ok(true)
+        }
+        msg::BYE => {
+            let r = Reader::new(payload);
+            r.finish()?;
+            if let Some(mut session) = conn.session.take() {
+                session.disconnect();
+            }
+            write_frame(stream, msg::BYE_OK, &[])?;
+            Ok(false)
+        }
+        msg::PING => {
+            let mut r = Reader::new(payload);
+            let nonce = r.u64()?;
+            r.finish()?;
+            // Heartbeat renews the lease (Phase 6).
+            let (pinned, lease) = match &mut conn.session {
+                Some(session) => {
+                    session.heartbeat()?;
+                    (session.schema_revision().map(|r| r.0), session.lease_id())
+                }
+                None => (None, None),
+            };
+            let mut w = Writer::new();
+            w.u64(nonce).opt_u64(pinned).opt_u64(lease);
+            write_frame(stream, msg::PONG, &w.buf)?;
+            Ok(true)
+        }
+        msg::QUERY
+        | msg::PREPARE
+        | msg::EXECUTE
+        | msg::BEGIN
+        | msg::COMMIT
+        | msg::ROLLBACK
+        | msg::CLOSE_PREPARED => {
+            if conn.hello.is_none() {
+                return Err(protocol_error("message before HELLO"));
+            }
+            if conn.session.is_none() {
+                return Err(VaziError::new(
+                    ErrorCode::AuthenticationFailed,
+                    "AUTH required before queries",
+                ));
+            }
+            handle_query_message(stream, shared, conn, msg_type, payload)?;
+            Ok(true)
+        }
+        other => Err(protocol_error(format!("unknown message type {other}"))),
+    }
+}
+
+fn open_session(shared: &Shared, conn: &Connection) -> Result<Session> {
+    let hello = conn.hello.as_ref().expect("hello before session");
+    let mut options = ConnectOptions::new(&hello.client_name, &hello.client_version);
+    options.database = Some(shared.db.database_name().to_string());
+    options.schema_revision = hello.schema_revision.map(RevisionId);
+    options.allow_retired = hello.allow_retired;
+    options.lease_ttl_millis = shared.config.lease_ttl_millis;
+    let mut session = shared.db.connect(options)?;
+    if let (Some(username), Some(role)) = (&conn.username, conn.role) {
+        session.set_identity(username, role == Role::Admin);
+    }
+    Ok(session)
+}
+
+/// Minimum role a statement needs. EXPLAIN ANALYZE executes its inner
+/// statement, so it inherits the inner requirement.
+fn required_role(stmt: &Statement) -> Role {
+    match stmt {
+        Statement::CreateTable { .. }
+        | Statement::DropTable { .. }
+        | Statement::AlterTable { .. }
+        | Statement::CreateIndex { .. }
+        | Statement::DropIndex { .. }
+        | Statement::CreateView { .. }
+        | Statement::DropView { .. }
+        | Statement::Grant { .. }
+        | Statement::Revoke { .. }
+        | Statement::CreateTrigger { .. }
+        | Statement::DropTrigger { .. }
+        | Statement::CreateSequence { .. }
+        | Statement::CreatePartition { .. }
+        | Statement::DropSequence { .. }
+        | Statement::AlterSequence { .. }
+        | Statement::Copy { .. }
+        | Statement::Analyze(_)
+        | Statement::Vacuum => Role::Admin,
+        Statement::Insert { .. }
+        | Statement::Update { .. }
+        | Statement::Delete { .. }
+        | Statement::ExecutePrepared { .. } => Role::ReadWrite,
+        Statement::Prepare { statement, .. } => required_role(statement),
+        Statement::Explain { inner, .. } => required_role(inner),
+        _ => Role::ReadOnly,
+    }
+}
+
+pub(crate) fn check_role(role: Role, sql: &str) -> Result<()> {
+    for stmt in parse_all(sql)? {
+        let needed = required_role(&stmt);
+        let allowed = match role {
+            Role::Admin => true,
+            Role::ReadWrite => needed != Role::Admin,
+            Role::ReadOnly => needed == Role::ReadOnly,
+        };
+        if !allowed {
+            return Err(VaziError::new(
+                ErrorCode::PermissionDenied,
+                format!(
+                    "role {} may not run this statement (requires {})",
+                    role.as_str(),
+                    needed.as_str()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn handle_query_message(
+    stream: &mut ConnStream,
+    _shared: &Shared,
+    conn: &mut Connection,
+    msg_type: u8,
+    payload: &[u8],
+) -> Result<()> {
+    let role = conn.role.unwrap_or(Role::ReadOnly);
+    match msg_type {
+        msg::QUERY => {
+            let mut r = Reader::new(payload);
+            let sql = r.string()?;
+            let params = r.values()?;
+            r.finish()?;
+            if let Err(e) = check_role(role, &sql) {
+                if e.code == ErrorCode::PermissionDenied {
+                    _shared.audit(
+                        "permission",
+                        conn.username.as_deref().unwrap_or("unknown"),
+                        "statement_denied",
+                        "failure",
+                        &format!("role={}", role.as_str()),
+                    );
+                }
+                return Err(e);
+            }
+            let session = conn.session.as_mut().expect("session checked");
+            _shared.metrics.query();
+            let result = session.execute(&sql, &params)?;
+            send_result(stream, &result, session.schema_revision().map(|r| r.0))
+        }
+        msg::PREPARE => {
+            let mut r = Reader::new(payload);
+            let sql = r.string()?;
+            r.finish()?;
+            if let Err(e) = check_role(role, &sql) {
+                if e.code == ErrorCode::PermissionDenied {
+                    _shared.audit(
+                        "permission",
+                        conn.username.as_deref().unwrap_or("unknown"),
+                        "statement_denied",
+                        "failure",
+                        &format!("role={}", role.as_str()),
+                    );
+                }
+                return Err(e);
+            } // also validates syntax via parse_all
+            let id = conn.next_prepared;
+            conn.next_prepared += 1;
+            let param_count = count_parameters(&sql);
+            conn.prepared.insert(id, sql);
+            let mut w = Writer::new();
+            w.u64(id).u32(param_count as u32);
+            write_frame(stream, msg::PREPARED, &w.buf)
+        }
+        msg::EXECUTE => {
+            let mut r = Reader::new(payload);
+            let id = r.u64()?;
+            let params = r.values()?;
+            r.finish()?;
+            let sql =
+                conn.prepared.get(&id).cloned().ok_or_else(|| {
+                    VaziError::invalid(format!("unknown prepared statement id {id}"))
+                })?;
+            if let Err(e) = check_role(role, &sql) {
+                if e.code == ErrorCode::PermissionDenied {
+                    _shared.audit(
+                        "permission",
+                        conn.username.as_deref().unwrap_or("unknown"),
+                        "statement_denied",
+                        "failure",
+                        &format!("role={}", role.as_str()),
+                    );
+                }
+                return Err(e);
+            }
+            let session = conn.session.as_mut().expect("session checked");
+            _shared.metrics.query();
+            let result = session.execute(&sql, &params)?;
+            send_result(stream, &result, session.schema_revision().map(|r| r.0))
+        }
+        msg::CLOSE_PREPARED => {
+            let mut r = Reader::new(payload);
+            let id = r.u64()?;
+            r.finish()?;
+            conn.prepared.remove(&id);
+            send_ok(stream, "CLOSE_PREPARED", 0, conn)
+        }
+        msg::BEGIN => {
+            let mut r = Reader::new(payload);
+            let isolation = r.u8()?;
+            r.finish()?;
+            let sql = match isolation {
+                0 => "BEGIN",
+                1 => "BEGIN ISOLATION LEVEL READ COMMITTED",
+                2 => "BEGIN ISOLATION LEVEL REPEATABLE READ",
+                3 => "BEGIN ISOLATION LEVEL SERIALIZABLE",
+                other => {
+                    return Err(VaziError::invalid(format!(
+                        "unknown isolation code {other} (0=default,1=read committed,2=repeatable read,3=serializable)"
+                    )))
+                }
+            };
+            let session = conn.session.as_mut().expect("session checked");
+            let result = session.execute(sql, &[])?;
+            send_ok(stream, &result.message, result.rows_affected, conn)
+        }
+        msg::COMMIT | msg::ROLLBACK => {
+            let r = Reader::new(payload);
+            r.finish()?;
+            let sql = if msg_type == msg::COMMIT {
+                "COMMIT"
+            } else {
+                "ROLLBACK"
+            };
+            let session = conn.session.as_mut().expect("session checked");
+            let result = session.execute(sql, &[])?;
+            send_ok(stream, &result.message, result.rows_affected, conn)
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn send_ok(
+    stream: &mut ConnStream,
+    message: &str,
+    rows_affected: u64,
+    conn: &Connection,
+) -> Result<()> {
+    let (pinned, in_txn) = match &conn.session {
+        Some(s) => (s.schema_revision().map(|r| r.0), s.in_transaction()),
+        None => (None, false),
+    };
+    let mut w = Writer::new();
+    w.string(message)
+        .u64(rows_affected)
+        .opt_u64(pinned)
+        .bool(in_txn);
+    write_frame(stream, msg::OK, &w.buf)
+}
+
+/// Result streaming: RESULT_BEGIN (columns), ROW_BATCH* (<=128 rows
+/// each), RESULT_END (rows_affected, message, total rows, pin, txn).
+fn send_result(
+    stream: &mut ConnStream,
+    result: &QueryResult,
+    pinned_revision: Option<u64>,
+) -> Result<()> {
+    let mut w = Writer::new();
+    w.u32(result.columns.len() as u32);
+    for column in &result.columns {
+        w.string(column);
+    }
+    write_frame(stream, msg::RESULT_BEGIN, &w.buf)?;
+    for batch in result.rows.chunks(ROW_BATCH_SIZE) {
+        let mut w = Writer::new();
+        w.u32(batch.len() as u32);
+        for row in batch {
+            w.values(row);
+        }
+        write_frame(stream, msg::ROW_BATCH, &w.buf)?;
+    }
+    let mut w = Writer::new();
+    w.u64(result.rows_affected)
+        .string(&result.message)
+        .u64(result.rows.len() as u64)
+        .opt_u64(pinned_revision);
+    write_frame(stream, msg::RESULT_END, &w.buf)
+}
+
+/// Values are re-exported for SDK/test convenience.
+pub type WireValue = Value;

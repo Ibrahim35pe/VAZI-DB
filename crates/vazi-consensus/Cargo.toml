@@ -1,0 +1,18 @@
+[package]
+name = "vazi-consensus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = true
+description = "Vazi DB consensus HA: Raft-style leader election and log replication of committed entries (SQL write statements) across processes"
+
+[dependencies]
+vazi-core = { path = "../vazi-core", version = "0.1.0" }
+vazi-sql = { path = "../vazi-sql", version = "0.1.0" }
+vazi-types = { path = "../vazi-types", version = "0.1.0" }
+
+[lints]
+workspace = true

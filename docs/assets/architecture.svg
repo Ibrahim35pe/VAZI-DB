@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="910" viewBox="0 0 900 910" role="img" aria-labelledby="t d">
+<title id="t">Vazi DB architecture</title><desc id="d">Layered map: clients and SDKs over VZP, REST, WebSocket and PostgreSQL-wire protocols; SQL engine, compatibility runtime and migration engine; catalog, stable identity and semantic transforms; MVCC transactions; VAZI page storage, WAL, buffer pool and B+Tree indexes.</desc>
+<defs><marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7d8590"/></marker><marker id="arrT" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2dd4bf"/></marker><marker id="arrC" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#58a6ff"/></marker><marker id="arrA" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#e3b341"/></marker><marker id="arrR" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#f85149"/></marker><marker id="arrG" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3fb950"/></marker><marker id="arrP" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#bc8cff"/></marker><marker id="arrK" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#f778ba"/></marker></defs>
+<rect width="900" height="910" fill="#0d1117"/>
+<text x="450.0" y="40" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="27" font-weight="700" fill="#e6edf3" text-anchor="middle" >Vazi DB — architecture</text>
+<text x="450.0" y="64" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#9aa7b4" text-anchor="middle" >One native Rust engine · zero external crates · no SQLite/Postgres underneath</text>
+<rect x="40" y="84" width="820" height="110" rx="14" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+<rect x="40" y="84" width="5" height="110" rx="2.5" fill="#58a6ff"/>
+<text x="62" y="108" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11.5" font-weight="700" fill="#58a6ff" text-anchor="start" letter-spacing="1.6" >CLIENTS &amp; SDKs</text>
+<rect x="56.0" y="120" width="188.0" height="66" rx="10" fill="#1c2128" stroke="#30363d" stroke-width="1.2"/>
+<text x="150.0" y="140" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" font-weight="650" fill="#e6edf3" text-anchor="middle" >Rust · TypeScript · Python</text>
+<text x="150.0" y="156" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >tested SDKs, shared</text>
+<text x="150.0" y="169" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >conformance scenario</text>
+<text x="150.0" y="179" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="9.5" font-weight="500" fill="#58a6ff" text-anchor="middle" >sdk/{rust,typescript,python}</text>
+<rect x="256.0" y="120" width="188.0" height="66" rx="10" fill="#1c2128" stroke="#30363d" stroke-width="1.2"/>
+<text x="350.0" y="140" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" font-weight="650" fill="#e6edf3" text-anchor="middle" >Go · Java · Kotlin · PHP</text>
+<text x="350.0" y="156" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >.NET · Swift · Dart — source-</text>
+<text x="350.0" y="169" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >complete, UNTESTED</text>
+<text x="350.0" y="179" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="9.5" font-weight="500" fill="#58a6ff" text-anchor="middle" >sdk/{go,java,…}</text>
+<rect x="456.0" y="120" width="188.0" height="66" rx="10" fill="#1c2128" stroke="#30363d" stroke-width="1.2"/>
+<text x="550.0" y="140" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="650" fill="#e6edf3" text-anchor="middle" >CLI</text>
+<text x="550.0" y="156" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >sql · schema · migration</text>
+<text x="550.0" y="169" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >backup · server · import</text>
+<text x="550.0" y="179" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="9.5" font-weight="500" fill="#58a6ff" text-anchor="middle" >vazi-cli</text>
+<rect x="656.0" y="120" width="188.0" height="66" rx="10" fill="#1c2128" stroke="#30363d" stroke-width="1.2"/>
+<text x="750.0" y="140" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="650" fill="#e6edf3" text-anchor="middle" >Portal &amp; Studio</text>
+<text x="750.0" y="156" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >embedded web UI,</text>
+<text x="750.0" y="169" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >live REST data</text>
+<text x="750.0" y="179" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="9.5" font-weight="500" fill="#58a6ff" text-anchor="middle" >vazi-server (static)</text>
+<line x1="450" y1="196" x2="450" y2="211" stroke="#7d8590" stroke-width="1.8" marker-end="url(#arr)"/>
+<rect x="40" y="214" width="820" height="110" rx="14" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+<rect x="40" y="214" width="5" height="110" rx="2.5" fill="#2dd4bf"/>
+<text x="62" y="238" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11.5" font-weight="700" fill="#2dd4bf" text-anchor="start" letter-spacing="1.6" >PROTOCOLS</text>
+<rect x="56.0" y="250" width="188.0" height="66" rx="10" fill="#1c2128" stroke="#30363d" stroke-width="1.2"/>
+<text x="150.0" y="270" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="650" fill="#e6edf3" text-anchor="middle" >VZP/1</text>
+<text x="150.0" y="286" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >native binary protocol,</text>
+<text x="150.0" y="299" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >revision pin + lease</text>
+<text x="150.0" y="309" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="9.5" font-weight="500" fill="#2dd4bf" text-anchor="middle" >vazi-protocol</text>
+<rect x="256.0" y="250" width="188.0" height="66" rx="10" fill="#1c2128" stroke="#30363d" stroke-width="1.2"/>
+<text x="350.0" y="270" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="650" fill="#e6edf3" text-anchor="middle" >REST / HTTP</text>
+<text x="350.0" y="286" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >query · txns · migrations</text>
+<text x="350.0" y="299" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >tokens, rate limits</text>
+<text x="350.0" y="309" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="9.5" font-weight="500" fill="#2dd4bf" text-anchor="middle" >vazi-server</text>
+<rect x="456.0" y="250" width="188.0" height="66" rx="10" fill="#1c2128" stroke="#30363d" stroke-width="1.2"/>
+<text x="550.0" y="270" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="650" fill="#e6edf3" text-anchor="middle" >WebSocket</text>
+<text x="550.0" y="286" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >durable change feed,</text>
+<text x="550.0" y="299" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >resume by sequence</text>
+<text x="550.0" y="309" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="9.5" font-weight="500" fill="#2dd4bf" text-anchor="middle" >vazi-server</text>
+<rect x="656.0" y="250" width="188.0" height="66" rx="10" fill="#1c2128" stroke="#30363d" stroke-width="1.2"/>
+<text x="750.0" y="270" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="650" fill="#e6edf3" text-anchor="middle" >PostgreSQL wire</text>
+<text x="750.0" y="286" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >minimal, opt-in;</text>
+<text x="750.0" y="299" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >simple query only</text>
+<text x="750.0" y="309" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="9.5" font-weight="500" fill="#2dd4bf" text-anchor="middle" >vazi-server</text>
+<line x1="450" y1="326" x2="450" y2="341" stroke="#7d8590" stroke-width="1.8" marker-end="url(#arr)"/>
+<rect x="40" y="344" width="820" height="118" rx="14" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+<rect x="40" y="344" width="5" height="118" rx="2.5" fill="#3fb950"/>
+<text x="62" y="368" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11.5" font-weight="700" fill="#3fb950" text-anchor="start" letter-spacing="1.6" >ENGINE</text>
+<rect x="56.0" y="380" width="254.66666666666666" height="74" rx="10" fill="#1c2128" stroke="#30363d" stroke-width="1.2"/>
+<text x="183.33333333333331" y="400" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="650" fill="#e6edf3" text-anchor="middle" >SQL engine</text>
+<text x="183.33333333333331" y="416" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >lexer › planner › executor</text>
+<text x="183.33333333333331" y="429" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >JOIN · GROUP BY · EXPLAIN</text>
+<text x="183.33333333333331" y="447" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="9.5" font-weight="500" fill="#3fb950" text-anchor="middle" >vazi-sql</text>
+<rect x="322.66666666666663" y="380" width="254.66666666666666" height="74" rx="10" fill="#1c2128" stroke="#30363d" stroke-width="1.2"/>
+<text x="449.99999999999994" y="400" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="650" fill="#e6edf3" text-anchor="middle" >Compatibility runtime</text>
+<text x="449.99999999999994" y="416" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >pinned revisions, leases,</text>
+<text x="449.99999999999994" y="429" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >cross-version projection</text>
+<text x="449.99999999999994" y="447" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="9.5" font-weight="500" fill="#3fb950" text-anchor="middle" >vazi-sql · compat</text>
+<rect x="589.3333333333333" y="380" width="254.66666666666666" height="74" rx="10" fill="#1c2128" stroke="#30363d" stroke-width="1.2"/>
+<text x="716.6666666666666" y="400" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="650" fill="#e6edf3" text-anchor="middle" >Migration engine</text>
+<text x="716.6666666666666" y="416" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >manifests, lifecycle,</text>
+<text x="716.6666666666666" y="429" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >backfill · drain · rollback</text>
+<text x="716.6666666666666" y="447" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="9.5" font-weight="500" fill="#3fb950" text-anchor="middle" >vazi-sql · migration</text>
+<line x1="450" y1="464" x2="450" y2="479" stroke="#7d8590" stroke-width="1.8" marker-end="url(#arr)"/>
+<rect x="40" y="482" width="820" height="110" rx="14" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+<rect x="40" y="482" width="5" height="110" rx="2.5" fill="#bc8cff"/>
+<text x="62" y="506" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11.5" font-weight="700" fill="#bc8cff" text-anchor="start" letter-spacing="1.6" >SCHEMA &amp; SEMANTICS</text>
+<rect x="56.0" y="518" width="254.66666666666666" height="66" rx="10" fill="#1c2128" stroke="#30363d" stroke-width="1.2"/>
+<text x="183.33333333333331" y="538" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="650" fill="#e6edf3" text-anchor="middle" >Catalog + revisions</text>
+<text x="183.33333333333331" y="554" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >immutable schema history,</text>
+<text x="183.33333333333331" y="567" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >branches, diff &amp; merge</text>
+<text x="183.33333333333331" y="577" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="9.5" font-weight="500" fill="#bc8cff" text-anchor="middle" >vazi-catalog · vazi-schema</text>
+<rect x="322.66666666666663" y="518" width="254.66666666666666" height="66" rx="10" fill="#1c2128" stroke="#30363d" stroke-width="1.2"/>
+<text x="449.99999999999994" y="538" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="650" fill="#e6edf3" text-anchor="middle" >Stable identity</text>
+<text x="449.99999999999994" y="554" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >FieldId / TableId /</text>
+<text x="449.99999999999994" y="567" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >CanonicalPropertyId</text>
+<text x="449.99999999999994" y="577" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="9.5" font-weight="500" fill="#bc8cff" text-anchor="middle" >vazi-core · vazi-types</text>
+<rect x="589.3333333333333" y="518" width="254.66666666666666" height="66" rx="10" fill="#1c2128" stroke="#30363d" stroke-width="1.2"/>
+<text x="716.6666666666666" y="538" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="650" fill="#e6edf3" text-anchor="middle" >Semantic transforms</text>
+<text x="716.6666666666666" y="554" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >deterministic expressions,</text>
+<text x="716.6666666666666" y="567" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >reversibility classification</text>
+<text x="716.6666666666666" y="577" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="9.5" font-weight="500" fill="#bc8cff" text-anchor="middle" >vazi-transform</text>
+<line x1="450" y1="594" x2="450" y2="609" stroke="#7d8590" stroke-width="1.8" marker-end="url(#arr)"/>
+<rect x="40" y="612" width="820" height="110" rx="14" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+<rect x="40" y="612" width="5" height="110" rx="2.5" fill="#e3b341"/>
+<text x="62" y="636" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11.5" font-weight="700" fill="#e3b341" text-anchor="start" letter-spacing="1.6" >TRANSACTIONS</text>
+<rect x="56.0" y="648" width="254.66666666666666" height="66" rx="10" fill="#1c2128" stroke="#30363d" stroke-width="1.2"/>
+<text x="183.33333333333331" y="668" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="650" fill="#e6edf3" text-anchor="middle" >MVCC</text>
+<text x="183.33333333333331" y="684" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >version chains,</text>
+<text x="183.33333333333331" y="697" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >snapshot visibility</text>
+<text x="183.33333333333331" y="707" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="9.5" font-weight="500" fill="#e3b341" text-anchor="middle" >vazi-txn</text>
+<rect x="322.66666666666663" y="648" width="254.66666666666666" height="66" rx="10" fill="#1c2128" stroke="#30363d" stroke-width="1.2"/>
+<text x="449.99999999999994" y="668" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="650" fill="#e6edf3" text-anchor="middle" >Isolation</text>
+<text x="449.99999999999994" y="684" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >READ COMMITTED · REPEATABLE</text>
+<text x="449.99999999999994" y="697" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >READ · SERIALIZABLE (SSI-lite)</text>
+<text x="449.99999999999994" y="707" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="9.5" font-weight="500" fill="#e3b341" text-anchor="middle" >vazi-txn</text>
+<rect x="589.3333333333333" y="648" width="254.66666666666666" height="66" rx="10" fill="#1c2128" stroke="#30363d" stroke-width="1.2"/>
+<text x="716.6666666666666" y="668" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="650" fill="#e6edf3" text-anchor="middle" >Locking</text>
+<text x="716.6666666666666" y="684" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >no-wait row / unique-key locks</text>
+<text x="716.6666666666666" y="697" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >— deadlock impossible</text>
+<text x="716.6666666666666" y="707" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="9.5" font-weight="500" fill="#e3b341" text-anchor="middle" >vazi-txn</text>
+<line x1="450" y1="724" x2="450" y2="739" stroke="#7d8590" stroke-width="1.8" marker-end="url(#arr)"/>
+<rect x="40" y="742" width="820" height="118" rx="14" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+<rect x="40" y="742" width="5" height="118" rx="2.5" fill="#f778ba"/>
+<text x="62" y="766" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11.5" font-weight="700" fill="#f778ba" text-anchor="start" letter-spacing="1.6" >STORAGE  —  VAZI&#x27;s own, from the page up</text>
+<rect x="56.0" y="778" width="188.0" height="74" rx="10" fill="#1c2128" stroke="#30363d" stroke-width="1.2"/>
+<text x="150.0" y="798" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="650" fill="#e6edf3" text-anchor="middle" >Pages</text>
+<text x="150.0" y="814" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >8 KiB slotted pages,</text>
+<text x="150.0" y="827" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >CRC32 checksums</text>
+<text x="150.0" y="845" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="9.5" font-weight="500" fill="#f778ba" text-anchor="middle" >vazi-storage</text>
+<rect x="256.0" y="778" width="188.0" height="74" rx="10" fill="#1c2128" stroke="#30363d" stroke-width="1.2"/>
+<text x="350.0" y="798" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="650" fill="#e6edf3" text-anchor="middle" >WAL &amp; recovery</text>
+<text x="350.0" y="814" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >LSN frames, fsync commit,</text>
+<text x="350.0" y="827" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >checkpoint, crash replay</text>
+<text x="350.0" y="845" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="9.5" font-weight="500" fill="#f778ba" text-anchor="middle" >vazi-wal</text>
+<rect x="456.0" y="778" width="188.0" height="74" rx="10" fill="#1c2128" stroke="#30363d" stroke-width="1.2"/>
+<text x="550.0" y="798" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="650" fill="#e6edf3" text-anchor="middle" >Buffer pool</text>
+<text x="550.0" y="814" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >pin/unpin, dirty tracking,</text>
+<text x="550.0" y="827" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >LRU eviction</text>
+<text x="550.0" y="845" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="9.5" font-weight="500" fill="#f778ba" text-anchor="middle" >vazi-storage</text>
+<rect x="656.0" y="778" width="188.0" height="74" rx="10" fill="#1c2128" stroke="#30363d" stroke-width="1.2"/>
+<text x="750.0" y="798" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="650" fill="#e6edf3" text-anchor="middle" >B+Tree indexes</text>
+<text x="750.0" y="814" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >in-memory, rebuilt</text>
+<text x="750.0" y="827" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="middle" >from the heap on open</text>
+<text x="750.0" y="845" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="9.5" font-weight="500" fill="#f778ba" text-anchor="middle" >vazi-storage</text>
+<text x="450" y="892" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" font-weight="400" fill="#9aa7b4" text-anchor="middle" >Every layer is VAZI code — storage, WAL, indexes, MVCC and SQL are not wrapped around another database.</text>
+</svg>
