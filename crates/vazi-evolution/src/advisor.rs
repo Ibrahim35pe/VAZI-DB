@@ -150,27 +150,48 @@ pub fn analyze_workload(
         // Equality/range predicate columns: identifier followed in the
         // raw SQL by =, <, >, <=, >=. Token stream loses operators, so
         // scan the lowercased SQL for `col <op>` patterns per token.
+        // The match must start at an identifier boundary: without
+        // that, `customer_id = 7` also credits a column named `id`
+        // (substring), producing a wrong leading index column.
         let lower = sql.to_ascii_lowercase();
+        let predicate_op = |tok: &str| -> Option<&'static str> {
+            let bytes = lower.as_bytes();
+            let mut from = 0;
+            while let Some(pos) = lower[from..].find(tok) {
+                let start = from + pos;
+                let end = start + tok.len();
+                let before_ok = start == 0
+                    || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+                if before_ok {
+                    let rest = lower[end..].trim_start();
+                    // Two-character operators first.
+                    for op in ["<=", ">=", "=", "<", ">"] {
+                        if rest.starts_with(op) {
+                            // `==`/`<>`/`!=` are not plain predicates here.
+                            if op == "=" && rest.starts_with("==") {
+                                break;
+                            }
+                            return Some(op);
+                        }
+                    }
+                }
+                from = end;
+            }
+            None
+        };
         let mut eq_cols: Vec<String> = Vec::new();
         let mut range_cols: Vec<String> = Vec::new();
         for tok in &toks {
             if is_keyword(tok) || tables.contains(tok) {
                 continue;
             }
-            for op in ["=", "<=", ">=", "<", ">"] {
-                if lower.contains(&format!("{tok} {op}"))
-                    || lower.contains(&format!("{tok}{op}"))
-                    || lower.contains(&format!(".{tok} {op}"))
-                    || lower.contains(&format!(".{tok}{op}"))
-                {
-                    if op == "=" {
-                        if !eq_cols.contains(tok) {
-                            eq_cols.push(tok.clone());
-                        }
-                    } else if !range_cols.contains(tok) {
-                        range_cols.push(tok.clone());
+            if let Some(op) = predicate_op(tok) {
+                if op == "=" {
+                    if !eq_cols.contains(tok) {
+                        eq_cols.push(tok.clone());
                     }
-                    break;
+                } else if !range_cols.contains(tok) {
+                    range_cols.push(tok.clone());
                 }
             }
         }
@@ -325,6 +346,16 @@ mod tests {
             .iter()
             .any(|r| r.table == "orders" && r.column == "customer_id"));
         assert!(report.render().contains("advisory only"));
+    }
+
+    #[test]
+    fn predicate_match_respects_identifier_boundaries() {
+        // `customer_id =` must not credit the selected column `id`.
+        let queries = vec!["SELECT id, total FROM orders WHERE customer_id = 7".to_string(); 3];
+        let report = analyze_workload(&queries, &[]);
+        assert_eq!(report.indexes.len(), 1, "{}", report.render());
+        assert_eq!(report.indexes[0].columns, vec!["customer_id".to_string()]);
+        assert!(report.shard_keys.iter().all(|r| r.column != "id"));
     }
 
     #[test]

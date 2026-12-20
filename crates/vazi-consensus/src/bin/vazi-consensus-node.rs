@@ -41,7 +41,7 @@ use vazi_consensus::{encode_batch, ClusterConfig, Node, Rpc, RpcResponse};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  vazi-consensus-node node --id N --listen ADDR --peers 1=ADDR,2=ADDR,... --data-dir DIR [--secret-file PATH] [--snapshot-threshold N] [--snapshot-retention N]\n  vazi-consensus-node client --addr ADDR [--secret-file PATH] status|write \"SQL\"|batch \"SQL\" \"SQL\"...|read \"SQL\"|add-member ID ADDR|remove-member ID"
+        "usage:\n  vazi-consensus-node node --id N --listen ADDR --peers 1=ADDR,2=ADDR,... --data-dir DIR [--secret-file PATH] [--snapshot-threshold N] [--snapshot-retention N] [--election-timeout-min-ms N] [--election-timeout-max-ms N] [--heartbeat-ms N]\n  vazi-consensus-node client --addr ADDR [--secret-file PATH] status|write \"SQL\"|batch \"SQL\" \"SQL\"...|read \"SQL\"|add-member ID ADDR|remove-member ID"
     );
     std::process::exit(2);
 }
@@ -120,6 +120,25 @@ fn run_node(args: &[String]) -> Result<(), String> {
         cfg.snapshot_threshold = threshold
             .parse()
             .map_err(|_| "--snapshot-threshold must be a non-negative integer".to_string())?;
+    }
+    // Election/heartbeat timing (defaults: 1500/3000/200 ms from
+    // ClusterConfig::new). Keep the election timeout comfortably
+    // above worst-case heartbeat-round latency on the host, or
+    // followers campaign during ordinary slow rounds.
+    if let Some(value) = arg_value(args, "--election-timeout-min-ms") {
+        cfg.election_timeout_min_ms = value
+            .parse()
+            .map_err(|_| "--election-timeout-min-ms must be a positive integer".to_string())?;
+    }
+    if let Some(value) = arg_value(args, "--election-timeout-max-ms") {
+        cfg.election_timeout_max_ms = value
+            .parse()
+            .map_err(|_| "--election-timeout-max-ms must be a positive integer".to_string())?;
+    }
+    if let Some(value) = arg_value(args, "--heartbeat-ms") {
+        cfg.heartbeat_ms = value
+            .parse()
+            .map_err(|_| "--heartbeat-ms must be a positive integer".to_string())?;
     }
     if let Some(retention) = arg_value(args, "--snapshot-retention") {
         cfg.snapshot_retention = retention

@@ -331,6 +331,11 @@ struct TxnBuffer {
 /// connection, REST transaction, PG connection, one HTTP query).
 pub(crate) struct RouterState {
     buffer: Option<TxnBuffer>,
+    /// Database this session runs on (None = primary). Used by
+    /// leader-follower replication to log per database.
+    database: Option<String>,
+    /// Buffered explicit-transaction writes for replication mode.
+    pub repl_buffer: Option<crate::replication::ReplTxnBuffer>,
     /// TEMP tables created by this session (lowercase names):
     /// session-local, never replicated.
     temp_tables: HashSet<String>,
@@ -354,6 +359,8 @@ impl RouterState {
     ) -> Self {
         RouterState {
             buffer: None,
+            database: None,
+            repl_buffer: None,
             temp_tables: HashSet::new(),
             temp_on_commit_drop: HashSet::new(),
             generation,
@@ -365,17 +372,84 @@ impl RouterState {
     }
 
     pub fn in_buffered_txn(&self) -> bool {
-        self.buffer.is_some()
+        self.buffer.is_some() || self.repl_buffer.is_some()
     }
 
-    fn role(&self) -> Role {
+    pub fn with_database(mut self, database: Option<String>) -> Self {
+        self.database = database;
+        self
+    }
+
+    pub fn database(&self) -> Option<&str> {
+        self.database.as_deref()
+    }
+
+    pub fn identity(&self) -> Option<&Identity> {
+        self.identity.as_ref()
+    }
+
+    pub fn client_name(&self) -> &str {
+        &self.client_name
+    }
+
+    pub fn revision(&self) -> Option<u64> {
+        self.revision
+    }
+
+    pub fn allow_retired(&self) -> bool {
+        self.allow_retired
+    }
+
+    pub fn has_temp_tables(&self) -> bool {
+        !self.temp_tables.is_empty()
+    }
+
+    pub fn temp_table_names(&self) -> Vec<String> {
+        self.temp_tables.iter().cloned().collect()
+    }
+
+    pub fn clear_temp_tables(&mut self) {
+        self.temp_tables.clear();
+        self.temp_on_commit_drop.clear();
+    }
+
+    /// Track session TEMP tables after a local statement (shared
+    /// by consensus and replication routing).
+    pub fn note_local_statement(&mut self, stmt: &Statement) {
+        match stmt {
+            Statement::CreateTable {
+                name,
+                temp: true,
+                on_commit_drop,
+                ..
+            }
+            | Statement::CreateTableAs {
+                name,
+                temp: true,
+                on_commit_drop,
+                ..
+            } => {
+                self.temp_tables.insert(name.to_ascii_lowercase());
+                if *on_commit_drop {
+                    self.temp_on_commit_drop.insert(name.to_ascii_lowercase());
+                }
+            }
+            Statement::DropTable { name, .. } => {
+                self.temp_tables.remove(&name.to_ascii_lowercase());
+                self.temp_on_commit_drop.remove(&name.to_ascii_lowercase());
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn role(&self) -> Role {
         self.identity
             .as_ref()
             .map(|identity| identity.role)
             .unwrap_or(Role::ReadOnly)
     }
 
-    fn actor(&self) -> Option<(&str, bool)> {
+    pub(crate) fn actor(&self) -> Option<(&str, bool)> {
         self.identity
             .as_ref()
             .map(|identity| (identity.name.as_str(), identity.role == Role::Admin))
@@ -383,7 +457,7 @@ impl RouterState {
 }
 
 #[derive(Debug, PartialEq)]
-enum Class {
+pub(crate) enum Class {
     Read,
     Write {
         ddl: bool,
@@ -424,7 +498,7 @@ fn is_ddl(stmt: &Statement) -> bool {
     )
 }
 
-fn classify(stmt: &Statement, router: &RouterState) -> Class {
+pub(crate) fn classify(stmt: &Statement, router: &RouterState) -> Class {
     match stmt {
         Statement::Begin { .. } => Class::Begin,
         Statement::Commit => Class::Commit,
@@ -662,7 +736,7 @@ fn renumber_question_params(sql: &str, next: &mut usize) -> String {
 /// routing. Boundaries are parse-guided: a `;` only ends a
 /// statement when the prefix parses as exactly one statement, so
 /// CREATE TRIGGER bodies and CASE expressions stay intact.
-fn split_statements(sql: &str) -> Result<Vec<String>> {
+pub(crate) fn split_statements(sql: &str) -> Result<Vec<String>> {
     let parsed = parse_all(sql)?;
     if parsed.len() == 1 {
         return Ok(vec![sql.trim().trim_end_matches(';').trim().to_string()]);
@@ -764,6 +838,14 @@ impl Shared {
                 ErrorCode::NotImplemented,
                 format!(
                     "{what} is not supported in consensus mode: it would write to this node only and diverge from the cluster. Use replicated SQL (DDL/DML through the query path) instead"
+                ),
+            ));
+        }
+        if self.replication_enabled() {
+            return Err(VaziError::new(
+                ErrorCode::NotImplemented,
+                format!(
+                    "{what} is not supported in replication mode: it would write to this node only and diverge from the standbys. Use replicated SQL (DDL/DML through the query path) instead"
                 ),
             ));
         }
@@ -1037,6 +1119,9 @@ impl Shared {
         session: &mut Session,
         router: &mut RouterState,
     ) -> Result<()> {
+        if self.replication_enabled() {
+            return self.replication.begin_implicit(self, session, router);
+        }
         if !self.consensus_enabled() || router.buffer.is_some() {
             return Ok(());
         }
@@ -1054,6 +1139,9 @@ impl Shared {
         router: &mut RouterState,
         failed: bool,
     ) -> Result<Option<QueryResult>> {
+        if self.replication_enabled() {
+            return self.replication.end_implicit(self, session, router, failed);
+        }
         if !self.consensus_enabled() {
             return Ok(None);
         }
@@ -1081,6 +1169,11 @@ impl Shared {
         sql: &str,
         params: &[Value],
     ) -> Result<QueryResult> {
+        if self.replication_enabled() {
+            return self
+                .replication
+                .execute_replicated(self, session, router, sql, params);
+        }
         if !self.consensus_enabled() {
             return session.execute(sql, params);
         }
@@ -1172,32 +1265,7 @@ impl Shared {
                 }
                 let result = session.execute(sql, params);
                 if result.is_ok() {
-                    match stmt {
-                        Statement::CreateTable {
-                            name,
-                            temp: true,
-                            on_commit_drop,
-                            ..
-                        }
-                        | Statement::CreateTableAs {
-                            name,
-                            temp: true,
-                            on_commit_drop,
-                            ..
-                        } => {
-                            router.temp_tables.insert(name.to_ascii_lowercase());
-                            if *on_commit_drop {
-                                router.temp_on_commit_drop.insert(name.to_ascii_lowercase());
-                            }
-                        }
-                        Statement::DropTable { name, .. } => {
-                            router.temp_tables.remove(&name.to_ascii_lowercase());
-                            router
-                                .temp_on_commit_drop
-                                .remove(&name.to_ascii_lowercase());
-                        }
-                        _ => {}
-                    }
+                    router.note_local_statement(stmt);
                 }
                 result
             }

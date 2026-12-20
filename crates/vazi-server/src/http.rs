@@ -35,7 +35,9 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/transactions/{id}/commit"),
     ("POST", "/v1/transactions/{id}/rollback"),
     ("GET", "/v1/databases"),
+    ("POST", "/v1/databases"),
     ("GET", "/v1/databases/{db}"),
+    ("DELETE", "/v1/databases/{db}"),
     ("GET", "/v1/schemas"),
     ("GET", "/v1/schemas/{revision}"),
     ("GET", "/v1/migrations"),
@@ -55,6 +57,14 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/v1/admin/sessions"),
     ("GET", "/v1/admin/audit"),
     ("POST", "/v1/admin/backup"),
+    ("GET", "/v1/admin/replication/status"),
+    ("GET", "/v1/admin/replication/standbys"),
+    ("POST", "/v1/admin/replication/standbys"),
+    ("DELETE", "/v1/admin/replication/standbys/{id}"),
+    ("POST", "/v1/admin/replication/promote"),
+    ("POST", "/v1/admin/replication/rejoin"),
+    ("POST", "/v1/admin/replication/pause"),
+    ("POST", "/v1/admin/replication/resume"),
     ("POST", "/v1/migrations/plan"),
     ("POST", "/v1/migrations/drain"),
     ("POST", "/v1/migrations/retire"),
@@ -239,14 +249,16 @@ pub(crate) fn handle_http_connection(stream: ConnStream, shared: &Shared) -> Res
             // Blob chunks are node-local files and do not
             // replicate; refuse mutations in consensus mode
             // instead of silently diverging (reads stay local).
-            if shared.consensus_enabled() && request.method != "GET" {
+            if (shared.consensus_enabled() || shared.replication_enabled())
+                && request.method != "GET"
+            {
                 shared.metrics.error();
                 let _ = write_error(
                     reader.get_mut(),
                     &err(
                         501,
                         ErrorCode::NotImplemented.as_u32(),
-                        "blob uploads/deletes are not supported in consensus mode: blob files are node-local and would diverge from the cluster; store media in a BINARY column (replicated) instead",
+                        "blob uploads/deletes are not supported in consensus/replication mode: blob files are node-local and would diverge from the other nodes; store media in a BINARY column (replicated) instead",
                     ),
                     keep_alive,
                 );
@@ -613,7 +625,9 @@ fn route(shared: &Shared, request: &Request, peer_ip: &str) -> HttpResult {
             txn_finish(shared, &identity, id, false)
         }
         ("GET", ["v1", "databases"]) => Ok((200, databases_json(shared))),
-        ("GET", ["v1", "databases", db]) => database_json(shared, db),
+        ("POST", ["v1", "databases"]) => database_create(shared, &identity, request),
+        ("GET", ["v1", "databases", db]) => database_json(shared, &identity, db),
+        ("DELETE", ["v1", "databases", db]) => database_drop(shared, &identity, db),
         ("GET", ["v1", "schemas"]) => Ok((200, schemas_json(shared))),
         ("GET", ["v1", "schemas", revision]) => schema_json(shared, revision),
         ("GET", ["v1", "migrations"]) => Ok((
@@ -751,6 +765,88 @@ fn route(shared: &Shared, request: &Request, peer_ip: &str) -> HttpResult {
             audit_endpoint(shared, &identity, request)
         }
         ("POST", ["v1", "admin", "backup"]) => backup_endpoint(shared, &identity, request),
+        ("GET", ["v1", "admin", "replication", "status"]) => {
+            require_admin(shared, &identity)?;
+            Ok((200, shared.replication.status_json(shared)))
+        }
+        ("GET", ["v1", "admin", "replication", "standbys"]) => {
+            require_admin(shared, &identity)?;
+            Ok((
+                200,
+                Json::obj(vec![(
+                    "standbys",
+                    Json::Array(
+                        shared
+                            .replication
+                            .list_standbys()
+                            .iter()
+                            .map(standby_json)
+                            .collect(),
+                    ),
+                )]),
+            ))
+        }
+        ("POST", ["v1", "admin", "replication", "standbys"]) => {
+            replication_register(shared, &identity, request)
+        }
+        ("DELETE", ["v1", "admin", "replication", "standbys", id]) => {
+            require_admin(shared, &identity)?;
+            let removed = shared.replication.unregister_standby(&identity.name, id)?;
+            Ok((
+                200,
+                Json::obj(vec![
+                    ("unregistered", Json::Bool(removed)),
+                    ("id", Json::str(id.to_string())),
+                ]),
+            ))
+        }
+        ("POST", ["v1", "admin", "replication", "promote"]) => {
+            require_admin(shared, &identity)?;
+            let body = request.json_body()?;
+            let port = body.get("port").and_then(|v| v.as_u64()).map(|v| v as u16);
+            Ok((
+                200,
+                shared.replication.clone().promote(&identity.name, port)?,
+            ))
+        }
+        ("POST", ["v1", "admin", "replication", "rejoin"]) => {
+            require_admin(shared, &identity)?;
+            let body = request.json_body()?;
+            let primary = body
+                .get("primary")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| VaziError::invalid("body.primary (host:port) is required"))?;
+            let databases = body
+                .get("databases")
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(|text| text.to_string()))
+                        .collect::<Vec<String>>()
+                });
+            let resync = body
+                .get("resync")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            Ok((
+                200,
+                shared
+                    .replication
+                    .clone()
+                    .rejoin(&identity.name, primary, databases, resync)?,
+            ))
+        }
+        ("POST", ["v1", "admin", "replication", "pause"]) => {
+            require_admin(shared, &identity)?;
+            shared.replication.set_paused(&identity.name, true)?;
+            Ok((200, shared.replication.status_json(shared)))
+        }
+        ("POST", ["v1", "admin", "replication", "resume"]) => {
+            require_admin(shared, &identity)?;
+            shared.replication.set_paused(&identity.name, false)?;
+            Ok((200, shared.replication.status_json(shared)))
+        }
         ("GET", ["v1", "ws"]) => Err(err(
             400,
             1012,
@@ -815,6 +911,81 @@ fn backup_endpoint(shared: &Shared, identity: &Identity, request: &Request) -> H
     ))
 }
 
+fn standby_json(record: &crate::replication::StandbyRecord) -> Json {
+    Json::obj(vec![
+        ("id", Json::str(record.id.clone())),
+        ("mode", Json::str(record.mode.as_str())),
+        (
+            "databases",
+            Json::Array(
+                record
+                    .databases
+                    .iter()
+                    .map(|db| Json::str(db.clone()))
+                    .collect(),
+            ),
+        ),
+        ("cert_pinned", Json::Bool(record.cert_fingerprint.is_some())),
+        (
+            "cert_fingerprint",
+            record
+                .cert_fingerprint
+                .clone()
+                .map(Json::str)
+                .unwrap_or(Json::Null),
+        ),
+    ])
+}
+
+/// POST /v1/admin/replication/standbys — register a standby
+/// identity (admin only). Body: {id, databases:[..], mode:
+/// "sync"|"async", secret?, cert_fingerprint?}. A generated
+/// secret is returned exactly once; only its hash is stored.
+fn replication_register(shared: &Shared, identity: &Identity, request: &Request) -> HttpResult {
+    require_admin(shared, identity)?;
+    let body = request.json_body()?;
+    let id = body
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| VaziError::invalid("body.id (standby id) is required"))?;
+    let databases: Vec<String> = body
+        .get("databases")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(|text| text.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mode_text = body.get("mode").and_then(|v| v.as_str()).unwrap_or("async");
+    let mode = crate::replication::StandbyMode::parse(mode_text).ok_or_else(|| {
+        VaziError::invalid(format!("body.mode {mode_text:?} is invalid (sync|async)"))
+    })?;
+    let secret = body.get("secret").and_then(|v| v.as_str());
+    let fingerprint = body.get("cert_fingerprint").and_then(|v| v.as_str());
+    let (record, generated) = shared.replication.register_standby(
+        &identity.name,
+        id,
+        databases,
+        mode,
+        secret,
+        fingerprint,
+    )?;
+    let mut fields = vec![
+        ("standby", standby_json(&record)),
+        ("registered", Json::Bool(true)),
+    ];
+    if let Some(generated) = generated {
+        fields.push(("secret", Json::str(generated)));
+        fields.push((
+            "secret_note",
+            Json::str("generated secret shown once; configure it on the standby via VAZI_REPLICATION_SECRET or replication_secret_file"),
+        ));
+    }
+    Ok((201, Json::obj(fields)))
+}
+
 fn audit_endpoint(shared: &Shared, identity: &Identity, request: &Request) -> HttpResult {
     let limit: usize = request
         .query_param("limit")
@@ -825,7 +996,14 @@ fn audit_endpoint(shared: &Shared, identity: &Identity, request: &Request) -> Ht
     if let Some(cat) = category {
         if !matches!(
             cat,
-            "auth" | "permission" | "schema" | "migration" | "backup" | "restore" | "admin"
+            "auth"
+                | "permission"
+                | "schema"
+                | "migration"
+                | "backup"
+                | "restore"
+                | "admin"
+                | "replication"
         ) {
             return Err(vazi_core::audit::invalid_category(cat).into());
         }
@@ -1168,7 +1346,9 @@ fn metrics_json(shared: &Shared) -> Json {
 // Query + transactions
 // ---------------------------------------------------------------------------
 
-fn parse_query_body(request: &Request) -> Result<(String, Vec<Value>, Option<u64>, bool)> {
+type QueryBody = (String, Vec<Value>, Option<u64>, bool, Option<String>);
+
+fn parse_query_body(request: &Request) -> Result<QueryBody> {
     let body = request.json_body()?;
     let sql = body
         .get("sql")
@@ -1194,7 +1374,15 @@ fn parse_query_body(request: &Request) -> Result<(String, Vec<Value>, Option<u64
         .get("allow_retired")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    Ok((sql, params, revision, allow_retired))
+    let database = match body.get("database") {
+        Some(Json::Null) | None => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| VaziError::invalid("body.database must be a string"))?
+                .to_string(),
+        ),
+    };
+    Ok((sql, params, revision, allow_retired, database))
 }
 
 pub(crate) fn result_json(result: &QueryResult, revision: Option<u64>) -> Json {
@@ -1226,7 +1414,14 @@ pub(crate) fn result_json(result: &QueryResult, revision: Option<u64>) -> Json {
 }
 
 fn query_endpoint(shared: &Shared, identity: &Identity, request: &Request) -> HttpResult {
-    let (sql, params, revision, allow_retired) = parse_query_body(request)?;
+    let (sql, params, revision, allow_retired, database) = parse_query_body(request)?;
+    // Database DDL (CREATE/DROP DATABASE, GRANT ACCESS ...) is
+    // handled by the server layer, admin only (see `multidb`).
+    if let Some(result) = shared.execute_database_ddl(identity, &sql) {
+        let result = result?;
+        shared.metrics.query();
+        return Ok((200, result_json(&result, None)));
+    }
     if let Err(e) = check_role(identity.role, &sql) {
         if e.code == ErrorCode::PermissionDenied {
             shared.audit(
@@ -1239,8 +1434,13 @@ fn query_endpoint(shared: &Shared, identity: &Identity, request: &Request) -> Ht
         }
         return Err(e.into());
     }
-    let mut session =
-        shared.open_session_as("vazi-http", revision, allow_retired, Some(identity))?;
+    let mut session = shared.open_session_as_on(
+        database.as_deref(),
+        "vazi-http",
+        revision,
+        allow_retired,
+        Some(identity),
+    )?;
     let mut router = RouterState::new(
         "vazi-http",
         Some(identity.clone()),
@@ -1249,7 +1449,8 @@ fn query_endpoint(shared: &Shared, identity: &Identity, request: &Request) -> Ht
         shared
             .db_generation
             .load(std::sync::atomic::Ordering::SeqCst),
-    );
+    )
+    .with_database(database.clone());
     shared.metrics.query();
     let result = shared.execute_routed(&mut session, &mut router, &sql, &params);
     let pinned = session.schema_revision().map(|r| r.0);
@@ -1303,9 +1504,22 @@ fn txn_begin(shared: &Shared, identity: &Identity, request: &Request) -> HttpRes
             .into())
         }
     };
+    let database = match body.get("database") {
+        Some(Json::Null) | None => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| VaziError::invalid("body.database must be a string"))?
+                .to_string(),
+        ),
+    };
     sweep_rest_txns(shared);
-    let mut session =
-        shared.open_session_as("vazi-http-txn", revision, allow_retired, Some(identity))?;
+    let mut session = shared.open_session_as_on(
+        database.as_deref(),
+        "vazi-http-txn",
+        revision,
+        allow_retired,
+        Some(identity),
+    )?;
     let mut router = RouterState::new(
         "vazi-http-txn",
         Some(identity.clone()),
@@ -1314,7 +1528,8 @@ fn txn_begin(shared: &Shared, identity: &Identity, request: &Request) -> HttpRes
         shared
             .db_generation
             .load(std::sync::atomic::Ordering::SeqCst),
-    );
+    )
+    .with_database(database.clone());
     shared.execute_routed(&mut session, &mut router, begin_sql, &[])?;
     let pinned = session.schema_revision().map(|r| r.0);
     let (random, _) = crypto::random_bytes(16);
@@ -1322,6 +1537,7 @@ fn txn_begin(shared: &Shared, identity: &Identity, request: &Request) -> HttpRes
     shared.rest_txns.lock().unwrap().insert(
         id.clone(),
         RestTxn {
+            database,
             session,
             router,
             owner: identity.rate_key(),
@@ -1369,10 +1585,11 @@ fn with_rest_txn<T>(
 }
 
 fn txn_status(shared: &Shared, identity: &Identity, id: &str) -> HttpResult {
-    let (revision, in_txn) = with_rest_txn(shared, identity, id, |txn| {
+    let (revision, in_txn, database) = with_rest_txn(shared, identity, id, |txn| {
         Ok((
             txn.session.schema_revision().map(|r| r.0),
             txn.session.in_transaction() || txn.router.in_buffered_txn(),
+            txn.database.clone(),
         ))
     })?;
     Ok((
@@ -1381,12 +1598,18 @@ fn txn_status(shared: &Shared, identity: &Identity, id: &str) -> HttpResult {
             ("id", Json::str(id)),
             ("state", Json::str(if in_txn { "open" } else { "idle" })),
             ("revision", revision.map(Json::u64).unwrap_or(Json::Null)),
+            (
+                "database",
+                database
+                    .map(Json::str)
+                    .unwrap_or_else(|| Json::str(shared.databases.primary_name())),
+            ),
         ]),
     ))
 }
 
 fn txn_query(shared: &Shared, identity: &Identity, id: &str, request: &Request) -> HttpResult {
-    let (sql, params, revision, _) = parse_query_body(request)?;
+    let (sql, params, revision, _, _) = parse_query_body(request)?;
     if revision.is_some() {
         return Err(VaziError::invalid(
             "revision is pinned at transaction begin; do not send it per query",
@@ -1404,6 +1627,12 @@ fn txn_query(shared: &Shared, identity: &Identity, id: &str, request: &Request) 
             );
         }
         return Err(e.into());
+    }
+    if crate::multidb::parse_database_ddl(&sql).is_some() {
+        return Err(VaziError::invalid(
+            "database DDL cannot run inside a transaction; use POST /v1/query",
+        )
+        .into());
     }
     shared.metrics.query();
     let (result, pinned) = with_rest_txn(shared, identity, id, |txn| {
@@ -1467,55 +1696,101 @@ fn txn_finish(shared: &Shared, identity: &Identity, id: &str, commit: bool) -> H
 // Databases / schemas / migrations / changes / admin
 // ---------------------------------------------------------------------------
 
-fn databases_json(shared: &Shared) -> Json {
-    let catalog = shared.db().catalog_snapshot();
-    Json::obj(vec![(
-        "databases",
-        Json::Array(vec![Json::obj(vec![
-            ("name", Json::str(shared.db().database_name())),
-            (
-                "active_revision",
+fn database_summary_json(shared: &Shared, db: &std::sync::Arc<vazi_sql::VaziDb>) -> Json {
+    let catalog = db.catalog_snapshot();
+    Json::obj(vec![
+        ("name", Json::str(db.database_name())),
+        (
+            "primary",
+            Json::Bool(db.database_name() == shared.databases.primary_name()),
+        ),
+        (
+            "active_revision",
+            db.active_schema_revision()
+                .map(|r| Json::u64(r.id.0))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "canonical_revision",
+            db.canonical_revision()
+                .map(|r| Json::u64(r.0))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "tables",
+            Json::Array(
+                catalog
+                    .tables
+                    .iter()
+                    .map(|t| Json::str(t.name.clone()))
+                    .collect(),
+            ),
+        ),
+        ("change_seq", Json::u64(db.latest_change_seq())),
+        (
+            "grants",
+            Json::Array(
                 shared
-                    .db()
-                    .active_schema_revision()
-                    .map(|r| Json::u64(r.id.0))
-                    .unwrap_or(Json::Null),
+                    .databases
+                    .grants(db.database_name())
+                    .into_iter()
+                    .map(Json::str)
+                    .collect(),
             ),
-            (
-                "canonical_revision",
-                shared
-                    .db()
-                    .canonical_revision()
-                    .map(|r| Json::u64(r.0))
-                    .unwrap_or(Json::Null),
-            ),
-            (
-                "tables",
-                Json::Array(
-                    catalog
-                        .tables
-                        .iter()
-                        .map(|t| Json::str(t.name.clone()))
-                        .collect(),
-                ),
-            ),
-            ("change_seq", Json::u64(shared.db().latest_change_seq())),
-        ])]),
-    )])
+        ),
+    ])
 }
 
-fn database_json(shared: &Shared, name: &str) -> HttpResult {
-    if name != shared.db().database_name() {
-        return Err(err(
-            404,
-            ErrorCode::UndefinedTable.as_u32(),
-            format!(
-                "database {name:?} does not exist (this server serves {:?})",
-                shared.db().database_name()
-            ),
-        ));
+fn databases_json(shared: &Shared) -> Json {
+    let mut summaries = vec![database_summary_json(shared, &shared.db())];
+    for name in shared.databases.list() {
+        if let Some(db) = shared.databases.get(&name) {
+            summaries.push(database_summary_json(shared, &db));
+        }
     }
-    let catalog = shared.db().catalog_snapshot();
+    Json::obj(vec![("databases", Json::Array(summaries))])
+}
+
+/// POST /v1/databases {name} — admin only (see `multidb`).
+fn database_create(shared: &Shared, identity: &Identity, request: &Request) -> HttpResult {
+    require_admin(shared, identity)?;
+    let body = request.json_body()?;
+    let name = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| VaziError::invalid("body.name (string) is required"))?;
+    let db = shared.databases.create(name)?;
+    shared.audit("admin", &identity.name, "database_create", "success", name);
+    Ok((201, database_summary_json(shared, &db)))
+}
+
+/// DELETE /v1/databases/{db} — admin only; primary cannot be dropped.
+fn database_drop(shared: &Shared, identity: &Identity, name: &str) -> HttpResult {
+    require_admin(shared, identity)?;
+    shared.databases.drop_database(name)?;
+    shared.audit("admin", &identity.name, "database_drop", "success", name);
+    Ok((
+        200,
+        Json::obj(vec![
+            ("dropped", Json::Bool(true)),
+            ("name", Json::str(name)),
+        ]),
+    ))
+}
+
+fn database_json(shared: &Shared, identity: &Identity, name: &str) -> HttpResult {
+    let db = match shared.db_named(Some(name)) {
+        Ok(db) => db,
+        Err(_) => {
+            return Err(err(
+                404,
+                ErrorCode::UndefinedTable.as_u32(),
+                format!("database {name:?} does not exist on this server"),
+            ))
+        }
+    };
+    shared.check_database_access(identity, name)?;
+    let catalog = db.catalog_snapshot();
     let tables: Vec<Json> = catalog
         .tables
         .iter()
@@ -1575,12 +1850,10 @@ fn database_json(shared: &Shared, name: &str) -> HttpResult {
     Ok((
         200,
         Json::obj(vec![
-            ("name", Json::str(shared.db().database_name())),
+            ("name", Json::str(db.database_name())),
             (
                 "active_revision",
-                shared
-                    .db()
-                    .active_schema_revision()
+                db.active_schema_revision()
                     .map(|r| Json::u64(r.id.0))
                     .unwrap_or(Json::Null),
             ),

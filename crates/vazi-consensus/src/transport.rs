@@ -14,6 +14,23 @@ use std::time::Duration;
 pub trait Transport: Send + Sync {
     fn send(&self, to: NodeId, request: Envelope) -> Result<Envelope, String>;
 
+    /// Send with a caller-chosen response timeout. Peer RPCs
+    /// (AppendEntries/RequestVote) use a short timeout so one slow
+    /// or hung peer cannot stall a whole replication round (and
+    /// with it every heartbeat) for the transport's default IO
+    /// timeout; forwarded client RPCs use a long one so the
+    /// transport does not cut off a write the leader is still
+    /// committing. The default ignores `timeout` (in-process
+    /// transports answer synchronously); TCP honours it.
+    fn send_with_timeout(
+        &self,
+        to: NodeId,
+        request: Envelope,
+        _timeout: Duration,
+    ) -> Result<Envelope, String> {
+        self.send(to, request)
+    }
+
     /// Learn (or update) a peer's transport address, e.g. when a
     /// membership change adds a node. In-process transports ignore
     /// addresses; TCP transports insert into their peer table.
@@ -164,6 +181,18 @@ impl Transport for TcpTransport {
             .peer_addr(to)
             .ok_or_else(|| format!("no address configured for node {to}"))?;
         send_tcp(addr, &request, self.connect_timeout, self.io_timeout)
+    }
+
+    fn send_with_timeout(
+        &self,
+        to: NodeId,
+        request: Envelope,
+        timeout: Duration,
+    ) -> Result<Envelope, String> {
+        let addr = self
+            .peer_addr(to)
+            .ok_or_else(|| format!("no address configured for node {to}"))?;
+        send_tcp(addr, &request, self.connect_timeout.min(timeout), timeout)
     }
 
     fn add_peer(&self, id: NodeId, addr: Option<&str>) {

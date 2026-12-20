@@ -285,7 +285,7 @@ impl AuditEvent {
 
 pub fn invalid_category(category: &str) -> VaziError {
     VaziError::invalid(format!(
-        "unknown audit category {category:?}; expected auth|permission|schema|migration|backup|restore|admin"
+        "unknown audit category {category:?}; expected auth|permission|schema|migration|backup|restore|admin|replication"
     ))
 }
 

@@ -68,6 +68,23 @@ pub struct Entry {
 const BATCH_PREFIX: &[u8] = b"\x00VAZI-BATCH1\x00";
 const CONFIG_PREFIX: &[u8] = b"\x00VAZI-CFG1\x00";
 
+/// How long the leader side of a client write/read RPC may take
+/// (propose/read timeout inside `handle_rpc`). Forwarding nodes
+/// wait longer than this for the leader's answer so the transport
+/// never cuts off a write that is still committing.
+const CLIENT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+/// Leader-side budget for a membership change RPC (learner
+/// catch-up plus config commit).
+const MEMBERSHIP_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+/// Response timeout for one AppendEntries/RequestVote RPC. A
+/// replication round joins every peer, so this caps how long one
+/// slow peer can stall heartbeats to the rest of the cluster; a
+/// lost ack is retried on the next round.
+const PEER_RPC_TIMEOUT: Duration = Duration::from_secs(1);
+/// Response timeout for InstallSnapshot (payload transfer plus
+/// state-machine restore with fsyncs).
+const SNAPSHOT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+
 fn is_reserved_command(command: &[u8]) -> bool {
     command.starts_with(BATCH_PREFIX) || command.starts_with(CONFIG_PREFIX)
 }
@@ -237,9 +254,17 @@ impl ClusterConfig {
             peers,
             peer_addrs: HashMap::new(),
             data_dir,
-            election_timeout_min_ms: 300,
-            election_timeout_max_ms: 600,
-            heartbeat_ms: 50,
+            // Election timeouts must comfortably exceed a whole
+            // heartbeat round under load (parallel AppendEntries
+            // RPCs, follower log fsync, SQL apply on the leader).
+            // 300-600 ms proved too tight on a busy host: followers
+            // campaigned during ordinary slow rounds, terms churned
+            // and in-flight writes timed out. 1.5-3 s with 200 ms
+            // heartbeats keeps failover in seconds while tolerating
+            // multi-hundred-ms scheduling/fsync stalls.
+            election_timeout_min_ms: 1500,
+            election_timeout_max_ms: 3000,
+            heartbeat_ms: 200,
             sync: true,
             auth_key: None,
             snapshot_threshold: 1024,
@@ -869,6 +894,10 @@ pub(crate) struct Inner {
     changed: Condvar,
     persist: Mutex<Persist>,
     apply_lock: Mutex<()>,
+    /// True while a background apply thread is scheduled/running
+    /// (see `schedule_apply`): applying committed entries must not
+    /// block AppendEntries acks or heartbeat rounds.
+    apply_scheduled: AtomicBool,
     replicate_lock: Mutex<()>,
     apply_results: Mutex<HashMap<LogIndex, Result<Vec<u8>, String>>>,
     rng: Mutex<u64>,
@@ -1006,6 +1035,7 @@ impl Node {
             changed: Condvar::new(),
             persist: Mutex::new(recovered.persist),
             apply_lock: Mutex::new(()),
+            apply_scheduled: AtomicBool::new(false),
             replicate_lock: Mutex::new(()),
             apply_results: Mutex::new(HashMap::new()),
             rng: Mutex::new(seed | 1),
@@ -1258,6 +1288,15 @@ impl Inner {
 
     /// Seal, send and authenticate the response to one RPC.
     fn send_rpc(&self, to: NodeId, rpc: Rpc) -> Result<RpcResponse, String> {
+        self.send_rpc_with_timeout(to, rpc, PEER_RPC_TIMEOUT)
+    }
+
+    fn send_rpc_with_timeout(
+        &self,
+        to: NodeId,
+        rpc: Rpc,
+        timeout: Duration,
+    ) -> Result<RpcResponse, String> {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst);
         let request = Envelope::request(
             self.cfg.auth_key.as_ref(),
@@ -1266,7 +1305,9 @@ impl Inner {
             seq,
             &rpc,
         )?;
-        let response = self.transport.send(to, request.clone())?;
+        let response = self
+            .transport
+            .send_with_timeout(to, request.clone(), timeout)?;
         if response.sender_id != to {
             return Err(format!(
                 "authentication failed: response sender {} is not node {to}",
@@ -1276,7 +1317,10 @@ impl Inner {
         response.open_response(self.cfg.auth_key.as_ref(), &request)
     }
 
-    pub(crate) fn handle_envelope(&self, envelope: Envelope) -> Result<Envelope, String> {
+    pub(crate) fn handle_envelope(
+        self: &Arc<Self>,
+        envelope: Envelope,
+    ) -> Result<Envelope, String> {
         let rpc = envelope.open_request(self.cfg.auth_key.as_ref())?;
         // Replay protection: sequence numbers are monotonic per
         // (sender, boot); a captured frame cannot be re-sent.
@@ -1324,7 +1368,48 @@ impl Inner {
         )
     }
 
-    fn tick_loop(&self) {
+    /// Apply committed entries on a background thread (coalesced:
+    /// at most one such thread per node). Applying involves SQL
+    /// execution and fsyncs; doing it inline delayed AppendEntries
+    /// acks and heartbeat rounds long enough under load for
+    /// followers to campaign and depose a healthy leader.
+    fn schedule_apply(self: &Arc<Self>) {
+        if self.apply_scheduled.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let inner = self.clone();
+        std::thread::spawn(move || loop {
+            inner.apply_committed();
+            inner.apply_scheduled.store(false, Ordering::SeqCst);
+            let needs_apply = {
+                let state = inner.state.lock().unwrap();
+                state.commit_index > state.last_applied
+            };
+            // Re-arm if commit advanced while we were applying;
+            // if another thread already re-armed, it owns the work.
+            if !needs_apply || inner.apply_scheduled.swap(true, Ordering::SeqCst) {
+                break;
+            }
+        });
+    }
+
+    /// One replication round under `replicate_lock`, returning
+    /// `(member acks, commit advanced)`. Applying newly committed
+    /// entries is the caller's job, after the lock is released, so
+    /// SQL apply latency never blocks heartbeats. With `try_only`,
+    /// returns `None` instead of waiting for a round in progress.
+    fn replicate_round(self: &Arc<Self>, try_only: bool) -> Option<(usize, bool)> {
+        let result = if try_only {
+            let _guard = self.replicate_lock.try_lock().ok()?;
+            self.replicate_all_locked()
+        } else {
+            let _guard = self.replicate_lock.lock().unwrap();
+            self.replicate_all_locked()
+        };
+        Some(result)
+    }
+
+    fn tick_loop(self: Arc<Self>) {
         let mut last_heartbeat = Instant::now() - Duration::from_millis(self.cfg.heartbeat_ms);
         while self.running.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(5));
@@ -1342,10 +1427,16 @@ impl Inner {
             match role {
                 Role::Leader => {
                     if last_heartbeat.elapsed() >= Duration::from_millis(self.cfg.heartbeat_ms) {
-                        last_heartbeat = Instant::now();
-                        // Skip if a propose-triggered round is running.
-                        if let Ok(_guard) = self.replicate_lock.try_lock() {
-                            self.replicate_all_locked();
+                        // Only stamp the heartbeat when a round
+                        // actually runs: if a propose-triggered
+                        // round holds the lock, retry on the next
+                        // tick instead of silently skipping a whole
+                        // heartbeat interval.
+                        if let Some((_, commit_advanced)) = self.replicate_round(true) {
+                            last_heartbeat = Instant::now();
+                            if commit_advanced {
+                                self.schedule_apply();
+                            }
                         }
                     }
                 }
@@ -1364,7 +1455,7 @@ impl Inner {
         }
     }
 
-    fn start_election(&self) {
+    fn start_election(self: &Arc<Self>) {
         let (term, last_index, last_term, peers, majority) = {
             let mut state = self.state.lock().unwrap();
             if !state.is_member(self.cfg.id) {
@@ -1436,7 +1527,7 @@ impl Inner {
         }
     }
 
-    fn become_leader(&self, term: Term) {
+    fn become_leader(self: &Arc<Self>, term: Term) {
         {
             let mut state = self.state.lock().unwrap();
             if state.role != Role::Candidate
@@ -1481,8 +1572,10 @@ impl Inner {
         }
         // Assert leadership immediately rather than waiting a
         // heartbeat interval.
-        if let Ok(_guard) = self.replicate_lock.try_lock() {
-            self.replicate_all_locked();
+        if let Some((_, commit_advanced)) = self.replicate_round(true) {
+            if commit_advanced {
+                self.schedule_apply();
+            }
         }
     }
 
@@ -1514,9 +1607,12 @@ impl Inner {
     }
 
     /// One replication round to every member and learner. Caller
-    /// holds `replicate_lock`. Returns the number of *members* that
-    /// acked with the leader's current term (used by quorum reads).
-    fn replicate_all_locked(&self) -> usize {
+    /// holds `replicate_lock`. Returns `(acks, commit_advanced)`:
+    /// the number of *members* that acked with the leader's current
+    /// term (used by quorum reads) and whether the commit index
+    /// moved. The caller applies newly committed entries after
+    /// releasing `replicate_lock`.
+    fn replicate_all_locked(&self) -> (usize, bool) {
         enum Job {
             Append { prev_index: LogIndex, sent: usize },
             Snapshot { index: LogIndex },
@@ -1524,7 +1620,7 @@ impl Inner {
         let (term, rpcs) = {
             let state = self.state.lock().unwrap();
             if state.role != Role::Leader {
-                return 0;
+                return (0, false);
             }
             let mut targets: Vec<NodeId> = state
                 .member_ids()
@@ -1594,15 +1690,24 @@ impl Inner {
             (state.current_term, rpcs)
         };
         if rpcs.is_empty() {
-            self.advance_commit();
-            return 0;
+            // Single-member cluster: our own match index is a
+            // majority, so commit can advance with no RPCs.
+            let mut state = self.state.lock().unwrap();
+            let advanced = self.advance_commit_locked(&mut state);
+            return (0, advanced);
         }
         let responses: Vec<(NodeId, Job, Result<RpcResponse, String>)> =
             std::thread::scope(|scope| {
                 let handles: Vec<_> = rpcs
                     .into_iter()
                     .map(|(peer, rpc, job)| {
-                        scope.spawn(move || (peer, job, self.send_rpc(peer, rpc)))
+                        let timeout = match job {
+                            Job::Snapshot { .. } => SNAPSHOT_RPC_TIMEOUT,
+                            Job::Append { .. } => PEER_RPC_TIMEOUT,
+                        };
+                        scope.spawn(move || {
+                            (peer, job, self.send_rpc_with_timeout(peer, rpc, timeout))
+                        })
                     })
                     .collect();
                 handles
@@ -1624,7 +1729,7 @@ impl Inner {
         {
             let mut state = self.state.lock().unwrap();
             if state.role != Role::Leader || state.current_term != term {
-                return acks;
+                return (acks, false);
             }
             for (peer, job, response) in responses {
                 let resp_term = match &response {
@@ -1634,7 +1739,7 @@ impl Inner {
                 };
                 if resp_term > term {
                     self.step_down(&mut state, resp_term);
-                    return acks;
+                    return (acks, false);
                 }
                 if resp_term == term && state.is_member(peer) {
                     acks += 1;
@@ -1692,20 +1797,7 @@ impl Inner {
             }
             commit_advanced = self.advance_commit_locked(&mut state);
         }
-        if commit_advanced {
-            self.apply_committed();
-        }
-        acks
-    }
-
-    fn advance_commit(&self) {
-        let advanced = {
-            let mut state = self.state.lock().unwrap();
-            self.advance_commit_locked(&mut state)
-        };
-        if advanced {
-            self.apply_committed();
-        }
+        (acks, commit_advanced)
     }
 
     /// Leader-only: advance commit to the highest index replicated
@@ -1912,7 +2004,7 @@ impl Inner {
     }
 
     fn propose_encoded(
-        &self,
+        self: &Arc<Self>,
         command: &[u8],
         timeout: Duration,
         forwarded: bool,
@@ -1929,105 +2021,213 @@ impl Inner {
             ));
         }
         let deadline = Instant::now() + timeout;
-        let (index, term) = {
-            let mut state = self.state.lock().unwrap();
-            if state.role != Role::Leader || !state.is_member(self.cfg.id) {
-                let leader = state.leader_id;
-                drop(state);
-                if !forwarded {
-                    if let Some(leader) = leader {
-                        if leader != self.cfg.id {
-                            return self.forward_write(leader, command);
-                        }
+        // Obtain leadership or forward to the leader, retrying
+        // within the caller's deadline. A single attempt used to
+        // fail the write outright whenever it raced an election:
+        // this node had just stepped down (no leader known yet) or
+        // the hinted leader had just lost leadership. Only
+        // `NotLeader` outcomes are retried — the entry was
+        // definitely not appended then. `Timeout`/`LeadershipLost`/
+        // transport errors are ambiguous (the entry may commit)
+        // and are returned as-is so a non-idempotent write is
+        // never silently duplicated.
+        let (index, term) = loop {
+            let leader_hint = {
+                let mut state = self.state.lock().unwrap();
+                if state.role == Role::Leader && state.is_member(self.cfg.id) {
+                    let entry = Entry {
+                        term: state.current_term,
+                        index: state.last_log_index() + 1,
+                        command: command.to_vec(),
+                    };
+                    {
+                        let mut persist = self.persist.lock().unwrap();
+                        persist
+                            .append_entries(std::slice::from_ref(&entry))
+                            .map_err(ProposeError::Transport)?;
                     }
+                    state.match_index.insert(self.cfg.id, entry.index);
+                    let term = state.current_term;
+                    let index = entry.index;
+                    let is_config = decode_config(&entry.command).is_some();
+                    state.log.push(entry);
+                    if is_config {
+                        // Single-server changes take effect on append.
+                        self.refresh_membership(&mut state);
+                    }
+                    break (index, term);
                 }
-                return Err(ProposeError::NotLeader { leader });
-            }
-            let entry = Entry {
-                term: state.current_term,
-                index: state.last_log_index() + 1,
-                command: command.to_vec(),
+                state.leader_id
             };
-            {
-                let mut persist = self.persist.lock().unwrap();
-                persist
-                    .append_entries(std::slice::from_ref(&entry))
-                    .map_err(ProposeError::Transport)?;
+            if forwarded {
+                // The origin node retries with a fresher hint.
+                return Err(ProposeError::NotLeader {
+                    leader: leader_hint,
+                });
             }
-            state.match_index.insert(self.cfg.id, entry.index);
-            let term = state.current_term;
-            let index = entry.index;
-            let is_config = decode_config(&entry.command).is_some();
-            state.log.push(entry);
-            if is_config {
-                // Single-server changes take effect on append.
-                self.refresh_membership(&mut state);
+            if let Some(leader) = leader_hint.filter(|leader| *leader != self.cfg.id) {
+                // Wait longer than the leader's own propose budget
+                // so the transport cannot cut off a committing
+                // write (the old fixed 5 s IO timeout did exactly
+                // that to forwarded writes under load).
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match self.forward_write(leader, command, remaining + Duration::from_secs(5)) {
+                    Ok(bytes) => return Ok(bytes),
+                    Err(ProposeError::NotLeader { .. }) => {
+                        if Instant::now() >= deadline {
+                            return Err(ProposeError::NotLeader {
+                                leader: self.state.lock().unwrap().leader_id,
+                            });
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
-            (index, term)
+            if Instant::now() >= deadline {
+                return Err(ProposeError::NotLeader {
+                    leader: leader_hint,
+                });
+            }
+            // No leader known (election in progress): wait briefly
+            // for one to emerge instead of failing the write.
+            let slice = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(25));
+            let state = self.state.lock().unwrap();
+            let _ = self.changed.wait_timeout(state, slice).unwrap();
         };
         // Replicate now instead of waiting for the next heartbeat.
-        {
-            let _guard = self.replicate_lock.lock().unwrap();
-            self.replicate_all_locked();
-        }
-        // Wait for commit + apply on this leader.
-        let mut state = self.state.lock().unwrap();
-        loop {
-            if state.last_applied >= index {
-                let result = self
-                    .apply_results
-                    .lock()
-                    .unwrap()
-                    .get(&index)
-                    .cloned()
-                    .unwrap_or(Ok(Vec::new()));
-                return result.map_err(ProposeError::Apply);
+        if let Some((_, commit_advanced)) = self.replicate_round(false) {
+            if commit_advanced {
+                self.apply_committed();
             }
-            if state.role != Role::Leader || state.current_term != term {
-                // The entry may still commit under a new leader.
-                if state.commit_index >= index {
-                    drop(state);
-                    self.apply_committed();
-                    state = self.state.lock().unwrap();
-                    continue;
+        }
+        // Wait for commit + apply. While still leader, drive
+        // re-replication periodically rather than relying solely
+        // on the tick thread (whose rounds can be skipped/starved
+        // under load). If leadership is lost, keep waiting until
+        // the deadline: the entry may still commit under the new
+        // leader, in which case the write succeeds with its real
+        // result instead of an ambiguous error. It is only
+        // `LeadershipLost` once the entry is provably overwritten.
+        let mut lost_leadership = false;
+        loop {
+            let (last_applied, commit_index, leader_same_term, entry_term, snapshot_index) = {
+                let state = self.state.lock().unwrap();
+                (
+                    state.last_applied,
+                    state.commit_index,
+                    state.role == Role::Leader && state.current_term == term,
+                    state.entry_at(index).map(|entry| entry.term),
+                    state.snapshot_index,
+                )
+            };
+            if !leader_same_term {
+                lost_leadership = true;
+            }
+            if last_applied >= index {
+                // The applied entry at our index is ours if it is
+                // still in the log with our term, or was compacted
+                // into a snapshot while we continuously held
+                // leadership (only committed entries compact, and
+                // no other leader could have overwritten it then).
+                if entry_term == Some(term) || (!lost_leadership && snapshot_index >= index) {
+                    let result = self
+                        .apply_results
+                        .lock()
+                        .unwrap()
+                        .get(&index)
+                        .cloned()
+                        .unwrap_or(Ok(Vec::new()));
+                    return result.map_err(ProposeError::Apply);
                 }
                 return Err(ProposeError::LeadershipLost);
+            }
+            match entry_term {
+                // A different entry now occupies our index, or our
+                // entry was truncated away: it can never commit.
+                Some(other_term) if other_term != term => {
+                    return Err(ProposeError::LeadershipLost);
+                }
+                None if snapshot_index < index => {
+                    return Err(ProposeError::LeadershipLost);
+                }
+                _ => {}
+            }
+            if commit_index >= index {
+                self.apply_committed();
+                let applied_now = self.state.lock().unwrap().last_applied;
+                if applied_now > last_applied {
+                    continue;
+                }
+                // Apply made no progress (should not happen for a
+                // committed entry); fall through to the timed wait
+                // instead of spinning.
             }
             let now = Instant::now();
             if now >= deadline {
                 return Err(ProposeError::Timeout);
             }
-            let (guard, _) = self.changed.wait_timeout(state, deadline - now).unwrap();
-            state = guard;
+            let slice = if leader_same_term {
+                Duration::from_millis(self.cfg.heartbeat_ms.clamp(25, 200))
+            } else {
+                Duration::from_millis(50)
+            }
+            .min(deadline - now);
+            {
+                let state = self.state.lock().unwrap();
+                let _ = self.changed.wait_timeout(state, slice).unwrap();
+            }
+            if leader_same_term {
+                if let Some((_, commit_advanced)) = self.replicate_round(false) {
+                    if commit_advanced {
+                        self.apply_committed();
+                    }
+                }
+            }
         }
     }
 
-    fn forward_write(&self, leader: NodeId, command: &[u8]) -> Result<Vec<u8>, ProposeError> {
-        match self.send_rpc(
+    /// Map a leader's client-RPC error message back to the typed
+    /// error. The message strings are `ProposeError`'s `Display`.
+    fn map_client_error(message: String, leader_hint: Option<NodeId>) -> ProposeError {
+        if message.starts_with("not leader") {
+            ProposeError::NotLeader {
+                leader: leader_hint,
+            }
+        } else if message.starts_with("apply failed") {
+            ProposeError::Apply(message.trim_start_matches("apply failed: ").to_string())
+        } else if message.starts_with("leadership lost") {
+            ProposeError::LeadershipLost
+        } else if message.starts_with("write did not commit") {
+            ProposeError::Timeout
+        } else if message.starts_with("invalid request") {
+            ProposeError::Invalid(message.trim_start_matches("invalid request: ").to_string())
+        } else {
+            ProposeError::Transport(message)
+        }
+    }
+
+    fn forward_write(
+        &self,
+        leader: NodeId,
+        command: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ProposeError> {
+        match self.send_rpc_with_timeout(
             leader,
             Rpc::ClientWrite {
                 command: command.to_vec(),
                 forwarded: true,
             },
+            timeout,
         ) {
             Ok(RpcResponse::Client {
                 result,
                 leader_hint,
-            }) => result.map_err(|message| {
-                if message.starts_with("not leader") {
-                    ProposeError::NotLeader {
-                        leader: leader_hint,
-                    }
-                } else if message.starts_with("apply failed") {
-                    ProposeError::Apply(message.trim_start_matches("apply failed: ").to_string())
-                } else if message.starts_with("leadership lost") {
-                    ProposeError::LeadershipLost
-                } else if message.starts_with("write did not commit") {
-                    ProposeError::Timeout
-                } else {
-                    ProposeError::Transport(message)
-                }
-            }),
+            }) => result.map_err(|message| Self::map_client_error(message, leader_hint)),
             Ok(_) => Err(ProposeError::Transport(
                 "unexpected response to forwarded write".to_string(),
             )),
@@ -2036,43 +2236,70 @@ impl Inner {
     }
 
     fn membership_change(
-        &self,
+        self: &Arc<Self>,
         add: bool,
         node_id: NodeId,
         addr: Option<String>,
         timeout: Duration,
         forwarded: bool,
     ) -> Result<Vec<u8>, ProposeError> {
+        if node_id == 0 {
+            return Err(ProposeError::Invalid(
+                "node id 0 is reserved for clients".to_string(),
+            ));
+        }
+        if let Some(addr) = &addr {
+            if addr.parse::<std::net::SocketAddr>().is_err() {
+                return Err(ProposeError::Invalid(format!(
+                    "membership address {addr:?} is not a socket address"
+                )));
+            }
+        }
         let deadline = Instant::now() + timeout;
-        // Leader check + validation under the state lock.
-        let (commit_at_start, already_member) = {
-            let state = self.state.lock().unwrap();
-            if state.role != Role::Leader || !state.is_member(self.cfg.id) {
-                let leader = state.leader_id;
-                drop(state);
-                if !forwarded {
-                    if let Some(leader) = leader {
-                        if leader != self.cfg.id {
-                            return match self.send_rpc(
+        // Retry within the deadline when an attempt races an
+        // election (stale leader hint, leadership lost during
+        // learner catch-up, config entry overwritten). Retrying a
+        // membership change is safe: the one-change-at-a-time guard
+        // below waits for any earlier config entry to commit, and
+        // once a config entry for this change has been attempted,
+        // finding the node already in the desired state is success
+        // (that entry committed under another leader).
+        let mut attempted_config = false;
+        loop {
+            let attempt: Result<Vec<u8>, ProposeError> = 'attempt: {
+                let leader_hint = {
+                    let state = self.state.lock().unwrap();
+                    if state.role == Role::Leader && state.is_member(self.cfg.id) {
+                        None
+                    } else {
+                        Some(state.leader_id)
+                    }
+                };
+                if let Some(leader_hint) = leader_hint {
+                    if forwarded {
+                        break 'attempt Err(ProposeError::NotLeader {
+                            leader: leader_hint,
+                        });
+                    }
+                    match leader_hint.filter(|leader| *leader != self.cfg.id) {
+                        Some(leader) => {
+                            attempted_config = true;
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            break 'attempt match self.send_rpc_with_timeout(
                                 leader,
                                 Rpc::ClientMembership {
                                     add,
                                     node_id,
-                                    addr,
+                                    addr: addr.clone(),
                                     forwarded: true,
                                 },
+                                remaining + Duration::from_secs(5),
                             ) {
                                 Ok(RpcResponse::Client {
                                     result,
                                     leader_hint,
                                 }) => result.map_err(|message| {
-                                    if message.starts_with("not leader") {
-                                        ProposeError::NotLeader {
-                                            leader: leader_hint,
-                                        }
-                                    } else {
-                                        ProposeError::Transport(message)
-                                    }
+                                    Self::map_client_error(message, leader_hint)
                                 }),
                                 Ok(_) => Err(ProposeError::Transport(
                                     "unexpected response to forwarded membership change"
@@ -2081,178 +2308,327 @@ impl Inner {
                                 Err(e) => Err(ProposeError::Transport(e)),
                             };
                         }
+                        None => {
+                            // No leader known yet: wait for an
+                            // election to finish (outer loop).
+                            break 'attempt Err(ProposeError::NotLeader {
+                                leader: leader_hint,
+                            });
+                        }
                     }
                 }
-                return Err(ProposeError::NotLeader { leader });
-            }
-            if node_id == 0 {
-                return Err(ProposeError::Invalid(
-                    "node id 0 is reserved for clients".to_string(),
-                ));
-            }
-            if let Some(addr) = &addr {
-                if addr.parse::<std::net::SocketAddr>().is_err() {
-                    return Err(ProposeError::Invalid(format!(
-                        "membership address {addr:?} is not a socket address"
-                    )));
-                }
-            }
-            // One change at a time: the previous config entry must
-            // be committed before the next is appended. This is
-            // what makes single-server changes safe without joint
-            // consensus (majorities of successive configs overlap).
-            if let Some(latest) = state.latest_config_index() {
-                if latest > state.commit_index {
-                    return Err(ProposeError::Invalid(
-                        "previous membership change is not committed yet; retry shortly"
-                            .to_string(),
-                    ));
-                }
-            }
-            // The leader must have committed an entry in its own
-            // term before changing membership (Raft dissertation
-            // §4.2.2), so its config knowledge is current.
-            if state.leader_noop_index == 0 || state.commit_index < state.leader_noop_index {
-                return Err(ProposeError::Invalid(
-                    "leader has not committed an entry in its current term yet; retry shortly"
-                        .to_string(),
-                ));
-            }
-            let already_member = state.is_member(node_id);
-            if add && already_member {
-                return Err(ProposeError::Invalid(format!(
-                    "node {node_id} is already a member"
-                )));
-            }
-            if !add && !already_member {
-                return Err(ProposeError::Invalid(format!(
-                    "node {node_id} is not a member"
-                )));
-            }
-            if !add && state.members.len() <= 1 {
-                return Err(ProposeError::Invalid(
-                    "cannot remove the last member".to_string(),
-                ));
-            }
-            (state.commit_index, already_member)
-        };
-        let _ = already_member;
 
-        if add {
-            // Learner catch-up phase: replicate to the new node as a
-            // non-voting learner until it holds everything committed
-            // so far. If it cannot catch up, no config entry is
-            // appended and the cluster is unchanged (the learner
-            // registration stays, so a retry resumes catch-up).
-            self.transport.add_peer(node_id, addr.as_deref());
-            {
-                let mut state = self.state.lock().unwrap();
-                state.learners.insert(node_id);
-                let last = state.last_log_index();
-                state.next_index.entry(node_id).or_insert(last + 1);
-                state.match_index.entry(node_id).or_insert(0);
-            }
-            loop {
-                {
-                    let _guard = self.replicate_lock.lock().unwrap();
-                    self.replicate_all_locked();
-                }
-                let caught_up = {
-                    let state = self.state.lock().unwrap();
-                    state.role == Role::Leader
-                        && state.match_index.get(&node_id).copied().unwrap_or(0) >= commit_at_start
+                // Leader path. Wait (driving replication) until the
+                // preconditions hold instead of erroring with
+                // "retry shortly": the previous config entry must
+                // be committed (single-server changes are safe
+                // without joint consensus only then, as majorities
+                // of successive configs overlap) and this leader
+                // must have committed an entry in its own term
+                // (Raft dissertation §4.2.2), so its config
+                // knowledge is current.
+                let commit_at_start = loop {
+                    let (ready, already_member, member_count, commit_index) = {
+                        let state = self.state.lock().unwrap();
+                        if state.role != Role::Leader || !state.is_member(self.cfg.id) {
+                            break 'attempt Err(ProposeError::NotLeader {
+                                leader: state.leader_id,
+                            });
+                        }
+                        let prev_config_committed = state
+                            .latest_config_index()
+                            .map(|latest| latest <= state.commit_index)
+                            .unwrap_or(true);
+                        let noop_committed = state.leader_noop_index != 0
+                            && state.commit_index >= state.leader_noop_index;
+                        (
+                            prev_config_committed && noop_committed,
+                            state.is_member(node_id),
+                            state.members.len(),
+                            state.commit_index,
+                        )
+                    };
+                    if ready {
+                        if add && already_member {
+                            if attempted_config {
+                                let members = self.status().peers;
+                                break 'attempt Ok(format!(
+                                    "members={}",
+                                    members
+                                        .iter()
+                                        .map(|id| id.to_string())
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                )
+                                .into_bytes());
+                            }
+                            break 'attempt Err(ProposeError::Invalid(format!(
+                                "node {node_id} is already a member"
+                            )));
+                        }
+                        if !add && !already_member {
+                            if attempted_config {
+                                let members = self.status().peers;
+                                break 'attempt Ok(format!(
+                                    "members={}",
+                                    members
+                                        .iter()
+                                        .map(|id| id.to_string())
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                )
+                                .into_bytes());
+                            }
+                            break 'attempt Err(ProposeError::Invalid(format!(
+                                "node {node_id} is not a member"
+                            )));
+                        }
+                        if !add && member_count <= 1 {
+                            break 'attempt Err(ProposeError::Invalid(
+                                "cannot remove the last member".to_string(),
+                            ));
+                        }
+                        break commit_index;
+                    }
+                    if Instant::now() >= deadline {
+                        break 'attempt Err(ProposeError::Timeout);
+                    }
+                    if let Some((_, commit_advanced)) = self.replicate_round(false) {
+                        if commit_advanced {
+                            self.schedule_apply();
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
                 };
-                if caught_up {
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    return Err(ProposeError::Timeout);
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
 
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(ProposeError::Timeout);
-        }
-        let change = ConfigChange { add, node_id, addr };
-        let result = self.propose_encoded(&encode_config(&change), remaining, true, true);
-        if result.is_ok() {
-            let mut state = self.state.lock().unwrap();
-            if add {
-                state.learners.remove(&node_id);
-            } else if node_id != self.cfg.id {
-                // Keep replicating to the removed node as a learner
-                // so it learns the new config and stops campaigning.
-                // (Even if it never learns, members reject its votes
-                // without stepping down.)
-                state.learners.insert(node_id);
+                if add {
+                    // Learner catch-up phase: replicate to the new
+                    // node as a non-voting learner until it holds
+                    // everything committed so far. If it cannot
+                    // catch up, no config entry is appended and
+                    // the cluster is unchanged (the learner
+                    // registration stays, so a retry resumes
+                    // catch-up).
+                    self.transport.add_peer(node_id, addr.as_deref());
+                    {
+                        let mut state = self.state.lock().unwrap();
+                        state.learners.insert(node_id);
+                        let last = state.last_log_index();
+                        state.next_index.entry(node_id).or_insert(last + 1);
+                        state.match_index.entry(node_id).or_insert(0);
+                    }
+                    loop {
+                        if let Some((_, commit_advanced)) = self.replicate_round(false) {
+                            if commit_advanced {
+                                self.schedule_apply();
+                            }
+                        }
+                        let (still_leader, caught_up) = {
+                            let state = self.state.lock().unwrap();
+                            (
+                                state.role == Role::Leader && state.is_member(self.cfg.id),
+                                state.match_index.get(&node_id).copied().unwrap_or(0)
+                                    >= commit_at_start,
+                            )
+                        };
+                        if !still_leader {
+                            // A new leader must redo catch-up (the
+                            // learner set is leader-local); the
+                            // outer loop forwards/retries instead of
+                            // spinning here until the deadline.
+                            break 'attempt Err(ProposeError::LeadershipLost);
+                        }
+                        if caught_up {
+                            break;
+                        }
+                        if Instant::now() >= deadline {
+                            break 'attempt Err(ProposeError::Timeout);
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break 'attempt Err(ProposeError::Timeout);
+                }
+                // Sub-budget for the config entry itself: if it
+                // does not commit in this window the outer loop
+                // re-checks (it may commit under a new leader, or
+                // be overwritten and need re-appending) instead of
+                // reporting an ambiguous timeout while time remains.
+                let propose_budget = remaining.min(Duration::from_secs(15));
+                attempted_config = true;
+                let change = ConfigChange {
+                    add,
+                    node_id,
+                    addr: addr.clone(),
+                };
+                let result =
+                    self.propose_encoded(&encode_config(&change), propose_budget, true, true);
+                if result.is_ok() {
+                    let mut state = self.state.lock().unwrap();
+                    if add {
+                        state.learners.remove(&node_id);
+                    } else if node_id != self.cfg.id {
+                        // Keep replicating to the removed node as a
+                        // learner so it learns the new config and
+                        // stops campaigning. (Even if it never
+                        // learns, members reject its votes without
+                        // stepping down.)
+                        state.learners.insert(node_id);
+                    }
+                }
+                result
+            };
+
+            match attempt {
+                Ok(bytes) => return Ok(bytes),
+                Err(e) => {
+                    if forwarded || Instant::now() >= deadline {
+                        return Err(e);
+                    }
+                    let retryable = matches!(
+                        e,
+                        ProposeError::NotLeader { .. } | ProposeError::LeadershipLost
+                    ) || (attempted_config && matches!(e, ProposeError::Timeout));
+                    if retryable {
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                    // A retried change that already took effect on
+                    // the leader reports as already/not a member;
+                    // that is success once our own config shows the
+                    // desired state (it may lag briefly).
+                    if attempted_config {
+                        if let ProposeError::Invalid(message) = &e {
+                            if message.contains("already a member")
+                                || message.contains("is not a member")
+                            {
+                                let desired = self.state.lock().unwrap().is_member(node_id) == add;
+                                if desired {
+                                    let members = self.status().peers;
+                                    return Ok(format!(
+                                        "members={}",
+                                        members
+                                            .iter()
+                                            .map(|id| id.to_string())
+                                            .collect::<Vec<_>>()
+                                            .join(",")
+                                    )
+                                    .into_bytes());
+                                }
+                                std::thread::sleep(Duration::from_millis(50));
+                                continue;
+                            }
+                        }
+                    }
+                    return Err(e);
+                }
             }
         }
-        result
     }
 
     /// Quorum leadership check shared by reads and read barriers:
     /// returns the leader commit index confirmed by a majority
     /// heartbeat round in the current term. On a follower with a
     /// known leader, `forward` produces the forwarded RPC result.
+    /// Reads are idempotent, so attempts that race an election
+    /// (stale leader hint, leadership lost mid-check, a heartbeat
+    /// round that misses a majority under load) retry until the
+    /// deadline instead of failing the read outright.
     fn quorum_commit_index(
-        &self,
+        self: &Arc<Self>,
         timeout: Duration,
         forwarded: bool,
-        forward: impl FnOnce(NodeId) -> Result<Vec<u8>, ProposeError>,
+        mut forward: impl FnMut(NodeId, Duration) -> Result<Vec<u8>, ProposeError>,
     ) -> Result<LogIndex, ProposeError> {
-        let (term, commit_index, majority) = {
-            let state = self.state.lock().unwrap();
-            if state.role != Role::Leader || !state.is_member(self.cfg.id) {
-                let leader = state.leader_id;
-                drop(state);
-                if !forwarded {
-                    if let Some(leader) = leader {
-                        if leader != self.cfg.id {
-                            let bytes = forward(leader)?;
-                            if bytes.len() == 8 {
-                                return Ok(u64::from_be_bytes(bytes.try_into().unwrap()));
+        let deadline = Instant::now() + timeout;
+        loop {
+            let attempt: Result<LogIndex, ProposeError> = 'attempt: {
+                let (term, commit_index, majority, member_count) = {
+                    let state = self.state.lock().unwrap();
+                    if state.role != Role::Leader || !state.is_member(self.cfg.id) {
+                        let leader = state.leader_id;
+                        drop(state);
+                        if !forwarded {
+                            if let Some(leader) = leader.filter(|l| *l != self.cfg.id) {
+                                let remaining = deadline.saturating_duration_since(Instant::now());
+                                break 'attempt match forward(
+                                    leader,
+                                    remaining + Duration::from_secs(5),
+                                ) {
+                                    Ok(bytes) if bytes.len() == 8 => {
+                                        Ok(u64::from_be_bytes(bytes.try_into().unwrap()))
+                                    }
+                                    Ok(_) => Err(ProposeError::Transport(
+                                        "unexpected response to forwarded read barrier".to_string(),
+                                    )),
+                                    Err(e) => Err(e),
+                                };
                             }
-                            return Err(ProposeError::Transport(
-                                "unexpected response to forwarded read barrier".to_string(),
-                            ));
                         }
+                        break 'attempt Err(ProposeError::NotLeader { leader });
+                    }
+                    (
+                        state.current_term,
+                        state.commit_index,
+                        state.majority(),
+                        state.members.len(),
+                    )
+                };
+                // Quorum leadership check: a majority of members
+                // must ack a heartbeat in this term, and we must
+                // still be leader in the same term afterwards.
+                // (ReadIndex-style; not a lease.)
+                if member_count > 1 {
+                    let (acks, commit_advanced) = self.replicate_round(false).unwrap_or((0, false));
+                    if commit_advanced {
+                        self.schedule_apply();
+                    }
+                    if acks + 1 < majority {
+                        break 'attempt Err(ProposeError::LeadershipLost);
                     }
                 }
-                return Err(ProposeError::NotLeader { leader });
-            }
-            (state.current_term, state.commit_index, state.majority())
-        };
-        // Quorum leadership check: a majority of members must ack a
-        // heartbeat in this term, and we must still be leader in
-        // the same term afterwards. (ReadIndex-style; not a lease.)
-        let member_count = self.state.lock().unwrap().members.len();
-        if member_count > 1 {
-            let acks = {
-                let _guard = self.replicate_lock.lock().unwrap();
-                self.replicate_all_locked()
+                // Wait until applied covers the confirmed commit
+                // index (background apply thread does the work).
+                self.schedule_apply();
+                loop {
+                    let (still_leader, last_applied) = {
+                        let state = self.state.lock().unwrap();
+                        (
+                            state.role == Role::Leader && state.current_term == term,
+                            state.last_applied,
+                        )
+                    };
+                    if last_applied >= commit_index {
+                        break 'attempt Ok(commit_index);
+                    }
+                    if !still_leader {
+                        break 'attempt Err(ProposeError::LeadershipLost);
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break 'attempt Err(ProposeError::Timeout);
+                    }
+                    let slice = (deadline - now).min(Duration::from_millis(50));
+                    let state = self.state.lock().unwrap();
+                    let _ = self.changed.wait_timeout(state, slice).unwrap();
+                }
             };
-            if acks + 1 < majority {
-                return Err(ProposeError::LeadershipLost);
+            match attempt {
+                Ok(index) => return Ok(index),
+                Err(e) => {
+                    let retryable = matches!(
+                        e,
+                        ProposeError::NotLeader { .. } | ProposeError::LeadershipLost
+                    );
+                    if forwarded || !retryable || Instant::now() >= deadline {
+                        return Err(e);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
-        }
-        let deadline = Instant::now() + timeout;
-        let mut state = self.state.lock().unwrap();
-        loop {
-            if state.role != Role::Leader || state.current_term != term {
-                return Err(ProposeError::LeadershipLost);
-            }
-            if state.last_applied >= commit_index {
-                return Ok(commit_index);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(ProposeError::Timeout);
-            }
-            let (guard, _) = self.changed.wait_timeout(state, deadline - now).unwrap();
-            state = guard;
         }
     }
 
@@ -2261,26 +2637,13 @@ impl Inner {
         leader: NodeId,
         rpc: Rpc,
         what: &str,
+        timeout: Duration,
     ) -> Result<Vec<u8>, ProposeError> {
-        match self.send_rpc(leader, rpc) {
+        match self.send_rpc_with_timeout(leader, rpc, timeout) {
             Ok(RpcResponse::Client {
                 result,
                 leader_hint,
-            }) => result.map_err(|message| {
-                if message.starts_with("not leader") {
-                    ProposeError::NotLeader {
-                        leader: leader_hint,
-                    }
-                } else if message.starts_with("apply failed") {
-                    ProposeError::Apply(message.trim_start_matches("apply failed: ").to_string())
-                } else if message.starts_with("leadership lost") {
-                    ProposeError::LeadershipLost
-                } else if message.starts_with("write did not commit") {
-                    ProposeError::Timeout
-                } else {
-                    ProposeError::Transport(message)
-                }
-            }),
+            }) => result.map_err(|message| Self::map_client_error(message, leader_hint)),
             Ok(_) => Err(ProposeError::Transport(format!(
                 "unexpected response to forwarded {what}"
             ))),
@@ -2288,56 +2651,89 @@ impl Inner {
         }
     }
 
-    fn read_barrier(&self, timeout: Duration, forwarded: bool) -> Result<LogIndex, ProposeError> {
-        self.quorum_commit_index(timeout, forwarded, |leader| {
+    fn read_barrier(
+        self: &Arc<Self>,
+        timeout: Duration,
+        forwarded: bool,
+    ) -> Result<LogIndex, ProposeError> {
+        self.quorum_commit_index(timeout, forwarded, |leader, rpc_timeout| {
             self.forward_client_rpc(
                 leader,
                 Rpc::ClientReadBarrier { forwarded: true },
                 "read barrier",
+                rpc_timeout,
             )
         })
     }
 
     fn read(
-        &self,
+        self: &Arc<Self>,
         command: &[u8],
         timeout: Duration,
         forwarded: bool,
     ) -> Result<Vec<u8>, ProposeError> {
         // Fast path on a follower: forward the whole read so the
         // leader executes it (existing behaviour). On the leader,
-        // quorum-check then execute locally.
-        let is_leader = {
-            let state = self.state.lock().unwrap();
-            state.role == Role::Leader && state.is_member(self.cfg.id)
-        };
-        if !is_leader && !forwarded {
-            let leader = self.state.lock().unwrap().leader_id;
-            if let Some(leader) = leader {
-                if leader != self.cfg.id {
-                    return self.forward_client_rpc(
-                        leader,
-                        Rpc::ClientRead {
-                            command: command.to_vec(),
-                            forwarded: true,
-                        },
-                        "read",
+        // quorum-check then execute locally. Retries within the
+        // deadline when forwarding races an election.
+        let deadline = Instant::now() + timeout;
+        loop {
+            let attempt: Result<Vec<u8>, ProposeError> = 'attempt: {
+                let (is_leader, leader) = {
+                    let state = self.state.lock().unwrap();
+                    (
+                        state.role == Role::Leader && state.is_member(self.cfg.id),
+                        state.leader_id,
+                    )
+                };
+                if !is_leader && !forwarded {
+                    match leader.filter(|l| *l != self.cfg.id) {
+                        Some(leader) => {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            break 'attempt self.forward_client_rpc(
+                                leader,
+                                Rpc::ClientRead {
+                                    command: command.to_vec(),
+                                    forwarded: true,
+                                },
+                                "read",
+                                remaining + Duration::from_secs(5),
+                            );
+                        }
+                        None => {
+                            break 'attempt Err(ProposeError::NotLeader { leader });
+                        }
+                    }
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if let Err(e) = self.quorum_commit_index(remaining, forwarded, |_, _| {
+                    Err(ProposeError::NotLeader { leader: None })
+                }) {
+                    break 'attempt Err(e);
+                }
+                self.applier
+                    .lock()
+                    .unwrap()
+                    .read(command)
+                    .map_err(ProposeError::Apply)
+            };
+            match attempt {
+                Ok(bytes) => return Ok(bytes),
+                Err(e) => {
+                    let retryable = matches!(
+                        e,
+                        ProposeError::NotLeader { .. } | ProposeError::LeadershipLost
                     );
+                    if forwarded || !retryable || Instant::now() >= deadline {
+                        return Err(e);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
                 }
             }
-            return Err(ProposeError::NotLeader { leader });
         }
-        self.quorum_commit_index(timeout, forwarded, |_| {
-            Err(ProposeError::NotLeader { leader: None })
-        })?;
-        self.applier
-            .lock()
-            .unwrap()
-            .read(command)
-            .map_err(ProposeError::Apply)
     }
 
-    pub(crate) fn handle_rpc(&self, rpc: Rpc) -> RpcResponse {
+    pub(crate) fn handle_rpc(self: &Arc<Self>, rpc: Rpc) -> RpcResponse {
         match rpc {
             Rpc::RequestVote {
                 term,
@@ -2554,7 +2950,11 @@ impl Inner {
                     }
                 };
                 if commit_advanced {
-                    self.apply_committed();
+                    // Ack first, apply in the background: the
+                    // leader only needs our fsynced log, and SQL
+                    // apply latency here used to stall the leader's
+                    // whole replication round (and its heartbeats).
+                    self.schedule_apply();
                 }
                 response
             }
@@ -2579,7 +2979,7 @@ impl Inner {
                         leader_hint,
                     };
                 }
-                match self.propose_encoded(&command, Duration::from_secs(10), forwarded, false) {
+                match self.propose_encoded(&command, CLIENT_RPC_TIMEOUT, forwarded, false) {
                     Ok(bytes) => RpcResponse::Client {
                         result: Ok(bytes),
                         leader_hint,
@@ -2595,7 +2995,7 @@ impl Inner {
             }
             Rpc::ClientRead { command, forwarded } => {
                 let leader_hint = self.state.lock().unwrap().leader_id;
-                match self.read(&command, Duration::from_secs(10), forwarded) {
+                match self.read(&command, CLIENT_RPC_TIMEOUT, forwarded) {
                     Ok(bytes) => RpcResponse::Client {
                         result: Ok(bytes),
                         leader_hint,
@@ -2611,7 +3011,7 @@ impl Inner {
             }
             Rpc::ClientReadBarrier { forwarded } => {
                 let leader_hint = self.state.lock().unwrap().leader_id;
-                match self.read_barrier(Duration::from_secs(10), forwarded) {
+                match self.read_barrier(CLIENT_RPC_TIMEOUT, forwarded) {
                     Ok(index) => RpcResponse::Client {
                         result: Ok(index.to_be_bytes().to_vec()),
                         leader_hint,
@@ -2632,7 +3032,7 @@ impl Inner {
                 forwarded,
             } => {
                 let leader_hint = self.state.lock().unwrap().leader_id;
-                match self.membership_change(add, node_id, addr, Duration::from_secs(60), forwarded)
+                match self.membership_change(add, node_id, addr, MEMBERSHIP_RPC_TIMEOUT, forwarded)
                 {
                     Ok(bytes) => RpcResponse::Client {
                         result: Ok(bytes),

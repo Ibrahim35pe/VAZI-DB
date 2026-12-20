@@ -31,9 +31,9 @@ fn start_node(
     let db = vazi_sql::VaziDb::open(&db_dir).unwrap();
     let applier = SqlApplier::new(db.clone()).unwrap();
     let mut cfg = ClusterConfig::new(id, peers.to_vec(), raft_dir);
-    cfg.election_timeout_min_ms = 150;
-    cfg.election_timeout_max_ms = 300;
-    cfg.heartbeat_ms = 30;
+    cfg.election_timeout_min_ms = 1500;
+    cfg.election_timeout_max_ms = 3000;
+    cfg.heartbeat_ms = 200;
     let node = Node::start(cfg, transport.for_node(id), Box::new(applier)).unwrap();
     transport.register(&node);
     TestNode { node, db }

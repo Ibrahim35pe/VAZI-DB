@@ -32,12 +32,19 @@
 //! sidecar. Evidence reports are written as JSON + human text under
 //! `evora-evolution-evidence/`.
 
+//! Wave-2 self-evolving expansion lives in [`self_evolving`]:
+//! impact analysis, migration planning, shadow migration,
+//! auto-rollback and workload-aware schema recommendations, all built
+//! on the four components above.
+
 pub mod advisor;
 pub mod coordinator;
 pub mod fabric;
 pub mod gate;
+pub mod self_evolving;
 pub mod state;
 pub mod twin;
+pub mod verify;
 
 pub use advisor::{
     analyze_workload, recommend_tiers, AdvisorReport, IndexRecommendation, ShardKeyRecommendation,
@@ -55,6 +62,14 @@ pub use gate::{
     EvidenceReport, GateChange, GateRequest, GateThresholds, IntegrityReport, QueryEvidence,
     VerifiedEvolutionGate, WorkloadQuery,
 };
+pub use self_evolving::{
+    activate_shadow, activate_with_rollback, analyze_impact, dry_run_plan, dry_run_plan_on,
+    parse_proposed_change, plan_migration, recommend_schema_changes, shadow_migration,
+    ActivationReport, AffectedClient, ImpactClass, ImpactReport, MigrationPlan, PlanDryRunReport,
+    PlanPhase, PlanStep, PlanStepResult, ProposedChange, RecommendationKind, RecommendationOptions,
+    SchemaRecommendation, SchemaRecommendationReport, ShadowReport, VerificationReport,
+    VerificationSpec,
+};
 pub use state::{
     EvidenceSummary, EvolutionLockGuard, EvolutionOperation, EvolutionState, GateApproval,
     TwinSummary, EVOLUTION_FILE, EVOLUTION_LOCK_FILE,
@@ -63,6 +78,10 @@ pub use twin::{
     ColumnSimilarity, DataSimilarityAnalyzer, PrivacyBudgetManager, PrivacyReport,
     RelationalDependencyPreserver, SchemaAwareGenerator, StatisticalDistributionLearner,
     SyntheticDataValidator, TwinOptions, TwinReport,
+};
+pub use verify::{
+    branch_diff, verify_index_recommendation, AdvisorVerificationReport, AdvisorVerifyOptions,
+    BranchDiffReport, TableDiff,
 };
 
 use vazi_core::{Result, VaziError};
