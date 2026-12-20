@@ -371,3 +371,32 @@ Still genuinely external: registry publishing (Ibrahim's accounts + name
 checks), first CI run on his repo (7 SDKs/JDBC/ODBC/Docker first
 compilations), official trademark clearance, consensus membership
 changes/snapshots and vazi-server write-path integration.
+
+
+## Advanced Engineering Evolution update (2026-12-20)
+
+This update supersedes the historical statements above where they say
+consensus is not wired into `vazi-server`, streaming blobs do not
+exist, or SQL schemas/RLS/stored procedures are missing.
+
+Implemented and tested in this wave: opt-in Raft consensus mode in
+`vazi-server` across VZP/HTTP/PG-wire writes with follower forwarding,
+quorum-barrier reads, atomic transaction batches, failover/minority/
+snapshot-rejoin/multi-process tests; streaming blob sessions and
+Rust/TypeScript/Python streaming SDKs with a proven 128 MiB round-trip;
+VECTOR exact search and persisted vector-index metadata; graph
+traversal; time-series bucketing/downsampling; document operations;
+row-level security; SQL schemas/namespaces/search_path; SQL
+functions/procedures; deterministic adaptive advisor; Privacy Twin
+composition accounting without a formal-DP claim; matched SQLite
+benchmark, concurrent soak, and 26-case fault injection rerun on
+release binaries from this tree.
+
+Still partial/external, not claimed as complete: true multi-region
+deployment and automatic sharding/rebalancing across real machines,
+distributed transactions across independent databases/clusters,
+approximate vector pruning, formal differential privacy proof,
+registry publishing accounts, official trademark clearance, and a
+fresh GitHub CI run for this wave after upload/push. PostgreSQL,
+MySQL/MariaDB, TiDB, Cassandra and ClickHouse were not installed on
+the build VM, so no comparative numbers are claimed for them.

@@ -60,6 +60,12 @@ pub enum SqlType {
     /// semantics). Stored with the existing DATE value tag; catalog name
     /// LOCALDATE is unknown to older binaries (loud failure, no misread).
     LocalDate,
+    /// VECTOR[(n)]: dense embedding vector. Stored with the existing
+    /// ARRAY value tag (Float32 elements); the catalog type name
+    /// VECTOR is unknown to older binaries, which fail loudly on load
+    /// rather than misreading the column as a plain array. `Some(n)`
+    /// enforces the dimension on every write/cast.
+    Vector(Option<u32>),
 }
 
 impl SqlType {
@@ -103,6 +109,8 @@ impl SqlType {
             SqlType::Duration(u) => format!("DURATION({u})"),
             SqlType::Object => "OBJECT".into(),
             SqlType::LocalDate => "LOCALDATE".into(),
+            SqlType::Vector(Some(n)) => format!("VECTOR({n})"),
+            SqlType::Vector(None) => "VECTOR".into(),
         }
     }
     pub fn encode(&self) -> String {
@@ -123,6 +131,8 @@ impl SqlType {
             SqlType::Weight(u) => format!("WEIGHT:{u}"),
             SqlType::Temperature(u) => format!("TEMPERATURE:{u}"),
             SqlType::Duration(u) => format!("DURATION:{u}"),
+            SqlType::Vector(Some(n)) => format!("VECTOR:{n}"),
+            SqlType::Vector(None) => "VECTOR".into(),
             other => other.display(),
         }
     }
@@ -150,6 +160,7 @@ impl SqlType {
             "TIMESTAMPTZ" => SqlType::Timestamptz,
             "OBJECT" => SqlType::Object,
             "LOCALDATE" | "LOCAL_DATE" => SqlType::LocalDate,
+            "VECTOR" => SqlType::Vector(None),
             other => {
                 if let Some(rest) = other.strip_prefix("DECIMAL:") {
                     let (p, sc) = rest
@@ -185,6 +196,11 @@ impl SqlType {
                     SqlType::Temperature(u.to_string())
                 } else if let Some(u) = other.strip_prefix("DURATION:") {
                     SqlType::Duration(u.to_string())
+                } else if let Some(n) = other.strip_prefix("VECTOR:") {
+                    SqlType::Vector(Some(
+                        n.parse()
+                            .map_err(|_| VaziError::encoding("bad vector dimension"))?,
+                    ))
                 } else {
                     return Err(VaziError::encoding(format!("unknown catalog type {other}")));
                 }
@@ -394,6 +410,98 @@ pub struct PartitionDef {
     pub default: bool,
 }
 
+/// Row-level-security policy (CREATE POLICY). `command` is one of
+/// all/select/insert/update/delete. `roles` empty or containing
+/// "public" applies to every identity user. `using_sql` filters rows
+/// visible to SELECT/UPDATE/DELETE; `check_sql` validates rows written
+/// by INSERT/UPDATE (defaults to the USING expression, Postgres-style).
+/// Expressions are SQL text re-parsed by vazi-sql, like triggers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyDef {
+    pub name: String,
+    pub table_id: u64,
+    pub command: String,
+    pub roles: Vec<String>,
+    pub using_sql: Option<String>,
+    pub check_sql: Option<String>,
+}
+
+impl PolicyDef {
+    pub fn applies_to(&self, command: &str, user: &str) -> bool {
+        (self.command == "all" || self.command == command)
+            && (self.roles.is_empty()
+                || self
+                    .roles
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case("public") || r.eq_ignore_ascii_case(user)))
+    }
+}
+
+/// SQL-bodied scalar function (CREATE FUNCTION .. LANGUAGE sql).
+/// `body_sql` is a single expression (or `SELECT <expr>`) over the
+/// named arguments / $1..$n. `volatility` is immutable|stable|volatile
+/// and is enforced at creation time by vazi-sql.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionDef {
+    pub name: String,
+    pub args: Vec<(String, SqlType)>,
+    pub return_type: SqlType,
+    pub body_sql: String,
+    pub volatility: String,
+}
+
+/// SQL-bodied procedure (CREATE PROCEDURE .. LANGUAGE sql / BEGIN..END).
+/// `body` holds statement SQL texts executed in order by CALL with the
+/// call arguments bound as $1..$n (named arguments also substitute).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcedureDef {
+    pub name: String,
+    pub args: Vec<(String, SqlType)>,
+    pub body: Vec<String>,
+}
+
+/// Vector index metadata (CREATE INDEX .. USING vector|hnsw|ivfflat).
+/// The underlying engine index (same `index_id`) persists B+Tree
+/// entries keyed by the vector value and is maintained on DML like any
+/// index; `centroids` are deterministic k-means centroids computed at
+/// build time and persisted here. Search is exact (see docs); the
+/// centroids record the build-time distribution for a future ANN
+/// pruner and are never used to skip rows silently.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorIndexDef {
+    pub index_id: u64,
+    pub table_id: u64,
+    pub field_id: FieldId,
+    /// cosine | l2 | inner_product
+    pub metric: String,
+    /// Requested access method: vector | hnsw | ivfflat.
+    pub method: String,
+    pub dimension: Option<u32>,
+    pub lists: u32,
+    pub centroids: Vec<Vec<f32>>,
+    pub built_row_count: u64,
+}
+
+/// Split `schema.name` into (Some(schema), name); unqualified names
+/// return (None, name). Only the first dot separates, so a legacy
+/// table literally named `a.b.c` keeps `b.c` as its bare name.
+pub fn split_qualified(name: &str) -> (Option<&str>, &str) {
+    match name.split_once('.') {
+        Some((schema, bare)) if !schema.is_empty() && !bare.is_empty() => (Some(schema), bare),
+        _ => (None, name),
+    }
+}
+
+/// Stored form of a possibly-qualified object name: `public.x` is
+/// stored as plain `x` (the historical unqualified form), other
+/// schemas keep the `schema.x` prefix.
+pub fn normalize_qualified(name: &str) -> String {
+    match split_qualified(name) {
+        (Some(schema), bare) if schema.eq_ignore_ascii_case("public") => bare.to_string(),
+        _ => name.to_string(),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Catalog {
     pub tables: Vec<TableDef>,
@@ -403,6 +511,15 @@ pub struct Catalog {
     pub sequences: Vec<SequenceDef>,
     pub table_stats: Vec<TableStats>,
     pub partitions: Vec<PartitionDef>,
+    /// Named SQL schemas beyond the implicit `public` (CREATE SCHEMA).
+    /// Objects in a schema store their name as `schema.name`.
+    pub schemas: Vec<String>,
+    pub policies: Vec<PolicyDef>,
+    /// Table ids with row-level security enabled.
+    pub rls_tables: Vec<u64>,
+    pub functions: Vec<FunctionDef>,
+    pub procedures: Vec<ProcedureDef>,
+    pub vector_indexes: Vec<VectorIndexDef>,
     /// Phase F strict default-deny permission mode.
     pub strict_permissions: bool,
     pub next_table_id: u64,
@@ -421,6 +538,12 @@ impl Default for Catalog {
             sequences: Vec::new(),
             table_stats: Vec::new(),
             partitions: Vec::new(),
+            schemas: Vec::new(),
+            policies: Vec::new(),
+            rls_tables: Vec::new(),
+            functions: Vec::new(),
+            procedures: Vec::new(),
+            vector_indexes: Vec::new(),
             strict_permissions: false,
             next_table_id: 1,
             // User FieldIds start at 1000 (system fields live at 900000+).
@@ -443,23 +566,354 @@ impl Catalog {
             .iter()
             .any(|p| p.parent_table_id == table_id)
     }
+    /// Resolve a stored object name from a possibly-qualified or
+    /// unqualified reference. Exact match wins; `public.x` resolves to
+    /// stored `x`; an unqualified `x` resolves to stored `x`, else to
+    /// the first `schema.x` in a registered schema (creation order).
+    /// Session search_path preference for ambiguous names is applied
+    /// by vazi-sql rewriting the statement before execution.
+    fn resolve_stored<'a>(
+        &self,
+        names: impl Iterator<Item = &'a str>,
+        name: &str,
+    ) -> Option<&'a str> {
+        let names: Vec<&str> = names.collect();
+        if let Some(found) = names.iter().find(|n| n.eq_ignore_ascii_case(name)) {
+            return Some(found);
+        }
+        let normalized = normalize_qualified(name);
+        if normalized != name {
+            if let Some(found) = names.iter().find(|n| n.eq_ignore_ascii_case(&normalized)) {
+                return Some(found);
+            }
+        }
+        if split_qualified(name).0.is_none() {
+            for candidate in &names {
+                if let (Some(schema), bare) = split_qualified(candidate) {
+                    if bare.eq_ignore_ascii_case(name)
+                        && self.schemas.iter().any(|s| s.eq_ignore_ascii_case(schema))
+                    {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn schema_exists(&self, name: &str) -> bool {
+        name.eq_ignore_ascii_case("public")
+            || self.schemas.iter().any(|s| s.eq_ignore_ascii_case(name))
+    }
+
+    pub fn create_schema(&mut self, name: &str) -> Result<()> {
+        if name.eq_ignore_ascii_case("public") || self.schema_exists(name) {
+            return Err(VaziError::new(
+                ErrorCode::ConstraintViolation,
+                format!("schema {name} already exists"),
+            ));
+        }
+        if split_qualified(name).0.is_some() {
+            return Err(VaziError::invalid(format!(
+                "invalid schema name {name:?} (no dots)"
+            )));
+        }
+        self.schemas.push(name.to_string());
+        Ok(())
+    }
+
+    /// Drop a schema. Without CASCADE it must contain no tables/views/
+    /// functions/procedures; with CASCADE those objects are dropped
+    /// (table rows are removed by the caller via the returned ids).
+    pub fn drop_schema(&mut self, name: &str, cascade: bool) -> Result<Vec<u64>> {
+        if name.eq_ignore_ascii_case("public") {
+            return Err(VaziError::invalid("cannot drop schema public"));
+        }
+        let pos = self
+            .schemas
+            .iter()
+            .position(|s| s.eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                VaziError::new(
+                    ErrorCode::UndefinedTable,
+                    format!("schema {name} does not exist"),
+                )
+            })?;
+        let in_schema = |object: &str| {
+            split_qualified(object)
+                .0
+                .map(|s| s.eq_ignore_ascii_case(name))
+                .unwrap_or(false)
+        };
+        let table_ids: Vec<u64> = self
+            .tables
+            .iter()
+            .filter(|t| in_schema(&t.name))
+            .map(|t| t.id)
+            .collect();
+        let has_objects = !table_ids.is_empty()
+            || self.views.iter().any(|v| in_schema(&v.name))
+            || self.functions.iter().any(|f| in_schema(&f.name))
+            || self.procedures.iter().any(|p| in_schema(&p.name))
+            || self.sequences.iter().any(|s| in_schema(&s.name));
+        if has_objects && !cascade {
+            return Err(VaziError::new(
+                ErrorCode::ConstraintViolation,
+                format!("cannot drop schema {name} because it is not empty (use CASCADE)"),
+            ));
+        }
+        if cascade {
+            let names: Vec<String> = self
+                .tables
+                .iter()
+                .filter(|t| in_schema(&t.name))
+                .map(|t| t.name.clone())
+                .collect();
+            for table_name in names {
+                let _ = self.drop_table(&table_name);
+            }
+            self.views.retain(|v| !in_schema(&v.name));
+            self.functions.retain(|f| !in_schema(&f.name));
+            self.procedures.retain(|p| !in_schema(&p.name));
+            self.sequences.retain(|s| !in_schema(&s.name));
+        }
+        self.schemas.remove(pos);
+        Ok(table_ids)
+    }
+
+    /// Validate that a qualified object name's schema exists.
+    pub fn check_object_schema(&self, name: &str) -> Result<()> {
+        if let (Some(schema), _) = split_qualified(name) {
+            if !self.schema_exists(schema) {
+                return Err(VaziError::new(
+                    ErrorCode::UndefinedTable,
+                    format!("schema {schema} does not exist (CREATE SCHEMA {schema} first)"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn table(&self, name: &str) -> Option<&TableDef> {
+        let stored = self.resolve_stored(self.tables.iter().map(|t| t.name.as_str()), name)?;
         self.tables
             .iter()
-            .find(|t| t.name.eq_ignore_ascii_case(name))
+            .find(|t| t.name.eq_ignore_ascii_case(stored))
     }
     pub fn table_mut(&mut self, name: &str) -> Option<&mut TableDef> {
+        let stored = self
+            .resolve_stored(self.tables.iter().map(|t| t.name.as_str()), name)?
+            .to_string();
         self.tables
             .iter_mut()
-            .find(|t| t.name.eq_ignore_ascii_case(name))
+            .find(|t| t.name.eq_ignore_ascii_case(&stored))
     }
     pub fn table_by_id(&self, id: u64) -> Option<&TableDef> {
         self.tables.iter().find(|t| t.id == id)
     }
     pub fn index(&self, name: &str) -> Option<&IndexDef> {
+        let stored = self.resolve_stored(self.indexes.iter().map(|i| i.name.as_str()), name)?;
         self.indexes
             .iter()
-            .find(|i| i.name.eq_ignore_ascii_case(name))
+            .find(|i| i.name.eq_ignore_ascii_case(stored))
+    }
+
+    pub fn vector_index(&self, index_id: u64) -> Option<&VectorIndexDef> {
+        self.vector_indexes.iter().find(|v| v.index_id == index_id)
+    }
+    pub fn vector_index_for(&self, table_id: u64, field_id: FieldId) -> Option<&VectorIndexDef> {
+        self.vector_indexes
+            .iter()
+            .find(|v| v.table_id == table_id && v.field_id == field_id)
+    }
+
+    pub fn rls_enabled(&self, table_id: u64) -> bool {
+        if self.rls_tables.contains(&table_id) {
+            return true;
+        }
+        // Policies defined on a partitioned parent cover its children.
+        self.partitions
+            .iter()
+            .any(|p| p.child_table_id == table_id && self.rls_tables.contains(&p.parent_table_id))
+    }
+    /// Table id whose policies govern `table_id` (itself, or its
+    /// partitioned parent).
+    pub fn rls_owner(&self, table_id: u64) -> Option<u64> {
+        if self.rls_tables.contains(&table_id) {
+            return Some(table_id);
+        }
+        self.partitions
+            .iter()
+            .find(|p| p.child_table_id == table_id && self.rls_tables.contains(&p.parent_table_id))
+            .map(|p| p.parent_table_id)
+    }
+    pub fn set_rls(&mut self, table_id: u64, enabled: bool) {
+        if enabled {
+            if !self.rls_tables.contains(&table_id) {
+                self.rls_tables.push(table_id);
+            }
+        } else {
+            self.rls_tables.retain(|id| *id != table_id);
+        }
+    }
+    pub fn policies_for(&self, table_id: u64) -> Vec<&PolicyDef> {
+        self.policies
+            .iter()
+            .filter(|p| p.table_id == table_id)
+            .collect()
+    }
+    pub fn create_policy(&mut self, def: PolicyDef) -> Result<()> {
+        if self
+            .policies
+            .iter()
+            .any(|p| p.table_id == def.table_id && p.name.eq_ignore_ascii_case(&def.name))
+        {
+            return Err(VaziError::new(
+                ErrorCode::ConstraintViolation,
+                format!("policy {} already exists on this table", def.name),
+            ));
+        }
+        if self.table_by_id(def.table_id).is_none() {
+            return Err(VaziError::new(
+                ErrorCode::UndefinedTable,
+                "policy target table does not exist",
+            ));
+        }
+        self.policies.push(def);
+        Ok(())
+    }
+    pub fn drop_policy(&mut self, name: &str, table_id: u64) -> Result<PolicyDef> {
+        let pos = self
+            .policies
+            .iter()
+            .position(|p| p.table_id == table_id && p.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                VaziError::new(
+                    ErrorCode::UndefinedTable,
+                    format!("policy {name} does not exist on this table"),
+                )
+            })?;
+        Ok(self.policies.remove(pos))
+    }
+
+    pub fn function(&self, name: &str, arity: usize) -> Option<&FunctionDef> {
+        let stored = self.resolve_stored(
+            self.functions
+                .iter()
+                .filter(|f| f.args.len() == arity)
+                .map(|f| f.name.as_str()),
+            name,
+        )?;
+        self.functions
+            .iter()
+            .find(|f| f.args.len() == arity && f.name.eq_ignore_ascii_case(stored))
+    }
+    pub fn create_function(&mut self, def: FunctionDef, replace: bool) -> Result<()> {
+        self.check_object_schema(&def.name)?;
+        let stored = normalize_qualified(&def.name);
+        if let Some(existing) = self
+            .functions
+            .iter_mut()
+            .find(|f| f.name.eq_ignore_ascii_case(&stored) && f.args.len() == def.args.len())
+        {
+            if !replace {
+                return Err(VaziError::new(
+                    ErrorCode::ConstraintViolation,
+                    format!(
+                        "function {}({}) already exists (use CREATE OR REPLACE)",
+                        def.name,
+                        def.args.len()
+                    ),
+                ));
+            }
+            *existing = FunctionDef {
+                name: stored,
+                ..def
+            };
+            return Ok(());
+        }
+        self.functions.push(FunctionDef {
+            name: stored,
+            ..def
+        });
+        Ok(())
+    }
+    pub fn drop_function(&mut self, name: &str, arity: Option<usize>) -> Result<usize> {
+        let stored = self
+            .resolve_stored(self.functions.iter().map(|f| f.name.as_str()), name)
+            .map(|s| s.to_string());
+        let Some(stored) = stored else {
+            return Err(VaziError::new(
+                ErrorCode::UndefinedTable,
+                format!("function {name} does not exist"),
+            ));
+        };
+        let before = self.functions.len();
+        self.functions.retain(|f| {
+            !(f.name.eq_ignore_ascii_case(&stored)
+                && arity.map(|a| f.args.len() == a).unwrap_or(true))
+        });
+        let dropped = before - self.functions.len();
+        if dropped == 0 {
+            return Err(VaziError::new(
+                ErrorCode::UndefinedTable,
+                format!("function {name} with that argument count does not exist"),
+            ));
+        }
+        Ok(dropped)
+    }
+
+    pub fn procedure(&self, name: &str) -> Option<&ProcedureDef> {
+        let stored = self.resolve_stored(self.procedures.iter().map(|p| p.name.as_str()), name)?;
+        self.procedures
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(stored))
+    }
+    pub fn create_procedure(&mut self, def: ProcedureDef, replace: bool) -> Result<()> {
+        self.check_object_schema(&def.name)?;
+        let stored = normalize_qualified(&def.name);
+        if let Some(existing) = self
+            .procedures
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(&stored))
+        {
+            if !replace {
+                return Err(VaziError::new(
+                    ErrorCode::ConstraintViolation,
+                    format!(
+                        "procedure {} already exists (use CREATE OR REPLACE)",
+                        def.name
+                    ),
+                ));
+            }
+            *existing = ProcedureDef {
+                name: stored,
+                ..def
+            };
+            return Ok(());
+        }
+        self.procedures.push(ProcedureDef {
+            name: stored,
+            ..def
+        });
+        Ok(())
+    }
+    pub fn drop_procedure(&mut self, name: &str) -> Result<ProcedureDef> {
+        let stored = self
+            .resolve_stored(self.procedures.iter().map(|p| p.name.as_str()), name)
+            .map(|s| s.to_string())
+            .ok_or_else(|| {
+                VaziError::new(
+                    ErrorCode::UndefinedTable,
+                    format!("procedure {name} does not exist"),
+                )
+            })?;
+        let pos = self
+            .procedures
+            .iter()
+            .position(|p| p.name.eq_ignore_ascii_case(&stored))
+            .unwrap();
+        Ok(self.procedures.remove(pos))
     }
     pub fn indexes_for_table(&self, table_id: u64) -> Vec<&IndexDef> {
         self.indexes
@@ -548,7 +1002,15 @@ impl Catalog {
     }
 
     pub fn create_table(&mut self, name: &str, columns: Vec<NewColumn>) -> Result<TableDef> {
-        if self.table(name).is_some() {
+        self.check_object_schema(name)?;
+        let name = &normalize_qualified(name);
+        // Exact-name duplicate check: creating public.users must not be
+        // blocked by an existing app.users (and vice versa).
+        if self
+            .tables
+            .iter()
+            .any(|t| t.name.eq_ignore_ascii_case(name))
+        {
             return Err(VaziError::new(
                 ErrorCode::ConstraintViolation,
                 format!("table {name} already exists"),
@@ -651,18 +1113,18 @@ impl Catalog {
     }
 
     pub fn drop_table(&mut self, name: &str) -> Result<TableDef> {
-        let pos = self
-            .tables
-            .iter()
-            .position(|t| t.name.eq_ignore_ascii_case(name))
-            .ok_or_else(|| {
-                VaziError::new(
-                    ErrorCode::UndefinedTable,
-                    format!("table {name} does not exist"),
-                )
-            })?;
+        let table_id = self.table(name).map(|t| t.id).ok_or_else(|| {
+            VaziError::new(
+                ErrorCode::UndefinedTable,
+                format!("table {name} does not exist"),
+            )
+        })?;
+        let pos = self.tables.iter().position(|t| t.id == table_id).unwrap();
         let table = self.tables.remove(pos);
         self.indexes.retain(|i| i.table_id != table.id);
+        self.vector_indexes.retain(|v| v.table_id != table.id);
+        self.policies.retain(|p| p.table_id != table.id);
+        self.rls_tables.retain(|id| *id != table.id);
         self.triggers.retain(|t| t.table_id != table.id);
         self.sequences
             .retain(|s| s.owned_by.map(|(t, _)| t != table.id).unwrap_or(true));
@@ -671,16 +1133,35 @@ impl Catalog {
     }
 
     pub fn rename_table(&mut self, old: &str, new: &str) -> Result<()> {
-        if self.table(new).is_some() {
-            return Err(VaziError::invalid(format!("table {new} already exists")));
-        }
-        let table = self.table_mut(old).ok_or_else(|| {
+        let old_stored = self.table(old).map(|t| t.name.clone()).ok_or_else(|| {
             VaziError::new(
                 ErrorCode::UndefinedTable,
                 format!("table {old} does not exist"),
             )
         })?;
-        table.name = new.to_string();
+        // A bare new name keeps the table's schema; a qualified new
+        // name moves it (schema must exist). ALTER TABLE .. SET SCHEMA
+        // is the explicit spelling of the move.
+        let new_stored = if split_qualified(new).0.is_some() {
+            self.check_object_schema(new)?;
+            normalize_qualified(new)
+        } else {
+            match split_qualified(&old_stored).0 {
+                Some(schema) => format!("{schema}.{new}"),
+                None => new.to_string(),
+            }
+        };
+        if self
+            .tables
+            .iter()
+            .any(|t| t.name.eq_ignore_ascii_case(&new_stored) && t.name != old_stored)
+        {
+            return Err(VaziError::invalid(format!(
+                "table {new_stored} already exists"
+            )));
+        }
+        let table = self.table_mut(&old_stored).unwrap();
+        table.name = new_stored;
         Ok(())
     }
 
@@ -881,7 +1362,13 @@ impl Catalog {
         column_names: &[String],
         unique: bool,
     ) -> Result<IndexDef> {
-        if self.index(name).is_some() {
+        self.check_object_schema(name)?;
+        let stored_name = normalize_qualified(name);
+        if self
+            .indexes
+            .iter()
+            .any(|i| i.name.eq_ignore_ascii_case(&stored_name))
+        {
             return Err(VaziError::invalid(format!("index {name} already exists")));
         }
         if column_names.is_empty() {
@@ -910,7 +1397,7 @@ impl Catalog {
         }
         let def = IndexDef {
             id: self.next_index_id,
-            name: name.to_string(),
+            name: stored_name,
             table_id: table.id,
             field_id: field_ids[0],
             field_ids,
@@ -1054,9 +1541,10 @@ impl Catalog {
     }
 
     pub fn view(&self, name: &str) -> Option<&ViewDef> {
+        let stored = self.resolve_stored(self.views.iter().map(|v| v.name.as_str()), name)?;
         self.views
             .iter()
-            .find(|v| v.name.eq_ignore_ascii_case(name))
+            .find(|v| v.name.eq_ignore_ascii_case(stored))
     }
     pub fn create_view(
         &mut self,
@@ -1065,7 +1553,13 @@ impl Catalog {
         columns: Vec<String>,
         replace: bool,
     ) -> Result<ViewDef> {
-        if self.table(name).is_some() {
+        self.check_object_schema(name)?;
+        let name = &normalize_qualified(name);
+        if self
+            .tables
+            .iter()
+            .any(|t| t.name.eq_ignore_ascii_case(name))
+        {
             return Err(VaziError::invalid(format!(
                 "relation {name} already exists as a table"
             )));
@@ -1091,10 +1585,14 @@ impl Catalog {
         Ok(def)
     }
     pub fn drop_view(&mut self, name: &str) -> Result<ViewDef> {
+        let stored = self
+            .view(name)
+            .map(|v| v.name.clone())
+            .unwrap_or_else(|| name.to_string());
         let pos = self
             .views
             .iter()
-            .position(|v| v.name.eq_ignore_ascii_case(name))
+            .position(|v| v.name.eq_ignore_ascii_case(&stored))
             .ok_or_else(|| {
                 VaziError::new(
                     ErrorCode::UndefinedTable,
@@ -1105,17 +1603,27 @@ impl Catalog {
     }
 
     pub fn sequence(&self, name: &str) -> Option<&SequenceDef> {
+        let stored = self.resolve_stored(self.sequences.iter().map(|s| s.name.as_str()), name)?;
         self.sequences
             .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(name))
+            .find(|s| s.name.eq_ignore_ascii_case(stored))
     }
     pub fn sequence_mut(&mut self, name: &str) -> Option<&mut SequenceDef> {
+        let stored = self
+            .resolve_stored(self.sequences.iter().map(|s| s.name.as_str()), name)?
+            .to_string();
         self.sequences
             .iter_mut()
-            .find(|s| s.name.eq_ignore_ascii_case(name))
+            .find(|s| s.name.eq_ignore_ascii_case(&stored))
     }
-    pub fn create_sequence(&mut self, seq: SequenceDef) -> Result<SequenceDef> {
-        if self.sequence(&seq.name).is_some() || self.table(&seq.name).is_some() {
+    pub fn create_sequence(&mut self, mut seq: SequenceDef) -> Result<SequenceDef> {
+        self.check_object_schema(&seq.name)?;
+        seq.name = normalize_qualified(&seq.name);
+        let exact = |n: &str| n.eq_ignore_ascii_case(&seq.name);
+        if self.sequences.iter().any(|s| exact(&s.name))
+            || self.tables.iter().any(|t| exact(&t.name))
+            || self.views.iter().any(|v| exact(&v.name))
+        {
             return Err(VaziError::invalid(format!(
                 "relation {} already exists",
                 seq.name
@@ -1128,10 +1636,14 @@ impl Catalog {
         Ok(seq)
     }
     pub fn drop_sequence(&mut self, name: &str) -> Result<SequenceDef> {
+        let stored = self
+            .sequence(name)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| name.to_string());
         let pos = self
             .sequences
             .iter()
-            .position(|s| s.name.eq_ignore_ascii_case(name))
+            .position(|s| s.name.eq_ignore_ascii_case(&stored))
             .ok_or_else(|| VaziError::invalid(format!("sequence {name} does not exist")))?;
         Ok(self.sequences.remove(pos))
     }
@@ -1165,12 +1677,18 @@ impl Catalog {
     }
 
     pub fn drop_index(&mut self, name: &str) -> Result<IndexDef> {
+        let stored = self
+            .index(name)
+            .map(|i| i.name.clone())
+            .unwrap_or_else(|| name.to_string());
         let pos = self
             .indexes
             .iter()
-            .position(|i| i.name.eq_ignore_ascii_case(name))
+            .position(|i| i.name.eq_ignore_ascii_case(&stored))
             .ok_or_else(|| VaziError::invalid(format!("index {name} does not exist")))?;
-        Ok(self.indexes.remove(pos))
+        let removed = self.indexes.remove(pos);
+        self.vector_indexes.retain(|v| v.index_id != removed.id);
+        Ok(removed)
     }
 
     // ------------------------------------------------------------------
@@ -1400,6 +1918,116 @@ impl Catalog {
                         .join(",")
                 },
                 u8::from(part.default),
+            ));
+        }
+        // Advanced multi-model/security extension lines. Emitted only
+        // when the feature is used, so a catalog that never touches
+        // schemas/policies/functions/vector indexes serialises
+        // byte-identically to before; older binaries reject the
+        // unknown lines loudly instead of silently dropping semantics
+        // (same policy as columnx/triggerx). Older catalogs without
+        // these lines load with empty defaults.
+        for schema in &self.schemas {
+            out.push_str(&format!("schema {}\n", escape(schema)));
+        }
+        for table_id in &self.rls_tables {
+            out.push_str(&format!("rls {table_id}\n"));
+        }
+        for policy in &self.policies {
+            out.push_str(&format!(
+                "policy {} {} {} {} {} {}\n",
+                escape(&policy.name),
+                policy.table_id,
+                escape(&policy.command),
+                if policy.roles.is_empty() {
+                    "-".to_string()
+                } else {
+                    policy
+                        .roles
+                        .iter()
+                        .map(|r| escape(r))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                },
+                policy
+                    .using_sql
+                    .as_deref()
+                    .map(escape)
+                    .unwrap_or_else(|| "-".into()),
+                policy
+                    .check_sql
+                    .as_deref()
+                    .map(escape)
+                    .unwrap_or_else(|| "-".into()),
+            ));
+        }
+        let encode_args = |args: &[(String, SqlType)]| {
+            if args.is_empty() {
+                "-".to_string()
+            } else {
+                args.iter()
+                    .map(|(name, ty)| format!("{}:{}", escape(name), ty.encode()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }
+        };
+        for function in &self.functions {
+            out.push_str(&format!(
+                "function {} {} {} {} {}\n",
+                escape(&function.name),
+                encode_args(&function.args),
+                function.return_type.encode(),
+                escape(&function.volatility),
+                escape(&function.body_sql),
+            ));
+        }
+        for procedure in &self.procedures {
+            out.push_str(&format!(
+                "procedure {} {} {}\n",
+                escape(&procedure.name),
+                encode_args(&procedure.args),
+                if procedure.body.is_empty() {
+                    "-".to_string()
+                } else {
+                    procedure
+                        .body
+                        .iter()
+                        .map(|stmt| escape(stmt))
+                        .collect::<Vec<_>>()
+                        .join("|")
+                },
+            ));
+        }
+        for vindex in &self.vector_indexes {
+            out.push_str(&format!(
+                "vecindex {} {} {} {} {} {} {} {} {}\n",
+                vindex.index_id,
+                vindex.table_id,
+                vindex.field_id.0,
+                escape(&vindex.metric),
+                escape(&vindex.method),
+                vindex
+                    .dimension
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                vindex.lists,
+                vindex.built_row_count,
+                if vindex.centroids.is_empty() {
+                    "-".to_string()
+                } else {
+                    vindex
+                        .centroids
+                        .iter()
+                        .map(|centroid| {
+                            centroid
+                                .iter()
+                                .map(|x| format!("{:08x}", x.to_bits()))
+                                .collect::<Vec<_>>()
+                                .join(".")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(";")
+                },
             ));
         }
         out.push_str(&format!(
@@ -1712,6 +2340,94 @@ impl Catalog {
                         default: parts[8] == "1",
                     });
                 }
+                Some("schema") if parts.len() == 2 => {
+                    catalog.schemas.push(unescape(parts[1]));
+                }
+                Some("rls") if parts.len() == 2 => {
+                    catalog.rls_tables.push(parse_u64(parts[1])?);
+                }
+                Some("policy") if parts.len() == 7 => {
+                    catalog.policies.push(PolicyDef {
+                        name: unescape(parts[1]),
+                        table_id: parse_u64(parts[2])?,
+                        command: unescape(parts[3]),
+                        roles: if parts[4] == "-" {
+                            Vec::new()
+                        } else {
+                            parts[4].split(',').map(unescape).collect()
+                        },
+                        using_sql: if parts[5] == "-" {
+                            None
+                        } else {
+                            Some(unescape(parts[5]))
+                        },
+                        check_sql: if parts[6] == "-" {
+                            None
+                        } else {
+                            Some(unescape(parts[6]))
+                        },
+                    });
+                }
+                Some("function") if parts.len() == 6 => {
+                    catalog.functions.push(FunctionDef {
+                        name: unescape(parts[1]),
+                        args: decode_args(parts[2])?,
+                        return_type: SqlType::decode(parts[3])?,
+                        volatility: unescape(parts[4]),
+                        body_sql: unescape(parts[5]),
+                    });
+                }
+                Some("procedure") if parts.len() == 4 => {
+                    catalog.procedures.push(ProcedureDef {
+                        name: unescape(parts[1]),
+                        args: decode_args(parts[2])?,
+                        body: if parts[3] == "-" {
+                            Vec::new()
+                        } else {
+                            parts[3].split('|').map(unescape).collect()
+                        },
+                    });
+                }
+                Some("vecindex") if parts.len() == 10 => {
+                    let centroids = if parts[9] == "-" {
+                        Vec::new()
+                    } else {
+                        parts[9]
+                            .split(';')
+                            .map(|centroid| {
+                                centroid
+                                    .split('.')
+                                    .map(|bits| {
+                                        u32::from_str_radix(bits, 16).map(f32::from_bits).map_err(
+                                            |_| VaziError::encoding("bad vecindex centroid"),
+                                        )
+                                    })
+                                    .collect::<Result<Vec<f32>>>()
+                            })
+                            .collect::<Result<Vec<Vec<f32>>>>()?
+                    };
+                    catalog.vector_indexes.push(VectorIndexDef {
+                        index_id: parse_u64(parts[1])?,
+                        table_id: parse_u64(parts[2])?,
+                        field_id: FieldId(parse_u64(parts[3])?),
+                        metric: unescape(parts[4]),
+                        method: unescape(parts[5]),
+                        dimension: if parts[6] == "-" {
+                            None
+                        } else {
+                            Some(
+                                parts[6]
+                                    .parse()
+                                    .map_err(|_| VaziError::encoding("bad vecindex dimension"))?,
+                            )
+                        },
+                        lists: parts[7]
+                            .parse()
+                            .map_err(|_| VaziError::encoding("bad vecindex lists"))?,
+                        built_row_count: parse_u64(parts[8])?,
+                        centroids,
+                    });
+                }
                 Some("strict_permissions") if parts.len() == 2 => {
                     catalog.strict_permissions = parts[1] == "1";
                 }
@@ -1720,6 +2436,23 @@ impl Catalog {
         }
         Ok(catalog)
     }
+}
+
+fn decode_args(text: &str) -> Result<Vec<(String, SqlType)>> {
+    if text == "-" {
+        return Ok(Vec::new());
+    }
+    text.split(',')
+        .map(|arg| {
+            let (name, ty) = arg
+                .split_once(':')
+                .ok_or_else(|| VaziError::encoding("bad function argument in catalog"))?;
+            // Type encodings may themselves contain ':' (DECIMAL:18:2);
+            // split_once keeps the remainder intact. But the name was
+            // escaped, so a ':' inside the name cannot appear raw.
+            Ok((unescape(name), SqlType::decode(ty)?))
+        })
+        .collect()
 }
 
 fn parse_u64(s: &str) -> Result<u64> {

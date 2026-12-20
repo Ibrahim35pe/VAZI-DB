@@ -1,5 +1,7 @@
 //! SQL state machine: each replicated entry is one SQL write
-//! statement, applied to the node's local `VaziDb` in the same
+//! statement (legacy plain SQL, or SQL2-encoded with bound
+//! parameters and the authenticated actor — see `encode_command`),
+//! applied to the node's local `VaziDb` in the same
 //! transaction that advances the applied-index watermark, so a
 //! restart replay never applies a statement twice.
 //!
@@ -115,13 +117,319 @@ pub fn validate_read(sql: &str) -> Result<(), String> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Command encoding (SQL2): one replicated write with bound parameters
+// and the authenticated actor, so parameterized writes replicate
+// safely (values travel as typed `Value` encodings, never inlined
+// into SQL text) and grant enforcement at apply time uses the same
+// identity on every node.
+//
+//   [magic "\0VAZI-SQL2\0"][version u8 = 1][flags u8]
+//   flags bit0: actor present; bit1: actor is admin
+//   [actor_len u32 LE][actor utf8]            (if present)
+//   [sql_len u32 LE][sql utf8]
+//   [param_count u32 LE]([len u32 LE][vazi_types::encode_value])*
+//
+// Backward compatibility: a command without the magic is a legacy
+// plain-SQL command (no parameters, no actor: applies as the
+// embedded session, unrestricted, exactly as before). Old log
+// entries and the consensus-node client keep working. The actor is
+// *asserted by the proposer*: the vazi-server integration fills it
+// from its authenticated identity after role/grant pre-checks, and
+// anyone holding the cluster secret could assert any actor — but
+// they could already propose unrestricted legacy writes, so this
+// grants no new power. Treat the secret as cluster-admin.
+//
+// Result encoding (RES1), returned for SQL2 commands so callers get
+// message / rows_affected / RETURNING rows with types intact:
+//   [magic "\0VAZI-RES1\0"][msg_len u32][msg][rows_affected u64]
+//   [col_count u32]([len u32][col])*
+//   [row_count u32]([val_count u32]([len u32][encode_value])*)*
+// Legacy commands keep the historical text result
+// ("<message> rows_affected=<n>", batches joined with "\n").
+// A batch containing any SQL2 command returns BRES1:
+//   [magic "\0VAZI-BRES1\0"][count u32]([len u32][result frame])*
+// where each frame is a RES1 result or legacy text.
+//
+// Apply errors carry the SQL error code in a marker prefix
+// ("VAZIERR:<code>:<message>") so server frontends can map them to
+// their native error surface; `parse_apply_error` strips it.
+// ---------------------------------------------------------------------------
+
+const SQL2_MAGIC: &[u8] = b"\x00VAZI-SQL2\x00";
+const RES1_MAGIC: &[u8] = b"\x00VAZI-RES1\x00";
+const BRES1_MAGIC: &[u8] = b"\x00VAZI-BRES1\x00";
+const APPLY_ERROR_PREFIX: &str = "VAZIERR:";
+
+/// One decoded replicated SQL command.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SqlCommand {
+    pub sql: String,
+    pub params: Vec<vazi_types::Value>,
+    /// Authenticated actor asserted by the proposer (see above).
+    pub actor: Option<String>,
+    pub actor_is_admin: bool,
+    /// True for legacy plain-SQL commands (no params/actor).
+    pub legacy: bool,
+}
+
+/// Encode a parameterized write (or read) with its actor for
+/// replication. See the encoding notes above.
+pub fn encode_command(
+    sql: &str,
+    params: &[vazi_types::Value],
+    actor: Option<(&str, bool)>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(SQL2_MAGIC);
+    out.push(1); // version
+    let mut flags = 0u8;
+    if actor.is_some() {
+        flags |= 1;
+    }
+    if actor.map(|(_, admin)| admin).unwrap_or(false) {
+        flags |= 2;
+    }
+    out.push(flags);
+    if let Some((name, _)) = actor {
+        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+    }
+    out.extend_from_slice(&(sql.len() as u32).to_le_bytes());
+    out.extend_from_slice(sql.as_bytes());
+    out.extend_from_slice(&(params.len() as u32).to_le_bytes());
+    for param in params {
+        let encoded = vazi_types::encode_value(param);
+        out.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+        out.extend_from_slice(&encoded);
+    }
+    out
+}
+
+struct CmdReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> CmdReader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        if self.pos + n > self.data.len() {
+            return Err("truncated consensus SQL command".to_string());
+        }
+        let out = &self.data[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(out)
+    }
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn bytes(&mut self) -> Result<&'a [u8], String> {
+        let len = self.u32()? as usize;
+        self.take(len)
+    }
+    fn text(&mut self) -> Result<String, String> {
+        String::from_utf8(self.bytes()?.to_vec())
+            .map_err(|_| "consensus SQL command field is not UTF-8".to_string())
+    }
+    fn done(&self) -> Result<(), String> {
+        if self.pos != self.data.len() {
+            return Err("trailing bytes in consensus SQL command".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// Decode a replicated command: SQL2 (params + actor) or legacy
+/// plain SQL.
+pub fn decode_command(command: &[u8]) -> Result<SqlCommand, String> {
+    let Some(rest) = command.strip_prefix(SQL2_MAGIC) else {
+        let sql = std::str::from_utf8(command)
+            .map_err(|_| "replicated command is not UTF-8 SQL".to_string())?;
+        return Ok(SqlCommand {
+            sql: sql.to_string(),
+            params: Vec::new(),
+            actor: None,
+            actor_is_admin: false,
+            legacy: true,
+        });
+    };
+    let mut r = CmdReader { data: rest, pos: 0 };
+    let version = r.u8()?;
+    if version != 1 {
+        return Err(format!(
+            "unsupported consensus SQL command version {version}"
+        ));
+    }
+    let flags = r.u8()?;
+    let actor = if flags & 1 != 0 {
+        Some(r.text()?)
+    } else {
+        None
+    };
+    let sql = r.text()?;
+    let param_count = r.u32()? as usize;
+    if param_count > 1_000_000 {
+        return Err("consensus SQL command has too many parameters".to_string());
+    }
+    let mut params = Vec::with_capacity(param_count);
+    for _ in 0..param_count {
+        let encoded = r.bytes()?;
+        params.push(
+            vazi_types::decode_value(encoded)
+                .map_err(|e| format!("bad parameter value in consensus command: {}", e.message))?,
+        );
+    }
+    r.done()?;
+    Ok(SqlCommand {
+        sql,
+        params,
+        actor,
+        actor_is_admin: flags & 2 != 0,
+        legacy: false,
+    })
+}
+
+/// Structured apply result for SQL2 commands (see RES1 above).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SqlResult {
+    pub message: String,
+    pub rows_affected: u64,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<vazi_types::Value>>,
+}
+
+fn encode_result(result: &SqlResult) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(RES1_MAGIC);
+    out.extend_from_slice(&(result.message.len() as u32).to_le_bytes());
+    out.extend_from_slice(result.message.as_bytes());
+    out.extend_from_slice(&result.rows_affected.to_le_bytes());
+    out.extend_from_slice(&(result.columns.len() as u32).to_le_bytes());
+    for column in &result.columns {
+        out.extend_from_slice(&(column.len() as u32).to_le_bytes());
+        out.extend_from_slice(column.as_bytes());
+    }
+    out.extend_from_slice(&(result.rows.len() as u32).to_le_bytes());
+    for row in &result.rows {
+        out.extend_from_slice(&(row.len() as u32).to_le_bytes());
+        for value in row {
+            let encoded = vazi_types::encode_value(value);
+            out.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+            out.extend_from_slice(&encoded);
+        }
+    }
+    out
+}
+
+/// Decode a RES1 result; `None` for legacy text results.
+pub fn decode_result(bytes: &[u8]) -> Option<SqlResult> {
+    let rest = bytes.strip_prefix(RES1_MAGIC)?;
+    let mut r = CmdReader { data: rest, pos: 0 };
+    let message = r.text().ok()?;
+    let rows_affected = r.u64().ok()?;
+    let col_count = r.u32().ok()? as usize;
+    let mut columns = Vec::with_capacity(col_count.min(100_000));
+    for _ in 0..col_count {
+        columns.push(r.text().ok()?);
+    }
+    let row_count = r.u32().ok()? as usize;
+    let mut rows = Vec::with_capacity(row_count.min(100_000));
+    for _ in 0..row_count {
+        let val_count = r.u32().ok()? as usize;
+        let mut row = Vec::with_capacity(val_count.min(100_000));
+        for _ in 0..val_count {
+            row.push(vazi_types::decode_value(r.bytes().ok()?).ok()?);
+        }
+        rows.push(row);
+    }
+    r.done().ok()?;
+    Some(SqlResult {
+        message,
+        rows_affected,
+        columns,
+        rows,
+    })
+}
+
+fn encode_batch_results(frames: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(BRES1_MAGIC);
+    out.extend_from_slice(&(frames.len() as u32).to_le_bytes());
+    for frame in frames {
+        out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        out.extend_from_slice(frame);
+    }
+    out
+}
+
+/// Decode a BRES1 batch result into per-command frames (each RES1
+/// or legacy text); `None` if not a BRES1 frame.
+pub fn decode_batch_results(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let rest = bytes.strip_prefix(BRES1_MAGIC)?;
+    let mut r = CmdReader { data: rest, pos: 0 };
+    let count = r.u32().ok()? as usize;
+    let mut frames = Vec::with_capacity(count.min(100_000));
+    for _ in 0..count {
+        frames.push(r.bytes().ok()?.to_vec());
+    }
+    r.done().ok()?;
+    Some(frames)
+}
+
+/// Encode an apply error with its SQL error code preserved.
+pub fn encode_apply_error(error: &vazi_core::VaziError) -> String {
+    format!(
+        "{APPLY_ERROR_PREFIX}{}:{}",
+        error.code.as_u32(),
+        error.message
+    )
+}
+
+/// Parse an apply error: `(Some(code), message)` when the code
+/// marker is present, `(None, original)` otherwise.
+pub fn parse_apply_error(message: &str) -> (Option<u32>, &str) {
+    if let Some(rest) = message.strip_prefix(APPLY_ERROR_PREFIX) {
+        if let Some((code, text)) = rest.split_once(':') {
+            if let Ok(code) = code.parse::<u32>() {
+                return (Some(code), text);
+            }
+        }
+    }
+    (None, message)
+}
+
+/// How to reopen the database after a snapshot restore swaps the
+/// directory: logical name, at-rest encryption and record cap must
+/// match the original open, or the restored handle silently
+/// changes identity/limits. Defaults: the opened database's name,
+/// no explicit encryption (env-derived, as `VaziDb::open`), and
+/// the default record cap. The server integration sets all three
+/// from its config.
+#[derive(Clone, Default)]
+pub struct ReopenConfig {
+    pub database_name: Option<String>,
+    pub encryption: Option<vazi_sql::EncryptionKey>,
+    pub max_record_bytes: Option<usize>,
+}
+
 pub struct SqlApplier {
     db: Mutex<Arc<VaziDb>>,
     session: Mutex<Session>,
+    reopen: ReopenConfig,
 }
 
 impl SqlApplier {
     pub fn new(db: Arc<VaziDb>) -> Result<Self, String> {
+        Self::with_reopen_config(db, ReopenConfig::default())
+    }
+
+    pub fn with_reopen_config(db: Arc<VaziDb>, reopen: ReopenConfig) -> Result<Self, String> {
         let mut session = db.session();
         session
             .execute(
@@ -141,6 +449,7 @@ impl SqlApplier {
         Ok(SqlApplier {
             db: Mutex::new(db),
             session: Mutex::new(session),
+            reopen,
         })
     }
 
@@ -156,6 +465,20 @@ impl SqlApplier {
         self.db.lock().unwrap().clone()
     }
 
+    fn reopen_db(&self, dir: &Path) -> Result<Arc<VaziDb>, String> {
+        let name = self
+            .reopen
+            .database_name
+            .clone()
+            .unwrap_or_else(|| self.db().database_name().to_string());
+        let max_record_bytes = self
+            .reopen
+            .max_record_bytes
+            .unwrap_or(vazi_core::DEFAULT_MAX_RECORD_BYTES);
+        VaziDb::open_named_with_config(dir, &name, self.reopen.encryption.clone(), max_record_bytes)
+            .map_err(|e| e.message.clone())
+    }
+
     fn watermark(session: &mut Session) -> Result<u64, String> {
         let result = session
             .execute(
@@ -168,12 +491,49 @@ impl SqlApplier {
             other => Err(format!("corrupt consensus watermark: {other:?}")),
         }
     }
-}
 
-impl Applier for SqlApplier {
-    fn apply(&mut self, index: LogIndex, command: &[u8]) -> Result<Vec<u8>, String> {
-        let sql = std::str::from_utf8(command)
-            .map_err(|_| "replicated command is not UTF-8 SQL".to_string())?;
+    /// Execute one decoded command inside the caller's transaction,
+    /// with the actor identity set for grant enforcement (legacy
+    /// commands: embedded session, unrestricted). The caller
+    /// switches identity to the consensus admin for the watermark
+    /// update so a restricted actor needs no grant on the reserved
+    /// watermark table.
+    fn execute_command(
+        session: &mut Session,
+        command: &SqlCommand,
+    ) -> Result<vazi_sql::QueryResult, vazi_core::VaziError> {
+        validate_write(&command.sql).map_err(vazi_core::VaziError::invalid)?;
+        if let Some(actor) = &command.actor {
+            session.set_identity(actor, command.actor_is_admin);
+        }
+        session.execute(&command.sql, &command.params)
+    }
+
+    fn result_frame(command: &SqlCommand, result: &vazi_sql::QueryResult) -> Vec<u8> {
+        if command.legacy {
+            format!("{} rows_affected={}", result.message, result.rows_affected).into_bytes()
+        } else {
+            encode_result(&SqlResult {
+                message: result.message.clone(),
+                rows_affected: result.rows_affected,
+                columns: result.columns.clone(),
+                rows: result.rows.clone(),
+            })
+        }
+    }
+
+    /// Shared apply path for single commands and atomic batches:
+    /// all commands plus the watermark advance in ONE local
+    /// transaction. Any failure rolls everything back and advances
+    /// the watermark past the entry in its own transaction (the
+    /// entry is committed in the log; it must fail identically on
+    /// every node and never wedge replay).
+    fn apply_commands(
+        &mut self,
+        index: LogIndex,
+        commands: &[SqlCommand],
+        batch: bool,
+    ) -> Result<Vec<u8>, String> {
         let mut session = self.session.lock().unwrap();
         // Re-pin to the schema head: replicated DDL advances the
         // active revision, and this session must resolve against it.
@@ -181,19 +541,25 @@ impl Applier for SqlApplier {
         if Self::watermark(&mut session)? >= index {
             return Ok(b"already applied".to_vec());
         }
-        // Validate on every node: a bad entry committed by a buggy or
-        // malicious leader must fail identically everywhere and still
-        // advance the watermark so the log does not wedge.
-        let validation = validate_write(sql);
         session
             .execute("BEGIN", &[])
             .map_err(|e| e.message.clone())?;
-        let outcome = match validation {
-            Ok(()) => session.execute(sql, &[]),
-            Err(message) => Err(vazi_core::VaziError::invalid(message)),
-        };
+        let mut frames: Vec<Vec<u8>> = Vec::with_capacity(commands.len());
+        let mut outcome: Result<(), vazi_core::VaziError> = Ok(());
+        for command in commands {
+            match Self::execute_command(&mut session, command) {
+                Ok(result) => frames.push(Self::result_frame(command, &result)),
+                Err(e) => {
+                    outcome = Err(e);
+                    break;
+                }
+            }
+        }
         match outcome {
-            Ok(result) => {
+            Ok(()) => {
+                // Watermark update as the consensus admin identity:
+                // the actor's grants must not gate bookkeeping.
+                session.set_identity("vazi-consensus", true);
                 let update = session.execute(
                     &format!("UPDATE {WATERMARK_TABLE} SET applied_index = {index} WHERE id = 1"),
                     &[],
@@ -203,10 +569,13 @@ impl Applier for SqlApplier {
                         session
                             .execute("COMMIT", &[])
                             .map_err(|e| e.message.clone())?;
-                        Ok(
-                            format!("{} rows_affected={}", result.message, result.rows_affected)
-                                .into_bytes(),
-                        )
+                        if batch && commands.iter().any(|c| !c.legacy) {
+                            Ok(encode_batch_results(&frames))
+                        } else if batch {
+                            Ok(frames.join(&b"\n"[..]))
+                        } else {
+                            Ok(frames.into_iter().next().unwrap_or_default())
+                        }
                     }
                     Err(e) => {
                         let _ = session.execute("ROLLBACK", &[]);
@@ -217,8 +586,8 @@ impl Applier for SqlApplier {
             Err(e) => {
                 let _ = session.execute("ROLLBACK", &[]);
                 // Advance the watermark past the failed entry in its
-                // own transaction: the entry is committed in the log
-                // and must not be retried forever.
+                // own transaction.
+                *session = self.db().session();
                 session
                     .execute("BEGIN", &[])
                     .map_err(|e2| e2.message.clone())?;
@@ -233,93 +602,28 @@ impl Applier for SqlApplier {
                 session
                     .execute("COMMIT", &[])
                     .map_err(|e2| e2.message.clone())?;
-                Err(e.message.clone())
+                Err(encode_apply_error(&e))
             }
         }
     }
+}
 
-    /// Atomic batch: every statement validated, then all statements
-    /// plus the watermark advance in ONE local transaction. Any
-    /// failure rolls the whole batch back (no partial effects on
-    /// any node) and advances the watermark past the entry so the
-    /// log does not wedge.
+impl Applier for SqlApplier {
+    fn apply(&mut self, index: LogIndex, command: &[u8]) -> Result<Vec<u8>, String> {
+        let command = decode_command(command)?;
+        self.apply_commands(index, &[command], false)
+    }
+
+    /// Atomic batch: every statement validated and executed with
+    /// its parameters/actor, plus the watermark advance, in ONE
+    /// local transaction. Any failure rolls the whole batch back
+    /// (no partial effects on any node).
     fn apply_batch(&mut self, index: LogIndex, commands: &[Vec<u8>]) -> Result<Vec<u8>, String> {
-        let mut statements: Vec<String> = Vec::with_capacity(commands.len());
-        for command in commands {
-            statements.push(
-                std::str::from_utf8(command)
-                    .map_err(|_| "replicated command is not UTF-8 SQL".to_string())?
-                    .to_string(),
-            );
-        }
-        let mut session = self.session.lock().unwrap();
-        *session = self.db().session();
-        if Self::watermark(&mut session)? >= index {
-            return Ok(b"already applied".to_vec());
-        }
-        let validation = statements
+        let decoded: Vec<SqlCommand> = commands
             .iter()
-            .map(|sql| validate_write(sql))
-            .collect::<Result<Vec<()>, String>>();
-        session
-            .execute("BEGIN", &[])
-            .map_err(|e| e.message.clone())?;
-        let outcome: Result<Vec<String>, String> = match validation {
-            Err(message) => Err(message),
-            Ok(_) => {
-                let mut messages = Vec::new();
-                let mut result = Ok(());
-                for sql in &statements {
-                    match session.execute(sql, &[]) {
-                        Ok(r) => messages
-                            .push(format!("{} rows_affected={}", r.message, r.rows_affected)),
-                        Err(e) => {
-                            result = Err(e.message.clone());
-                            break;
-                        }
-                    }
-                }
-                result.map(|()| messages)
-            }
-        };
-        match outcome {
-            Ok(messages) => {
-                let update = session.execute(
-                    &format!("UPDATE {WATERMARK_TABLE} SET applied_index = {index} WHERE id = 1"),
-                    &[],
-                );
-                match update {
-                    Ok(_) => {
-                        session
-                            .execute("COMMIT", &[])
-                            .map_err(|e| e.message.clone())?;
-                        Ok(messages.join("\n").into_bytes())
-                    }
-                    Err(e) => {
-                        let _ = session.execute("ROLLBACK", &[]);
-                        Err(format!("watermark update failed: {}", e.message))
-                    }
-                }
-            }
-            Err(message) => {
-                let _ = session.execute("ROLLBACK", &[]);
-                session
-                    .execute("BEGIN", &[])
-                    .map_err(|e| e.message.clone())?;
-                session
-                    .execute(
-                        &format!(
-                            "UPDATE {WATERMARK_TABLE} SET applied_index = {index} WHERE id = 1"
-                        ),
-                        &[],
-                    )
-                    .map_err(|e| e.message.clone())?;
-                session
-                    .execute("COMMIT", &[])
-                    .map_err(|e| e.message.clone())?;
-                Err(message)
-            }
-        }
+            .map(|command| decode_command(command))
+            .collect::<Result<_, _>>()?;
+        self.apply_commands(index, &decoded, true)
     }
 
     fn applied_index(&mut self) -> Option<LogIndex> {
@@ -349,10 +653,11 @@ impl Applier for SqlApplier {
 
     /// Replace the database with the snapshot archive: unpack
     /// beside the live directory, verify it opens and carries a
-    /// watermark, swap directories, reopen, and pin the watermark
-    /// to `index` (snapshot may cover leader no-op entries past
-    /// the watermark). The superseded directory is kept as the
-    /// single newest `<db>.pre-snapshot-*` sibling.
+    /// watermark, swap directories, reopen (with the configured
+    /// name/encryption/record cap), and pin the watermark to
+    /// `index` (snapshot may cover leader no-op entries past the
+    /// watermark). The superseded directory is kept as the single
+    /// newest `<db>.pre-snapshot-*` sibling.
     fn restore(&mut self, payload: &[u8], index: LogIndex) -> Result<(), String> {
         let current = self.db();
         let db_dir = current.dir().to_path_buf();
@@ -373,7 +678,7 @@ impl Applier for SqlApplier {
             std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
             unarchive_dir(payload, &staging)?;
             // Verify before swapping anything live.
-            let probe = VaziDb::open(&staging).map_err(|e| e.message.clone())?;
+            let probe = self.reopen_db(&staging)?;
             let mut session = probe.session();
             let has_watermark = session
                 .execute(
@@ -413,7 +718,7 @@ impl Applier for SqlApplier {
             let _ = std::fs::rename(&backup, &db_dir);
             return Err(format!("install snapshot database: {e}"));
         }
-        let reopened = match VaziDb::open(&db_dir) {
+        let reopened = match self.reopen_db(&db_dir) {
             Ok(db) => db,
             Err(e) => {
                 // Put the superseded directory back and reopen it
@@ -422,10 +727,10 @@ impl Applier for SqlApplier {
                 let failed = parent.join(format!("{base_name}.snapshot-failed-{stamp}"));
                 let _ = std::fs::rename(&db_dir, &failed);
                 let _ = std::fs::rename(&backup, &db_dir);
-                if let Ok(db) = VaziDb::open(&db_dir) {
+                if let Ok(db) = self.reopen_db(&db_dir) {
                     *self.db.lock().unwrap() = db;
                 }
-                return Err(format!("reopen restored database: {}", e.message));
+                return Err(format!("reopen restored database: {e}"));
             }
         };
         // Ensure watermark table exists and pin it to the snapshot
@@ -473,19 +778,32 @@ impl Applier for SqlApplier {
     }
 
     fn read(&mut self, command: &[u8]) -> Result<Vec<u8>, String> {
-        let sql = std::str::from_utf8(command)
-            .map_err(|_| "read command is not UTF-8 SQL".to_string())?;
-        validate_read(sql)?;
+        let command = decode_command(command)?;
+        validate_read(&command.sql)?;
         let mut session = self.session.lock().unwrap();
         *session = self.db().session();
-        let result = session.execute(sql, &[]).map_err(|e| e.message.clone())?;
-        let mut out = result.columns.join("\t");
-        out.push('\n');
-        for row in &result.rows {
-            out.push_str(&row.iter().map(format_value).collect::<Vec<_>>().join("\t"));
-            out.push('\n');
+        if let Some(actor) = &command.actor {
+            session.set_identity(actor, command.actor_is_admin);
         }
-        Ok(out.into_bytes())
+        let result = session
+            .execute(&command.sql, &command.params)
+            .map_err(|e| encode_apply_error(&e))?;
+        if command.legacy {
+            let mut out = result.columns.join("\t");
+            out.push('\n');
+            for row in &result.rows {
+                out.push_str(&row.iter().map(format_value).collect::<Vec<_>>().join("\t"));
+                out.push('\n');
+            }
+            Ok(out.into_bytes())
+        } else {
+            Ok(encode_result(&SqlResult {
+                message: result.message,
+                rows_affected: result.rows_affected,
+                columns: result.columns,
+                rows: result.rows,
+            }))
+        }
     }
 }
 
@@ -599,5 +917,78 @@ fn prune_pre_snapshot_dirs(parent: &Path, base_name: &str, keep: &Path) {
                 let _ = std::fs::remove_dir_all(entry.path());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod command_encoding_tests {
+    use super::*;
+    use vazi_types::Value;
+
+    #[test]
+    fn sql2_round_trip_params_and_actor() {
+        let params = vec![
+            Value::Int64(-42),
+            Value::Text("x'); DROP TABLE t; --".to_string()),
+            Value::Binary(vec![0, 1, 2, 255]),
+            Value::Bool(true),
+            Value::Null,
+            Value::Float64(1.5),
+            Value::Array(vec![Value::Int64(1), Value::Text("a".to_string())]),
+        ];
+        let encoded = encode_command(
+            "INSERT INTO t VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            &params,
+            Some(("alice", false)),
+        );
+        let decoded = decode_command(&encoded).unwrap();
+        assert!(!decoded.legacy);
+        assert_eq!(decoded.actor.as_deref(), Some("alice"));
+        assert!(!decoded.actor_is_admin);
+        assert_eq!(decoded.params, params);
+        // The hostile text stayed a parameter, never SQL text.
+        assert!(!decoded.sql.contains("DROP"));
+    }
+
+    #[test]
+    fn legacy_plain_sql_still_decodes() {
+        let decoded = decode_command(b"INSERT INTO t VALUES (1)").unwrap();
+        assert!(decoded.legacy);
+        assert!(decoded.params.is_empty());
+        assert!(decoded.actor.is_none());
+    }
+
+    #[test]
+    fn result_and_batch_round_trip() {
+        let result = SqlResult {
+            message: "INSERT".to_string(),
+            rows_affected: 1,
+            columns: vec!["id".to_string()],
+            rows: vec![vec![Value::Int64(7)]],
+        };
+        let frame = encode_result(&result);
+        assert_eq!(decode_result(&frame), Some(result));
+        assert_eq!(decode_result(b"INSERT rows_affected=1"), None);
+        let batch = encode_batch_results(&[frame.clone(), b"legacy".to_vec()]);
+        assert_eq!(
+            decode_batch_results(&batch),
+            Some(vec![frame, b"legacy".to_vec()])
+        );
+    }
+
+    #[test]
+    fn apply_error_code_round_trip() {
+        let error = vazi_core::VaziError::new(vazi_core::ErrorCode::DuplicateKey, "dup");
+        let encoded = encode_apply_error(&error);
+        let (code, message) = parse_apply_error(&encoded);
+        assert_eq!(code, Some(4001));
+        assert_eq!(message, "dup");
+        assert_eq!(parse_apply_error("plain"), (None, "plain"));
+    }
+
+    #[test]
+    fn truncated_sql2_is_rejected() {
+        let encoded = encode_command("INSERT INTO t VALUES ($1)", &[Value::Int64(1)], None);
+        assert!(decode_command(&encoded[..encoded.len() - 2]).is_err());
     }
 }

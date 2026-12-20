@@ -2,6 +2,29 @@
 
 ## Unreleased (NOT PUBLISHED to any registry)
 
+Advanced Engineering Evolution wave (2026-12-20): Raft consensus wired
+into `vazi-server` as an opt-in mode — VZP/HTTP/PG-wire writes route
+through Raft, follower forwarding, quorum-barrier reads, explicit
+transactions as atomic batches, actor/grant enforcement at proposal
+and apply, leader failover/minority/snapshot-rejoin/multi-process
+tests; streaming blob API with chunked upload/download sessions,
+bounded memory, CRC-32, range/chunk reads and Rust/TypeScript/Python
+streaming SDKs (128 MiB heavy round-trip proven); `VECTOR(n)` exact
+search + persisted vector-index metadata, graph traversal, time-series
+bucketing/downsampling, document operations, row-level security, SQL
+schemas/namespaces/search_path, SQL functions/procedures, parsed-statement-cache/
+stats visibility; deterministic adaptive advisor (index/shard-key/tier
+recommendations, EN/AR, advisory only); Privacy Twin composition
+accounting (basic/advanced/zCDP-style accounting only — still NOT
+formal differential privacy); matched SQLite benchmark, 30 s concurrent
+soak, and 26-case fault-injection expansion rerun on release binaries
+from this tree (PostgreSQL/MySQL/TiDB/Cassandra/ClickHouse unavailable
+on the VM, no numbers claimed). Tests after integration: 353 Rust,
+21 TypeScript SDK, 20 Python SDK, clippy clean, heavy 128 MiB blob
+test passed. Still external: registry accounts/publishing, official
+trademark clearance, real multi-device/multi-region deployment proof,
+and a fresh CI run for this wave after upload/push.
+
 Feature sweep (2026-12-20): missing database features implemented and
 tested — PostgreSQL wire extended protocol (Parse/Bind/Describe/
 Execute/Close, binary params/results, portal suspension), COPY

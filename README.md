@@ -23,8 +23,12 @@ cryptography/TLS (Argon2id, ChaCha20-Poly1305, rustls — see SECURITY.md).
 > driver, ADO.NET provider, GraphQL relations/subscriptions/persisted
 > queries, window frames, statement triggers, daily-SQL completeness,
 > mTLS, key rotation, continuous WAL archiving, data-dir lock, lease
-> persistence, Raft snapshots/auth/membership) are implemented and
-> tested (309 Rust + 16 TypeScript SDK + 14 Python SDK + 21 TypeScript
+> persistence, Raft snapshots/auth/membership), and the Advanced
+> Engineering Evolution wave (Raft wired into `vazi-server` writes,
+> streaming blobs, VECTOR/graph/time-series/document operations,
+> row-level security, SQL schemas, SQL functions/procedures, adaptive
+> advisor, benchmark/soak/fault harnesses) are implemented and tested
+> (353 Rust + 21 TypeScript SDK + 20 Python SDK + 21 TypeScript
 > integration + 7 Prisma-adapter tests + 143-check ODBC harness,
 > plus a 10-check real-browser test and the 17-check demo-game
 > end-to-end verification).
@@ -103,8 +107,10 @@ an isolated copy before they touch real data.
 
 **Not yet:** multi-region automatic HA, very large analytical
 workloads, or production use that needs registry-published packages —
-v0.1.0 is pre-production and not published; replication is manual
-failover and consensus is fixed-membership (limits stated plainly in
+v0.1.0 is pre-production and not published; WAL replication is manual
+failover, while opt-in Raft consensus mode is tested on local nodes
+but not yet proven across real multi-device/multi-region deployments
+(limits stated plainly in
 [Honest status & limits](#honest-status--limits)). Each developer runs
 their own instance and data; on a shared server, users/roles/grants
 isolate applications from each other.
@@ -249,7 +255,10 @@ The strongest features in 30 seconds — Compatibility Fabric, Verified Evolutio
 - **Media storage**: images/audio/video directly in `BINARY` columns —
   a single 128 MiB value round-trips out of the box (records 256 MiB
   by default, configurable to 1 GiB; overflow-page chains, WAL-replay
-  proven; values are RAM-materialised, honest limits in
+  proven), plus **streaming blobs**: chunked upload/download sessions
+  over HTTP with bounded per-request memory, CRC-32 verification,
+  range/chunk reads, and Rust/TypeScript/Python streaming SDK APIs
+  (128 MiB heavy round-trip proven; honest limits in
   [docs/MEDIA_STORAGE.md](docs/MEDIA_STORAGE.md))
 - MVCC transactions: READ COMMITTED / REPEATABLE READ / SERIALIZABLE
   (SSI-lite read-set validation — exact guarantee in
@@ -328,11 +337,26 @@ The strongest features in 30 seconds — Compatibility Fabric, Verified Evolutio
   operations across Fabric + Gate + Twin (CLI + REST status)
 - **Parallel query execution** for scans/aggregations (results identical
   to serial, measured 1.4–2.8× on 200k rows / 4 CPUs) and **Raft-style
-  consensus HA** (3-process tested leader election + log replication,
-  fixed membership — limits stated in docs/CONSENSUS_HA.md)
+  consensus HA wired into `vazi-server`**: opt-in mode routes VZP, HTTP
+  and PG-wire writes through Raft, followers forward to the leader,
+  explicit transactions commit as atomic batches, reads use a
+  quorum-confirmed barrier, and leader kill/failover, minority
+  rejection, snapshot rejoin and multi-process restart are tested
+  (limits stated in docs/CONSENSUS_HA.md)
+- **Advanced multi-model/security SQL**: `VECTOR(n)` with exact
+  cosine/L2/inner-product search and persisted vector-index metadata,
+  graph traversal over edge tables, time-series bucketing/downsampling,
+  document/JSON operations, row-level security policies, SQL
+  schemas/namespaces with `search_path`, and SQL-bodied
+  functions/procedures — all in the same storage/transaction/catalog
+  system, with old catalogs still readable
+- **Adaptive intelligence without mandatory external AI**: deterministic
+  workload advisor recommends indexes, shard keys and hot/warm/cold
+  tiers with EN/AR reasons; recommendations are advisory only and are
+  never applied silently
 - Release engineering: full CI for all 10 SDKs + JDBC/ODBC + Docker
-  ([docs/CI.md](docs/CI.md), first run on the repo), production
-  Dockerfile/compose (first CI Docker build failed; toolchain fix applied, rerun pending), publishing metadata +
+  ([docs/CI.md](docs/CI.md); run #3 passed all 16 jobs), production
+  Dockerfile/compose, publishing metadata +
   checklist ([packaging/PUBLISHING.md](packaging/PUBLISHING.md)),
   Prisma runtime adapter (tested vs real server; real-Prisma check in CI)
 
@@ -621,22 +645,31 @@ including the §27 cross-version read/write through two pinned connections.
 | Rust (`sdk/rust`) | ✅ implemented + tested |
 | TypeScript (`sdk/typescript`) | ✅ implemented + tested |
 | Python (`sdk/python`, incl. DB-API 2.0) | ✅ implemented + tested |
-| Go (`sdk/go`), Java (`sdk/java`), .NET (`sdk/dotnet`) | ✅ compiled and tested green in the first GitHub CI run (2026-12-20) |
-| Kotlin (`sdk/kotlin`) | 🟡 compile-verified locally after fixes (SDK, tests and example; tests 2/2); full Gradle CI rerun pending |
-| PHP (`sdk/php`), Swift (`sdk/swift`), Dart (`sdk/dart`) | 🟡 fixes applied after first CI failures; next CI run pending — not yet green |
-| JDBC driver (`drivers/jdbc`) | 🟡 compile-verified locally after fixes with Temurin JDK 17 + Maven (`mvn verify`, tests 2/2); CI rerun pending |
-| ODBC driver (`drivers/odbc`) | ✅ real VZP/1 C driver, 143-check direct-API harness green vs live server; 🟡 unixODBC driver-manager load untested locally (CI compiles vs real headers) |
-| ADO.NET provider (`sdk/dotnet/Vazi/AdoNet`) | 🟡 implemented (DbConnection/Command/Reader/Transaction/Factory); compile/test proof pending CI rerun — no dotnet toolchain locally |
+| Go (`sdk/go`), Java (`sdk/java`), .NET (`sdk/dotnet`) | ✅ compiled and tested green in GitHub CI run #3 (2026-12-20) |
+| Kotlin (`sdk/kotlin`) | ✅ green in GitHub CI run #3 (2026-12-20) |
+| PHP (`sdk/php`), Swift (`sdk/swift`), Dart (`sdk/dart`) | ✅ green in GitHub CI run #3 (2026-12-20) |
+| JDBC driver (`drivers/jdbc`) | ✅ green in GitHub CI run #3 (2026-12-20) |
+| ODBC driver (`drivers/odbc`) | ✅ real VZP/1 C driver, 143-check direct-API harness green vs live server, and green in GitHub CI run #3 |
+| ADO.NET provider (`sdk/dotnet/Vazi/AdoNet`) | ✅ implemented and green in GitHub CI run #3 |
 | VS Code extension (`tools/vscode-vazi`) | 🟡 manifest/grammar validated, activation tested vs mock, `vsce package` OK; not loaded in a real VS Code host |
-| Docker image / compose | 🟡 first CI build failed; build-stage C toolchain fix applied; successful image build/smoke test pending CI rerun |
-| CI (`.github/workflows/ci.yml`) | 🟡 first run completed 2026-12-20 with mixed results (see docs/CI.md); fixes applied, rerun pending — no all-green claim yet |
+| Docker image / compose | ✅ Docker job green in GitHub CI run #3 |
+| CI (`.github/workflows/ci.yml`) | ✅ run #3 passed all 16 jobs in 2m55s on 2026-12-20 (see docs/CI.md) |
 
 ## Measured benchmarks
 
-Measured on the **build VM** (shared machine, cheap fsync, single run,
-100k rows) — order-of-magnitude figures, **not** competitive claims. No
-comparison against other databases was run. Full environment and method:
-[benchmarks/RESULTS.md](benchmarks/RESULTS.md).
+Measured on the **shared build VM** — order-of-magnitude figures,
+**not** competitive claims. A matched SQLite comparison, concurrent
+soak, and fault-injection expansion were rerun after the Advanced
+Evolution integration with release binaries built from this tree:
+SQLite was faster on every matched workload in that setup (embedded
+SQLite vs Vazi server over loopback; asymmetry and full numbers in
+[benchmarks/COMPARE_RESULTS.md](benchmarks/COMPARE_RESULTS.md)).
+PostgreSQL/MySQL/TiDB/Cassandra/ClickHouse were not installed on the
+VM, so no numbers are claimed for them. Methodology:
+[docs/BENCHMARKING.md](docs/BENCHMARKING.md); soak:
+[benchmarks/SOAK_RESULTS.md](benchmarks/SOAK_RESULTS.md); faults:
+[benchmarks/FAULT_RESULTS.md](benchmarks/FAULT_RESULTS.md). Earlier
+single-engine figures: [benchmarks/RESULTS.md](benchmarks/RESULTS.md).
 
 | Metric | Measured (build VM) |
 |---|---|
@@ -676,22 +709,29 @@ unencrypted operation remain the defaults — see
 
 What is **not** there yet, claimed nowhere:
 
-- Replication is WAL-shipping standby + manual failover, plus Raft
-  consensus (snapshots/compaction, AEAD-authenticated wire, single-server
-  membership changes, atomic batches) — still not wired into
-  vazi-server write paths; no automatic failover/fencing for the
-  WAL-shipping standby
+- WAL-shipping standby remains manual-failover with no automatic
+  fencing. Opt-in Raft consensus mode is wired into `vazi-server`
+  write paths and tested with local in-process and multi-process
+  nodes, but real multi-device/multi-region deployment, long-duration
+  partition testing, and production operations proof remain external.
+  Streaming blob files are node-local: they are not replicated by
+  consensus, not in hot backups, and blob mutations are refused in
+  consensus mode rather than allowed to diverge
 - Transactional DDL has no DDL isolation (other sessions can see
   uncommitted catalog changes); see FEATURE_STATUS
-- One database per server process, no SQL schemas/namespaces yet;
-  no stored procedures/functions or row-level security policies yet
+- One logical database per server process/cluster. SQL
+  schemas/namespaces, row-level security, and SQL functions/procedures
+  are implemented with documented limits; distributed transactions
+  across independent databases/clusters and automatic sharding/
+  rebalancing across real machines are not claimed
 - PostgreSQL wire is a documented subset (docs/PG_COMPATIBILITY.md):
   extended protocol/COPY/LISTEN-NOTIFY/catalog subset implemented;
   md5/SCRAM auth impossible against Argon2id, catalog joins and
   psql \d unsupported
-- SDK status is mixed after the first CI run: Go/Java/.NET green in CI;
-  Kotlin/JDBC compile-verified locally after fixes; PHP/Swift/Dart and
-  Docker fixes are awaiting the next CI run (see the SDK table above)
+- GitHub CI run #3 passed all 16 jobs, but registry publishing still
+  needs Ibrahim's accounts and package-name checks; the Advanced
+  Evolution changes in this tree still need their own CI run after
+  upload/push
 - **v0.1.0 is NOT PUBLISHED** to any registry; publishing configs are ready
   in [packaging/PUBLISHING.md](packaging/PUBLISHING.md)
 
@@ -714,6 +754,8 @@ What is **not** there yet, claimed nowhere:
 | [docs/SCHEMA_EVOLUTION.md](docs/SCHEMA_EVOLUTION.md) | Revisions, stable identity, transforms, rename walkthrough |
 | [docs/MIGRATION_EXAMPLES.md](docs/MIGRATION_EXAMPLES.md) | Migration manifests and lifecycle walkthroughs |
 | [docs/EVOLUTION_FABRIC.md](docs/EVOLUTION_FABRIC.md) | Compatibility Fabric, Verified Evolution Gate, Privacy Data Twin, Coordinator |
+| [docs/ADVANCED_EVOLUTION_SPEC.md](docs/ADVANCED_EVOLUTION_SPEC.md) | Advanced Engineering Evolution specification and honest phase status |
+| [docs/BENCHMARKING.md](docs/BENCHMARKING.md) | Benchmark methodology, comparator availability, soak/fault proof |
 | [docs/SQL_REFERENCE.md](docs/SQL_REFERENCE.md) | SQL surface, semantic types, search/geo/TTL, honest limits |
 | [docs/MEDIA_STORAGE.md](docs/MEDIA_STORAGE.md) | Images/audio/video in the database (128 MiB values) |
 | [docs/SECURITY_GUIDE.md](docs/SECURITY_GUIDE.md) | Practical hardening: users, grants, TLS, encryption, audit |

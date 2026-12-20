@@ -524,6 +524,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-pki-types",
+ "vazi-consensus",
  "vazi-core",
  "vazi-crypto",
  "vazi-evolution",

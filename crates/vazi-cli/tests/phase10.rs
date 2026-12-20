@@ -199,8 +199,11 @@ fn init_examples_run_against_live_server() {
     let dir = temp_dir("init-live");
     let data_dir = dir.join("data");
     let port = free_port();
-    let http_port = free_port();
-    let child = Command::new(vazi_bin())
+    let mut http_port = free_port();
+    while http_port == port {
+        http_port = free_port();
+    }
+    let mut child = Command::new(vazi_bin())
         .args([
             "server",
             "start",
@@ -216,10 +219,12 @@ fn init_examples_run_against_live_server() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let _server = ServerGuard(child);
     // Wait for the port.
     let mut up = false;
-    for _ in 0..50 {
+    for _ in 0..100 {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("server exited during startup with {status}");
+        }
         if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
             up = true;
             break;
@@ -227,6 +232,7 @@ fn init_examples_run_against_live_server() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     assert!(up, "server did not come up on {port}");
+    let _server = ServerGuard(child);
 
     let sdk_root = repo_root().join("sdk");
     for language in ["typescript", "python"] {

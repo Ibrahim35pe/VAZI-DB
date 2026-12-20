@@ -1,0 +1,216 @@
+{
+  "meta": {
+    "date_utc": "2026-12-20T13:29:56.670658+00:00",
+    "host": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+    "cpu": "AMD EPYC 9D25 126-Core Processor",
+    "cores_visible": 4,
+    "mem_total": "8189768 kB",
+    "load_avg": [
+      3.55810546875,
+      2.248046875,
+      1.90673828125
+    ],
+    "python": "3.12.3",
+    "sqlite_version": "3.45.1",
+    "vazi_server_bin": "/home/hatch/workspace/evora-db/target/release/vazi-server (11630768 bytes, mtime 2026-12-20T13:29:44.334051+00:00)",
+    "git_rev": "2e975a6",
+    "workdir": "/home/hatch/workspace/evora-db/target/compare-bench",
+    "workdir_fs": "btrfs",
+    "comparators_on_path": {
+      "PostgreSQL": null,
+      "MySQL/MariaDB": null,
+      "TiDB": null,
+      "Cassandra": null,
+      "ClickHouse": null,
+      "SQLite": "sqlite3"
+    },
+    "sqlite_pragmas": {
+      "journal_mode": "wal",
+      "synchronous": 2,
+      "page_size": 4096,
+      "cache_size": -2000,
+      "temp_store": 0
+    }
+  },
+  "args": {
+    "rows": 20000,
+    "repeats": 3,
+    "point_ops": 2000,
+    "update_ops": 500,
+    "txn_ops": 300,
+    "insert_rows": 5000,
+    "workdir": "/home/hatch/workspace/evora-db/target/compare-bench",
+    "json": "benchmarks/compare_results.json",
+    "keep": false
+  },
+  "load_seconds": {
+    "sqlite": 0.4195944589996543,
+    "vazi": 3.681592152000121
+  },
+  "disk_bytes_after": {
+    "sqlite": 5316112,
+    "vazi": 33944188
+  },
+  "results": {
+    "insert_batch": {
+      "sqlite": {
+        "ops_per_s_median": 79123.4614322677,
+        "ops_per_s_min": 38724.13606247267,
+        "ops_per_s_max": 79527.04819082467,
+        "repeats": 3,
+        "p50_us": null,
+        "p95_us": null,
+        "latency_n": 0
+      },
+      "vazi": {
+        "ops_per_s_median": 5539.830365430628,
+        "ops_per_s_min": 3912.584382412974,
+        "ops_per_s_max": 5746.692495444307,
+        "repeats": 3,
+        "p50_us": null,
+        "p95_us": null,
+        "latency_n": 0
+      }
+    },
+    "index_build": {
+      "sqlite": {
+        "ops_per_s_median": 40.564609058412344,
+        "ops_per_s_min": 22.137441723661283,
+        "ops_per_s_max": 66.86636082337552,
+        "repeats": 3,
+        "p50_us": null,
+        "p95_us": null,
+        "latency_n": 0
+      },
+      "vazi": {
+        "ops_per_s_median": 17.397999400523133,
+        "ops_per_s_min": 13.034267624031228,
+        "ops_per_s_max": 19.400962683410956,
+        "repeats": 3,
+        "p50_us": null,
+        "p95_us": null,
+        "latency_n": 0
+      }
+    },
+    "point_read": {
+      "sqlite": {
+        "ops_per_s_median": 226429.53457375208,
+        "ops_per_s_min": 224328.79423313023,
+        "ops_per_s_max": 242676.83223214315,
+        "repeats": 3,
+        "p50_us": 4.005999926448567,
+        "p95_us": 4.997999894840177,
+        "latency_n": 6000
+      },
+      "vazi": {
+        "ops_per_s_median": 14314.141352465746,
+        "ops_per_s_min": 13518.97709848256,
+        "ops_per_s_max": 14325.334579810435,
+        "repeats": 3,
+        "p50_us": 65.66899992321851,
+        "p95_us": 97.4770000539138,
+        "latency_n": 6000
+      }
+    },
+    "range_scan": {
+      "sqlite": {
+        "ops_per_s_median": 1940.4941015658137,
+        "ops_per_s_min": 1371.2633302651727,
+        "ops_per_s_max": 2270.607007421115,
+        "repeats": 3,
+        "p50_us": 456.5150002235896,
+        "p95_us": 889.5159999156022,
+        "latency_n": 90
+      },
+      "vazi": {
+        "ops_per_s_median": 34.62599390006309,
+        "ops_per_s_min": 33.89436181086168,
+        "ops_per_s_max": 35.23633614958732,
+        "repeats": 3,
+        "p50_us": 22689.083999921422,
+        "p95_us": 60282.30399988388,
+        "latency_n": 90
+      }
+    },
+    "aggregation": {
+      "sqlite": {
+        "ops_per_s_median": 202.5835247311148,
+        "ops_per_s_min": 201.88847420969222,
+        "ops_per_s_max": 209.18402666299906,
+        "repeats": 3,
+        "p50_us": 4839.885999899707,
+        "p95_us": 5226.837000009255,
+        "latency_n": 90
+      },
+      "vazi": {
+        "ops_per_s_median": 35.152621892399736,
+        "ops_per_s_min": 35.12027201137857,
+        "ops_per_s_max": 36.33334624378444,
+        "repeats": 3,
+        "p50_us": 19094.66799997972,
+        "p95_us": 55206.202999670495,
+        "latency_n": 90
+      }
+    },
+    "join_agg": {
+      "sqlite": {
+        "ops_per_s_median": 143.91853243937973,
+        "ops_per_s_min": 123.8209250435926,
+        "ops_per_s_max": 145.32666433154847,
+        "repeats": 3,
+        "p50_us": 6883.8049996884365,
+        "p95_us": 10971.3520000696,
+        "latency_n": 90
+      },
+      "vazi": {
+        "ops_per_s_median": 10.134816761508441,
+        "ops_per_s_min": 9.97736958307165,
+        "ops_per_s_max": 10.332461785016715,
+        "repeats": 3,
+        "p50_us": 96769.2829999578,
+        "p95_us": 118561.29000034343,
+        "latency_n": 90
+      }
+    },
+    "update_point": {
+      "sqlite": {
+        "ops_per_s_median": 57.87482212312267,
+        "ops_per_s_min": 45.62081693782034,
+        "ops_per_s_max": 66.34495589751636,
+        "repeats": 3,
+        "p50_us": 17411.48000019166,
+        "p95_us": 32328.11500038224,
+        "latency_n": 1500
+      },
+      "vazi": {
+        "ops_per_s_median": 27.54922997960313,
+        "ops_per_s_min": 22.702020077452705,
+        "ops_per_s_max": 36.81617257164778,
+        "repeats": 3,
+        "p50_us": 23694.88399972397,
+        "p95_us": 75686.66999986817,
+        "latency_n": 1500
+      }
+    },
+    "txn_commit": {
+      "sqlite": {
+        "ops_per_s_median": 56.13527783431188,
+        "ops_per_s_min": 47.85082798371552,
+        "ops_per_s_max": 62.36862619305451,
+        "repeats": 3,
+        "p50_us": 14538.807999997516,
+        "p95_us": 33356.309000282636,
+        "latency_n": 900
+      },
+      "vazi": {
+        "ops_per_s_median": 37.065732764493355,
+        "ops_per_s_min": 30.607617516537346,
+        "ops_per_s_max": 39.99311334585393,
+        "repeats": 3,
+        "p50_us": 21526.73800037519,
+        "p95_us": 58359.34600008841,
+        "latency_n": 900
+      }
+    }
+  }
+}

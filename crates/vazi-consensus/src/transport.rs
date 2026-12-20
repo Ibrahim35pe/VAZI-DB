@@ -137,6 +137,22 @@ impl TcpTransport {
         })
     }
 
+    /// Override connect/IO timeouts. The server integration sets
+    /// the IO timeout above its propose timeout so a forwarded
+    /// write is not cut off by the transport while the leader is
+    /// still committing it.
+    pub fn with_timeouts(
+        self: Arc<Self>,
+        connect_timeout: Duration,
+        io_timeout: Duration,
+    ) -> Arc<Self> {
+        Arc::new(TcpTransport {
+            peers: Mutex::new(self.peers.lock().unwrap().clone()),
+            connect_timeout,
+            io_timeout,
+        })
+    }
+
     pub fn peer_addr(&self, id: NodeId) -> Option<SocketAddr> {
         self.peers.lock().unwrap().get(&id).copied()
     }
@@ -191,7 +207,25 @@ pub fn send_tcp(
 /// `Node::handle_envelope` when a shared secret is configured;
 /// without one this is plaintext on a trusted network only.
 pub fn serve_tcp(listener: TcpListener, node: Node) {
+    serve_tcp_until(
+        listener,
+        node,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+}
+
+/// Like [`serve_tcp`], but the accept loop exits once `shutdown`
+/// is set (checked between accepts; wake it by connecting once).
+/// Used by the vazi-server integration for graceful shutdown.
+pub fn serve_tcp_until(
+    listener: TcpListener,
+    node: Node,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+) {
     for stream in listener.incoming() {
+        if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
         match stream {
             Ok(stream) => {
                 let node = node.clone();

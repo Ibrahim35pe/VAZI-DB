@@ -27,9 +27,10 @@
 //! Precise guarantees and limits are documented in
 //! `docs/CONSENSUS_HA.md`. In short: single-datacenter crash-fault
 //! tolerance; no pre-vote, no TLS (AEAD envelope instead when a
-//! secret is configured), not wired into the `vazi-server` write
-//! path, and client writes that time out may or may not have
-//! committed (retry must be idempotent or checked).
+//! secret is configured), optional integration into the
+//! `vazi-server` write paths (see the server's consensus mode),
+//! and client writes that time out may or may not have committed
+//! (retry must be idempotent or checked).
 
 pub mod snapshot;
 pub mod sql;
@@ -1088,6 +1089,45 @@ impl Node {
         self.inner.read(command, timeout, false)
     }
 
+    /// ReadIndex-style read barrier: confirm leadership with a
+    /// quorum heartbeat round (forwarded to the leader from a
+    /// follower) and return the leader's commit index at that
+    /// moment. A caller that then waits for its local applied
+    /// index to cover the returned index (see
+    /// [`Node::wait_applied`]) and reads its local state machine
+    /// sees every write acknowledged before the barrier started.
+    /// The vazi-server integration uses this so reads keep full
+    /// SQL fidelity (parameters, identity/grants, typed rows)
+    /// instead of the applier's byte-oriented read.
+    pub fn read_barrier(&self, timeout: Duration) -> Result<LogIndex, ProposeError> {
+        self.inner.read_barrier(timeout, false)
+    }
+
+    /// Wait until this node's applied index covers `index` (or the
+    /// timeout expires). Returns false on timeout/shutdown.
+    pub fn wait_applied(&self, index: LogIndex, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.inner.state.lock().unwrap();
+        loop {
+            if state.last_applied >= index {
+                return true;
+            }
+            if !self.inner.running.load(Ordering::SeqCst) {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, _) = self
+                .inner
+                .changed
+                .wait_timeout(state, (deadline - now).min(Duration::from_millis(100)))
+                .unwrap();
+            state = guard;
+        }
+    }
+
     /// Add one voting member (single-server membership change).
     /// The new node must already be running as a learner (started
     /// with the existing members as its bootstrap `peers`, excluding
@@ -1980,6 +2020,10 @@ impl Inner {
                     }
                 } else if message.starts_with("apply failed") {
                     ProposeError::Apply(message.trim_start_matches("apply failed: ").to_string())
+                } else if message.starts_with("leadership lost") {
+                    ProposeError::LeadershipLost
+                } else if message.starts_with("write did not commit") {
+                    ProposeError::Timeout
                 } else {
                     ProposeError::Transport(message)
                 }
@@ -2149,12 +2193,16 @@ impl Inner {
         result
     }
 
-    fn read(
+    /// Quorum leadership check shared by reads and read barriers:
+    /// returns the leader commit index confirmed by a majority
+    /// heartbeat round in the current term. On a follower with a
+    /// known leader, `forward` produces the forwarded RPC result.
+    fn quorum_commit_index(
         &self,
-        command: &[u8],
         timeout: Duration,
         forwarded: bool,
-    ) -> Result<Vec<u8>, ProposeError> {
+        forward: impl FnOnce(NodeId) -> Result<Vec<u8>, ProposeError>,
+    ) -> Result<LogIndex, ProposeError> {
         let (term, commit_index, majority) = {
             let state = self.state.lock().unwrap();
             if state.role != Role::Leader || !state.is_member(self.cfg.id) {
@@ -2163,30 +2211,13 @@ impl Inner {
                 if !forwarded {
                     if let Some(leader) = leader {
                         if leader != self.cfg.id {
-                            return match self.send_rpc(
-                                leader,
-                                Rpc::ClientRead {
-                                    command: command.to_vec(),
-                                    forwarded: true,
-                                },
-                            ) {
-                                Ok(RpcResponse::Client {
-                                    result,
-                                    leader_hint,
-                                }) => result.map_err(|message| {
-                                    if message.starts_with("not leader") {
-                                        ProposeError::NotLeader {
-                                            leader: leader_hint,
-                                        }
-                                    } else {
-                                        ProposeError::Transport(message)
-                                    }
-                                }),
-                                Ok(_) => Err(ProposeError::Transport(
-                                    "unexpected response to forwarded read".to_string(),
-                                )),
-                                Err(e) => Err(ProposeError::Transport(e)),
-                            };
+                            let bytes = forward(leader)?;
+                            if bytes.len() == 8 {
+                                return Ok(u64::from_be_bytes(bytes.try_into().unwrap()));
+                            }
+                            return Err(ProposeError::Transport(
+                                "unexpected response to forwarded read barrier".to_string(),
+                            ));
                         }
                     }
                 }
@@ -2208,23 +2239,97 @@ impl Inner {
             }
         }
         let deadline = Instant::now() + timeout;
-        {
-            let mut state = self.state.lock().unwrap();
-            loop {
-                if state.role != Role::Leader || state.current_term != term {
-                    return Err(ProposeError::LeadershipLost);
-                }
-                if state.last_applied >= commit_index {
-                    break;
-                }
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(ProposeError::Timeout);
-                }
-                let (guard, _) = self.changed.wait_timeout(state, deadline - now).unwrap();
-                state = guard;
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if state.role != Role::Leader || state.current_term != term {
+                return Err(ProposeError::LeadershipLost);
             }
+            if state.last_applied >= commit_index {
+                return Ok(commit_index);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(ProposeError::Timeout);
+            }
+            let (guard, _) = self.changed.wait_timeout(state, deadline - now).unwrap();
+            state = guard;
         }
+    }
+
+    fn forward_client_rpc(
+        &self,
+        leader: NodeId,
+        rpc: Rpc,
+        what: &str,
+    ) -> Result<Vec<u8>, ProposeError> {
+        match self.send_rpc(leader, rpc) {
+            Ok(RpcResponse::Client {
+                result,
+                leader_hint,
+            }) => result.map_err(|message| {
+                if message.starts_with("not leader") {
+                    ProposeError::NotLeader {
+                        leader: leader_hint,
+                    }
+                } else if message.starts_with("apply failed") {
+                    ProposeError::Apply(message.trim_start_matches("apply failed: ").to_string())
+                } else if message.starts_with("leadership lost") {
+                    ProposeError::LeadershipLost
+                } else if message.starts_with("write did not commit") {
+                    ProposeError::Timeout
+                } else {
+                    ProposeError::Transport(message)
+                }
+            }),
+            Ok(_) => Err(ProposeError::Transport(format!(
+                "unexpected response to forwarded {what}"
+            ))),
+            Err(e) => Err(ProposeError::Transport(e)),
+        }
+    }
+
+    fn read_barrier(&self, timeout: Duration, forwarded: bool) -> Result<LogIndex, ProposeError> {
+        self.quorum_commit_index(timeout, forwarded, |leader| {
+            self.forward_client_rpc(
+                leader,
+                Rpc::ClientReadBarrier { forwarded: true },
+                "read barrier",
+            )
+        })
+    }
+
+    fn read(
+        &self,
+        command: &[u8],
+        timeout: Duration,
+        forwarded: bool,
+    ) -> Result<Vec<u8>, ProposeError> {
+        // Fast path on a follower: forward the whole read so the
+        // leader executes it (existing behaviour). On the leader,
+        // quorum-check then execute locally.
+        let is_leader = {
+            let state = self.state.lock().unwrap();
+            state.role == Role::Leader && state.is_member(self.cfg.id)
+        };
+        if !is_leader && !forwarded {
+            let leader = self.state.lock().unwrap().leader_id;
+            if let Some(leader) = leader {
+                if leader != self.cfg.id {
+                    return self.forward_client_rpc(
+                        leader,
+                        Rpc::ClientRead {
+                            command: command.to_vec(),
+                            forwarded: true,
+                        },
+                        "read",
+                    );
+                }
+            }
+            return Err(ProposeError::NotLeader { leader });
+        }
+        self.quorum_commit_index(timeout, forwarded, |_| {
+            Err(ProposeError::NotLeader { leader: None })
+        })?;
         self.applier
             .lock()
             .unwrap()
@@ -2493,6 +2598,22 @@ impl Inner {
                 match self.read(&command, Duration::from_secs(10), forwarded) {
                     Ok(bytes) => RpcResponse::Client {
                         result: Ok(bytes),
+                        leader_hint,
+                    },
+                    Err(e) => RpcResponse::Client {
+                        result: Err(e.to_string()),
+                        leader_hint: match e {
+                            ProposeError::NotLeader { leader } => leader,
+                            _ => leader_hint,
+                        },
+                    },
+                }
+            }
+            Rpc::ClientReadBarrier { forwarded } => {
+                let leader_hint = self.state.lock().unwrap().leader_id;
+                match self.read_barrier(Duration::from_secs(10), forwarded) {
+                    Ok(index) => RpcResponse::Client {
+                        result: Ok(index.to_be_bytes().to_vec()),
                         leader_hint,
                     },
                     Err(e) => RpcResponse::Client {
