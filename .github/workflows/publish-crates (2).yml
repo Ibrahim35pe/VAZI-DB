@@ -1,27 +1,21 @@
 # Publish Vazi DB crates to crates.io, in dependency order.
 #
-# Manual only (workflow_dispatch). Requires the repository secret
-# CARGO_REGISTRY_TOKEN (a crates.io API token owned by Ibrahim).
-# Idempotent: a crate whose current workspace version already exists
-# on crates.io is skipped, so re-running after a partial failure is
-# safe. With dry_run=true (the default) nothing is uploaded; each
-# unpublished crate is validated with `cargo package --list` and the
-# publish plan is printed. (Even `cargo package --no-verify` refuses
-# to run while a versioned dependency is not yet on crates.io, which
-# is exactly what the real run establishes step by step.)
+# Runs automatically when this file is uploaded to the repository
+# (the paths pattern also matches phone-renamed copies such as
+# "publish-crates (2).yml"), or manually via workflow_dispatch.
+# No dry run: uploading this file publishes for real.
+# Requires the repository secret CARGO_REGISTRY_TOKEN (a crates.io
+# API token owned by Ibrahim). Idempotent: a crate whose current
+# workspace version already exists on crates.io is skipped, so
+# re-running after a partial failure is safe.
 
 name: Publish crates.io
 
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/publish-crates.yml']
+    paths: ['.github/workflows/publish-crates*.yml']
   workflow_dispatch:
-    inputs:
-      dry_run:
-        description: "Dry run only (package, do not upload)"
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -45,16 +39,15 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Check token present for a real publish
-        if: ${{ !inputs.dry_run }}
         run: |
           if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
             echo "::error::CARGO_REGISTRY_TOKEN secret is empty or missing."
             exit 1
           fi
 
-      - name: Publish (or package, on dry run) in dependency order
+      - name: Publish in dependency order
         env:
-          DRY_RUN: ${{ inputs.dry_run }}
+          DRY_RUN: "false"
         run: |
           set -euo pipefail
 
