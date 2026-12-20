@@ -4,6 +4,7 @@
 
 using System.Collections;
 using System.Data;
+using System.Diagnostics.CodeAnalysis;
 using System.Data.Common;
 
 namespace Vazi.AdoNet;
@@ -64,6 +65,7 @@ public sealed class VaziParameter : DbParameter
 
     public override bool IsNullable { get; set; } = true;
 
+    [AllowNull]
     public override string ParameterName
     {
         get => _parameterName;
@@ -73,6 +75,7 @@ public sealed class VaziParameter : DbParameter
     /// <summary>Stored for ADO.NET compatibility; not sent to the server.</summary>
     public override int Size { get; set; }
 
+    [AllowNull]
     public override string SourceColumn
     {
         get => _sourceColumn;

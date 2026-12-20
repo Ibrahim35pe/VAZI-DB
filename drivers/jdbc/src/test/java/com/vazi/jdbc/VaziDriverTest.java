@@ -35,7 +35,10 @@ class VaziDriverTest {
         if (port == null) {
             return; // skipped without a live server
         }
-        String url = "jdbc:vazi://127.0.0.1:" + port + "/vazi";
+        // No database path segment: HELLO "" = server default. A named
+        // segment must equal the server database name (CI server: vazi-data),
+        // else HELLO fails with VAZI-6002.
+        String url = "jdbc:vazi://127.0.0.1:" + port;
         try (Connection conn = DriverManager.getConnection(
                 url, "admin", System.getenv("VAZI_PASSWORD"))) {
             try (Statement stmt = conn.createStatement()) {

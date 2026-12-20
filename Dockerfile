@@ -67,7 +67,7 @@ EXPOSE 7654 7655
 # HTTPS; -k is used only for this loopback health probe (self-signed
 # dev certs), never for real client traffic.
 HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
-    CMD-SHELL if [ -n "$VAZI_TLS_CERT" ] || [ "$VAZI_TLS_SELF_SIGNED" = "true" ]; then \
+    CMD if [ -n "$VAZI_TLS_CERT" ] || [ "$VAZI_TLS_SELF_SIGNED" = "true" ]; then \
         curl -kfsS "https://127.0.0.1:${VAZI_HTTP_PORT:-7655}/v1/health"; \
     else \
         curl -fsS "http://127.0.0.1:${VAZI_HTTP_PORT:-7655}/v1/health"; \

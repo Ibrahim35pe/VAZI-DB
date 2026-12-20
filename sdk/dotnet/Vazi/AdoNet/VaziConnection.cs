@@ -3,6 +3,7 @@
 // is pending the next CI run. See ../../README.md for honest status.
 
 using System.Data;
+using System.Diagnostics.CodeAnalysis;
 using System.Data.Common;
 using System.Net.Sockets;
 
@@ -38,6 +39,7 @@ public sealed class VaziConnection : DbConnection
         ConnectionString = connectionString;
     }
 
+    [AllowNull]
     public override string ConnectionString
     {
         get => _builder.ConnectionString;

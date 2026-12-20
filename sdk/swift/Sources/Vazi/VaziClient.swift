@@ -266,10 +266,10 @@ public final class VaziClient {
                 setsockopt(
                     fd, SOL_SOCKET, SO_SNDTIMEO, &timeout,
                     socklen_t(MemoryLayout<timeval>.size))
-                if connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0 {
+                if Self.posixConnect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0 {
                     return fd
                 }
-                close(fd)
+                Self.posixClose(fd)
             }
             pointer = info.pointee.ai_next
         }
@@ -325,7 +325,7 @@ public final class VaziClient {
             }
             return client
         } catch {
-            close(fd)
+            Self.posixClose(fd)
             throw error
         }
     }
@@ -607,7 +607,7 @@ public final class VaziClient {
             Self.rawSend(fd, pointer.baseAddress!, frame.count)
         }
         _ = try? readFrame()
-        GlibcClose(fd)
+        Self.posixClose(fd)
     }
 
     private static func rawSend(
@@ -622,8 +622,21 @@ public final class VaziClient {
         #endif
     }
 
-    private func GlibcClose(_ fd: Int32) {
-        // `close` is shadowed by this class's own close() method.
+    // `connect`/`close` are shadowed by this class's own members, so
+    // the POSIX calls must be module-qualified.
+    private static func posixConnect(
+        _ fd: Int32, _ addr: UnsafePointer<sockaddr>?, _ len: socklen_t
+    ) -> Int32 {
+        #if canImport(Glibc)
+        return Glibc.connect(fd, addr, len)
+        #elseif canImport(Darwin)
+        return Darwin.connect(fd, addr, len)
+        #else
+        return -1
+        #endif
+    }
+
+    private static func posixClose(_ fd: Int32) {
         #if canImport(Glibc)
         Glibc.close(fd)
         #elseif canImport(Darwin)

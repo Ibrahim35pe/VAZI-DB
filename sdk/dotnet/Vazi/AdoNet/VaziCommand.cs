@@ -3,6 +3,7 @@
 // is pending the next CI run. See ../../README.md for honest status.
 
 using System.Data;
+using System.Diagnostics.CodeAnalysis;
 using System.Data.Common;
 
 namespace Vazi.AdoNet;
@@ -63,6 +64,7 @@ public sealed class VaziCommand : DbCommand
         Transaction = transaction;
     }
 
+    [AllowNull]
     public override string CommandText
     {
         get => _commandText;

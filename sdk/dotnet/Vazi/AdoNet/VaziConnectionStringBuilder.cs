@@ -83,6 +83,7 @@ public sealed class VaziConnectionStringBuilder : DbConnectionStringBuilder
                 nameof(keyword));
     }
 
+    [AllowNull]
     public override object this[string keyword]
     {
         get => base[Canonicalize(keyword)]!;

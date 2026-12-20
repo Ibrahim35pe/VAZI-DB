@@ -124,7 +124,8 @@ public class AdoNetTests
         Assert.True(command.Parameters.Contains("$2"));
         Assert.Equal(1, command.Parameters.IndexOf("$2"));
         Assert.Equal(-1, command.Parameters.IndexOf("$9"));
-        int index = command.Parameters.Add(new VaziParameter("$3", null));
+        command.Parameters.Add(new VaziParameter("$3", null));
+        int index = command.Parameters.IndexOf("$3");
         Assert.Equal(2, index);
         command.Parameters.RemoveAt("$3");
         Assert.Equal(2, command.Parameters.Count);

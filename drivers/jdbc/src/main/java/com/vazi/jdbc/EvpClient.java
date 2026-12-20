@@ -49,7 +49,7 @@ final class EvpClient implements AutoCloseable {
     static final int MSG_ERROR = 109;
     static final int MSG_BYE_OK = 110;
 
-    private static final int MAX_FRAME = 16 * 1024 * 1024;
+    private static final int MAX_FRAME = 160 * 1024 * 1024; // protocol default; media values
 
     private final Socket socket;
     private final DataInputStream in;

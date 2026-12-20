@@ -16,7 +16,7 @@ cd drivers/jdbc && mvn package   # target/vazi-jdbc-0.1.0.jar
 ## Use
 
 ```java
-String url = "jdbc:vazi://127.0.0.1:7654/mydb";
+String url = "jdbc:vazi://127.0.0.1:7654";
 try (Connection conn = DriverManager.getConnection(url, "admin", password);
      PreparedStatement ps = conn.prepareStatement(
              "SELECT id, label FROM items WHERE id = ?")) {
@@ -30,7 +30,10 @@ try (Connection conn = DriverManager.getConnection(url, "admin", password);
 ```
 
 URL properties: `user`, `password`, `revision` (schema revision pin),
-e.g. `jdbc:vazi://127.0.0.1:7654/mydb?revision=2`.
+e.g. `jdbc:vazi://127.0.0.1:7654?revision=2`. An optional path
+segment (`/dbname`) names the database and must equal the server's
+configured database name, else HELLO fails with VAZI-6002; omit it
+to use the server default.
 
 ## Coverage (by source inspection, not by test)
 

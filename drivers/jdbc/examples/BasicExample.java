@@ -7,7 +7,7 @@ import java.sql.ResultSet;
 public class BasicExample {
     public static void main(String[] args) throws Exception {
         String url = System.getenv().getOrDefault(
-                "VAZI_JDBC_URL", "jdbc:vazi://127.0.0.1:7654/vazi");
+                "VAZI_JDBC_URL", "jdbc:vazi://127.0.0.1:7654");
         String user = System.getenv().getOrDefault("VAZI_USER", "admin");
         String password = System.getenv("VAZI_PASSWORD");
         try (Connection conn = DriverManager.getConnection(url, user, password);

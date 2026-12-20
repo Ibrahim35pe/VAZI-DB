@@ -4344,7 +4344,7 @@ SQLRETURN SQL_API SQLSetStmtAttr(SQLHSTMT statement_handle,
             }
             return SQL_SUCCESS;
         case SQL_ATTR_ROW_ARRAY_SIZE:
-        case SQL_ATTR_ROWSET_SIZE:
+        case SQL_ROWSET_SIZE:
             stmt->row_array_size = (SQLULEN)(uintptr_t)value;
             if (stmt->row_array_size != 1) {
                 diag_set(&stmt->diag, "01S02", 0,
@@ -4364,7 +4364,7 @@ SQLRETURN SQL_API SQLSetStmtAttr(SQLHSTMT statement_handle,
                 return SQL_SUCCESS_WITH_INFO;
             }
             return SQL_SUCCESS;
-        case SQL_ATTR_BIND_TYPE:
+        case SQL_BIND_TYPE:
             stmt->bind_type = (SQLULEN)(uintptr_t)value;
             return SQL_SUCCESS;
         case SQL_ATTR_PARAM_BIND_TYPE:
@@ -4462,7 +4462,7 @@ SQLRETURN SQL_API SQLGetStmtAttr(SQLHSTMT statement_handle,
             if (string_length) *string_length = SQL_IS_UINTEGER;
             return SQL_SUCCESS;
         case SQL_ATTR_ROW_ARRAY_SIZE:
-        case SQL_ATTR_ROWSET_SIZE:
+        case SQL_ROWSET_SIZE:
             if (value) *(SQLULEN *)value = stmt->row_array_size;
             if (string_length) *string_length = SQL_IS_UINTEGER;
             return SQL_SUCCESS;
@@ -4470,7 +4470,7 @@ SQLRETURN SQL_API SQLGetStmtAttr(SQLHSTMT statement_handle,
             if (value) *(SQLULEN *)value = stmt->paramset_size;
             if (string_length) *string_length = SQL_IS_UINTEGER;
             return SQL_SUCCESS;
-        case SQL_ATTR_BIND_TYPE:
+        case SQL_BIND_TYPE:
             if (value) *(SQLULEN *)value = stmt->bind_type;
             if (string_length) *string_length = SQL_IS_UINTEGER;
             return SQL_SUCCESS;

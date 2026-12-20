@@ -1,0 +1,257 @@
+# Vazi DB
+
+Independent native Rust database with a self-evolving versioned schema,
+stable FieldIDs and semantic types. Its own page storage, WAL, buffer
+pool, B+Tree, MVCC transaction engine and SQL query engine — **no
+SQLite/Postgres underneath**, zero external crates. Apache-2.0.
+
+## Honest status: Phases 0–13 done (v0.1.0, NOT PUBLISHED)
+
+**Works today (implemented + tested):**
+- Core types (bool/int16/32/64/uint64/float/decimal/text/binary/uuid/json/
+  date/time/timestamp/money/percentage/email/phone/geo) with versioned
+  binary encoding; records keyed by stable `FieldId`
+- 8192-byte slotted pages with CRC32 checksums; heap store; buffer pool;
+  WAL with LSN + checksums + commit records; crash recovery replays
+  committed work and discards uncommitted; checkpoint
+- B+Tree indexes (in-memory, rebuilt from the heap; definitions persisted
+  in the catalog)
+- **MVCC transactions**: version chains with xmin/xmax over heap records,
+  READ COMMITTED / REPEATABLE READ / SERIALIZABLE (SSI-lite read-set
+  validation — exact guarantee in docs/FEATURE_STATUS.md), no-wait row and
+  unique-key locks (deadlock impossible), WAL-backed atomic commit
+- **SQL**: CREATE/ALTER/DROP TABLE, CREATE [UNIQUE] INDEX, INSERT
+  (multi-row, params `?`/`$1`, INSERT..SELECT), SELECT with WHERE/JOIN/
+  LEFT JOIN/GROUP BY/HAVING/aggregates/ORDER BY/LIMIT/OFFSET/DISTINCT,
+  UPDATE, DELETE, BEGIN/COMMIT/ROLLBACK with isolation levels,
+  EXPLAIN / EXPLAIN ANALYZE with measured rows and time
+- Catalog persisted in VAZI storage; columns have stable FieldIDs that
+  survive renames and are never reused
+- **Versioned schema (Phase 4)**: every DDL commits an immutable schema
+  revision (id, parent(s), tables/fields snapshot, fingerprint,
+  draft/active/retired, branch); stable `TableId`/`FieldId`/
+  `CanonicalPropertyId` — rename keeps identity, drop retires (history
+  kept), add allocates fresh ids, `ALTER COLUMN TYPE` keeps identity and
+  flags `transform_required` without rewriting stored values. Branches
+  with diff + merge-compatibility (disjoint changes merge; conflicting
+  merges rejected whole). Catalog + full revision history persist
+  atomically in VAZI storage/WAL (chunked blob) and survive reopen;
+  fingerprints are verified on load
+- **Semantic transformations (Phase 5)**: representation graph per
+  canonical property with safest-path search; deterministic expression
+  parser/typechecker/evaluator (exact rational arithmetic — money
+  minor<->major, unit conversions m<->cm/kg<->g/°C<->°F, concat,
+  substring/split, coalesce, CASE, enum mapping, null handling);
+  non-deterministic functions rejected at validation; classification
+  Identity/MetadataOnly/Lossless/ConditionallyLossless/Lossy/
+  NonDeterministic/Unsupported via static analysis + reversibility
+  property-testing; lossy transforms refused unless an explicit policy
+  (old-readonly / retain-original / explicit handling) is recorded
+- **Multi-version compatibility runtime (Phase 6)**: sessions pin a
+  schema revision at connect (database name, revision, client
+  name/version, protocol version validated; retired revisions reject new
+  sessions unless policy allows, drafts never serve); session leases
+  with heartbeat/expiry, listable per revision, and a revision cannot
+  retire while leases pin it. Pinned SQL resolves against that
+  revision's snapshot and rows project through registered transforms by
+  FieldId/CanonicalPropertyId: rename (old/new name, same field),
+  type/semantic change (`price_cents BIGINT` <-> `price MONEY(USD)`),
+  added-column defaults for old clients, dropped columns hidden from new
+  but readable by old (retained slot), lossy-policy enforcement
+  (old-readonly rejects old writes to the affected property), and MVCC
+  write-conflict errors for concurrent old/new writes to the same
+  canonical property — never a silent overwrite
+- **Migration engine (Phase 7)**: declarative YAML-subset/JSON manifests
+  (id, description, from/to revision, expose_field/rename/add/drop/
+  type-change operations with forward/inverse transformations,
+  verification, old/new compatibility rules, rollback policy), persisted
+  lifecycle DRAFT->VALIDATING->VALIDATED->STAGED->SERVING->DRAINING->
+  RETIRED plus FAILED/ROLLING_BACK/ROLLED_BACK/BLOCKED with invalid
+  transitions rejected; stage builds the new revision and optionally
+  backfills transformed values in one transaction with progress;
+  activate serves both revisions; drain reports remaining leases and
+  stops new old-revision sessions; retire is blocked by active leases;
+  rollback only with a verified inverse (otherwise BLOCKED with the
+  reason) and executes the inverse backfill. Transform definitions +
+  compatibility config persist in the catalog (Phase-5 gap closed).
+  The §27 demonstration (1050 cents <-> 10.50 USD, cross-version
+  writes, retire blocked by an active rev1 lease) is an automated
+  end-to-end test
+- CLI: `sql` (with `--revision` pin), `schema list/inspect/diff/branch/
+  merge`, `migration create/validate/plan/stage/activate/status/drain/
+  rollback/retire`, `sessions list`, plus Phase-1 kernel commands
+- **Network server + SDKs (Phase 8)**: VZP/1 native binary protocol
+  (docs/VZP_PROTOCOL.md — framed messages with CRC-32, HELLO version
+  negotiation + schema-revision pin, AUTH, QUERY/PREPARE/EXECUTE with
+  typed params, BEGIN/COMMIT/ROLLBACK, PING lease heartbeat, streamed
+  row batches, coded ERRORs); `vazi-server` (thread-per-connection
+  TCP, TOML-ish config + `VAZI_*` env, structured logs, graceful
+  shutdown, concurrent pinned sessions); auth store with
+  PBKDF2-HMAC-SHA256 salted hashes and admin/readwrite/readonly roles
+  enforced server-side (first admin via env/CLI only, fail-closed);
+  CLI `vazi server start|status|stop`, `vazi query`, `vazi connect`,
+  `vazi user create|list`; SDKs with one conceptual API — Rust
+  (`sdk/rust`, vazi-rs), TypeScript (`sdk/typescript`,
+  @vazi/database), Python (`sdk/python`, vazi-python) — all passing
+  one shared conformance scenario incl. §27 cross-version read/write
+  through two pinned connections (sdk/conformance/)
+- **HTTP REST + WebSocket + change feed + PG-wire (Phase 9)**: own
+  HTTP/1.1 REST API (docs/HTTP_API.md, docs/openapi.yaml) — query
+  with params + revision pin, REST transactions, databases/schemas/
+  migrations (validate/stage/activate), health, real metrics
+  counters; Bearer API tokens (SHA-256-hashed at rest, roles, expiry)
+  + Basic auth, admin endpoints separated, per-identity/IP rate
+  limiting, request-size limits, coded JSON errors. Own RFC 6455
+  WebSocket (`/v1/ws`: changes/migrations/server channels, ping/pong/
+  close, resume by seq) fed by a durable change log captured from
+  committed SQL transactions on every protocol (insert/update/delete
+  with table, PK, revision, commit seq/LSN; at-least-once delivery
+  with resume token = seq — see docs/HTTP_API.md for the exact
+  durability window). Minimal PostgreSQL-wire frontend (opt-in
+  `--pg-port`: startup, cleartext auth, simple query; extended
+  protocol/COPY/pg_catalog honestly unsupported —
+  docs/PG_COMPATIBILITY.md). SDK REST/change helpers in Rust/
+  TypeScript/Python (poll everywhere; WS subscribe in TypeScript),
+  TypeScript query builder + Express-style middleware (tested on
+  plain http), Python DB-API 2.0 module. JDBC driver source and ODBC
+  C skeleton ship **UNTESTED** (no Java/ODBC toolchain here), as do
+  SQLAlchemy/FastAPI/Django/Express examples (deps not installed) —
+  full matrix with labels: docs/INTEGRATIONS.md
+
+- **Developer tooling (Phase 10)**: `vazi generate types` (typed
+  models for 10 languages from a schema revision, FieldIDs/semantic
+  types/nullability preserved; TS/Python/Rust output compile-checked
+  in tests), `vazi init` project generator (TS/Python examples run
+  against a live server in tests), `vazi schema generate`,
+  `vazi migration check`, `vazi config validate|show` (vazi.yaml
+  + env overrides), `vazi import inspect|plan|execute` (CSV/JSON
+  real; PG/MySQL/SQLite `.sql` dump subset with unsupported report).
+  Go/Java/Kotlin/PHP/.NET/Swift/Dart SDKs are source-complete but
+  **UNTESTED-NO-TOOLCHAIN** (never compiled — no toolchains here),
+  as are the VS Code extension, Dockerfile/compose (UNBUILT) and CI
+  configs. Detail: docs/DEVELOPER_TOOLS.md
+
+- **Developer Portal + Studio (Phases 11+12)**: zero-dep vanilla
+  HTML/CSS/JS embedded in `vazi-server` — portal at `/portal/`
+  (home/getting-started/installation/SQL/schema-evolution/SDK/API/
+  compatibility/downloads-NOT-PUBLISHED/search EN+AR, SQL Playground
+  on the real engine with sandbox tables, revision pin and one-click
+  §27 migration demo) and Studio at `/studio/` (admin-token login;
+  overview, schema explorer with FieldId diff, migration center
+  incl. plan/drain/retire/rollback, query+explain, monitoring
+  sessions/WAL, security users/tokens, connected apps — all live REST,
+  no fake numbers). Arabic/English RTL both. New REST endpoints:
+  `GET /v1/admin/sessions`, `POST /v1/migrations/plan|drain|retire|rollback`.
+  Node tests fetch pages from a running server and verify the
+  playground/studio APIs live (14 tests)
+
+- **Backup/PITR/audit/benchmarks/packaging (Phase 13)**:
+  `vazi backup create|list|verify|restore|archive-wal|export` (full
+  backup with manifest + SHA256SUMS + logical/schema exports, WAL
+  archive + PITR to a target LSN, offline/quiesced only), persisted
+  audit log (`vazi audit list`, `GET /v1/admin/audit`, no secrets),
+  kill -9 crash test, measured 100k-row benchmarks
+  (benchmarks/RESULTS.md), release `dist/` binaries + SBOM +
+  install.sh. Final report: docs/FINAL_REPORT.md
+
+**Not yet (no functionality claimed):** TLS (plain TCP/HTTP/WS only —
+loopback/trusted networks; TLS planned), Argon2id password hashing (PBKDF2 today, upgrade planned),
+replication, hot/incremental backup, change-log compaction/retention. Leases are in-memory and do not survive
+restart. Full detail and
+known limits: [docs/FEATURE_STATUS.md](docs/FEATURE_STATUS.md).
+Known limits include: DDL is non-transactional, single-column
+PK/indexes, no FK/CHECK/subqueries/UNION yet, records must fit in one
+page (~8 KB), old MVCC versions are not vacuumed yet.
+
+## Build & test
+
+Rust lives at `~/.cargo/bin` on the build machine (see
+[docs/TOOLCHAINS.md](docs/TOOLCHAINS.md)).
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo test --workspace      # all tests
+cargo clippy --workspace --all-targets
+cargo fmt --all
+```
+
+## Try the CLI
+
+```bash
+cargo run -p vazi-cli -- sql /tmp/vazi-demo \
+  "CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT NOT NULL, balance MONEY(EGP) DEFAULT 0);
+   INSERT INTO users VALUES (1, 'Ibrahim', 1500.50), (2, 'Sara', 200)"
+cargo run -p vazi-cli -- sql /tmp/vazi-demo \
+  "SELECT name, balance FROM users ORDER BY balance DESC"
+cargo run -p vazi-cli -- sql /tmp/vazi-demo \
+  "EXPLAIN ANALYZE SELECT name FROM users WHERE id = 1"
+# Versioned schema (Phase 4):
+cargo run -p vazi-cli -- sql /tmp/vazi-demo \
+  "ALTER TABLE users RENAME COLUMN balance TO balance_egp"
+cargo run -p vazi-cli -- schema list /tmp/vazi-demo
+cargo run -p vazi-cli -- schema diff /tmp/vazi-demo 1 2
+# Migration (Phases 6+7): manifest -> validate -> stage -> activate;
+# both revisions then serve pinned clients (see docs/FEATURE_STATUS.md).
+cargo run -p vazi-cli -- migration create /tmp/vazi-demo migration.yaml
+cargo run -p vazi-cli -- migration validate /tmp/vazi-demo
+cargo run -p vazi-cli -- migration stage /tmp/vazi-demo
+cargo run -p vazi-cli -- migration activate /tmp/vazi-demo
+cargo run -p vazi-cli -- sql /tmp/vazi-demo "SELECT ..." --revision 1
+cargo run -p vazi-cli -- migration status /tmp/vazi-demo
+cargo run -p vazi-cli -- sessions list /tmp/vazi-demo
+# Server + network client (Phases 8+9: VZP :7654, HTTP/WS :7655,
+# PG-wire opt-in --pg-port 7656):
+VAZI_ADMIN_PASSWORD='<choose-one>' cargo run -p vazi-cli -- server start --data-dir /tmp/vazi-demo --detach
+cargo run -p vazi-cli -- server status --data-dir /tmp/vazi-demo
+VAZI_PASSWORD='<choose-one>' cargo run -p vazi-cli -- query --user admin "SELECT name, balance FROM users"
+VAZI_PASSWORD='<choose-one>' cargo run -p vazi-cli -- connect --user admin --revision 1
+cargo run -p vazi-cli -- token create /tmp/vazi-demo ci readonly  # prints token once
+curl -H "Authorization: Bearer <token>" localhost:7655/v1/health
+curl -H "Authorization: Bearer <token>" -X POST localhost:7655/v1/query \
+  -d '{"sql":"SELECT * FROM users"}'
+curl -H "Authorization: Bearer <token>" "localhost:7655/v1/changes?since=0"
+# Portal + Studio (Phases 11+12, embedded in the server):
+#   http://127.0.0.1:7655/portal/   http://127.0.0.1:7655/studio/
+node --test developer-portal/tests/portal.test.mjs studio/tests/studio.test.mjs
+cargo run -p vazi-cli -- server stop --data-dir /tmp/vazi-demo
+# Developer tooling (Phase 10):
+cargo run -p vazi-cli -- generate types /tmp/vazi-demo --lang typescript --revision 1
+cargo run -p vazi-cli -- init my-app --language typescript
+cargo run -p vazi-cli -- import plan items.csv
+cargo run -p vazi-cli -- import execute /tmp/vazi-demo items.csv
+cargo run -p vazi-cli -- config validate my-app/vazi.yaml
+cargo run -p vazi-cli -- migration check /tmp/vazi-demo
+# Phase-1 kernel commands still work:
+cargo run -p vazi-cli -- put /tmp/vazi-demo "مرحبا VAZI"
+cargo run -p vazi-cli -- checkpoint /tmp/vazi-demo
+```
+
+A database directory holds two files: `data.vazi` (pages) and
+`wal.log` (write-ahead log).
+
+## Layout
+
+| Crate | Role | Status |
+|---|---|---|
+| `vazi-core` | IDs, error codes, CRC32, format constants | ✅ Phase 0 |
+| `vazi-types` | data types, versioned encoding, sortable keys | ✅ Phase 0 |
+| `vazi-wal` | WAL append/replay, LSN, checksums | ✅ Phase 1 |
+| `vazi-storage` | pages, buffer pool, heap, B+Tree, recovery | ✅ Phase 1 |
+| `vazi-txn` | MVCC versions, txn manager, isolation, locks | ✅ Phase 2 |
+| `vazi-catalog` | tables/columns/indexes, stable FieldIDs | ✅ Phase 3 |
+| `vazi-sql` | lexer/parser, planner, executor, pinned sessions, compat runtime, migration engine, durable change log | ✅ Phases 3+6+7+9 |
+| `vazi-cli` | CLI: SQL + schema + migration + sessions + kernel commands | ✅ Phases 1+3+4+6+7 |
+| `vazi-schema` | versioned schema revisions, branches, diff/merge | ✅ Phase 4 |
+| `vazi-transform` | semantic transformations, classification, graph | ✅ Phase 5 |
+| `vazi-protocol` | VZP/1 wire protocol + password hashing | ✅ Phase 8 |
+| `vazi-server` | VZP + HTTP REST + WebSocket + PG-wire server, auth/tokens/roles, metrics | ✅ Phases 8+9 |
+| `sdk/rust` | vazi-rs SDK (VZP + REST/change poll) | ✅ Phases 8+9 |
+| `sdk/typescript` | @vazi/database SDK (VZP + REST/WS + query builder + middleware) | ✅ Phases 8+9 |
+| `sdk/python` | vazi-python SDK (VZP + REST/change poll) | ✅ Phases 8+9 |
+| `drivers/jdbc` | JDBC driver (VZP client) | ⛔ UNTESTED-NO-TOOLCHAIN |
+| `drivers/odbc` | ODBC driver skeleton (C) | ⛔ EXPERIMENTAL/UNTESTED |
+| `integrations/` | DB-API ✅ tested; SQLAlchemy/FastAPI/Django/Express examples | ⛔ UNTESTED (deps absent) |
+| `sdk/{go,java,kotlin,php,dotnet,swift,dart}` | client SDKs (source-complete) | ⛔ UNTESTED-NO-TOOLCHAIN Phase 10 |
+| `tools/vscode-vazi` | VS Code extension | ⛔ UNTESTED Phase 10 |
+
+Specification summary and its provenance: [SPEC.md](SPEC.md).
