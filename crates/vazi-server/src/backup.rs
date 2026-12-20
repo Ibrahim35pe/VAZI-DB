@@ -58,14 +58,14 @@ pub(crate) fn create_hot_backup(
         )));
     }
     std::fs::create_dir_all(dest)?;
-    let base_lsn = shared.db.engine().hot_snapshot(dest)?;
+    let base_lsn = shared.db().engine().hot_snapshot(dest)?;
     let mut copied: Vec<String> = ["data.vazi", "wal.log"]
         .iter()
         .filter(|name| dest.join(name).exists())
         .map(|name| name.to_string())
         .collect();
     for name in ["users.vazi", "tokens.vazi", "audit.log"] {
-        let src = shared.db.dir().join(name);
+        let src = shared.db().dir().join(name);
         if src.exists() {
             std::fs::copy(&src, dest.join(name))?;
             copied.push(name.to_string());
@@ -85,14 +85,14 @@ pub(crate) fn create_hot_backup(
         copied
     };
     let revision = shared
-        .db
+        .db()
         .active_schema_revision()
         .map(|r| r.id.0.to_string())
         .unwrap_or_else(|| "-".into());
     let manifest = format!(
         "format=vazi-backup-v1\ntype=full\nhot=true\ncreated_at_micros={}\ndatabase={}\nbase_lsn={base_lsn}\nthrough_lsn={base_lsn}\nschema_revision={revision}\nencrypted={encrypt}\nvazi_version={}\nfiles={}\n",
         vazi_core::audit::now_micros(),
-        shared.db.database_name(),
+        shared.db().database_name(),
         env!("CARGO_PKG_VERSION"),
         stored.join(",")
     );

@@ -332,6 +332,15 @@ pub enum Rpc {
         command: Vec<u8>,
         forwarded: bool,
     },
+    /// ReadIndex-style barrier: the leader confirms leadership with
+    /// a quorum heartbeat round and returns its commit index; the
+    /// caller waits for its local applied index to cover it, then
+    /// reads locally with full fidelity (params, identity, types).
+    /// Added for the vazi-server integration; older nodes reject
+    /// the unknown tag, so upgrade every node together.
+    ClientReadBarrier {
+        forwarded: bool,
+    },
     /// Client request to add (`add=true`, with the new node's
     /// address) or remove one voting member. Forwarded to the leader
     /// like a write; single-server change, see docs.
@@ -476,6 +485,10 @@ pub fn encode_rpc(rpc: &Rpc) -> Vec<u8> {
             w.bytes(command);
         }
         Rpc::Status => w.u8(5),
+        Rpc::ClientReadBarrier { forwarded } => {
+            w.u8(8);
+            w.bool(*forwarded);
+        }
         Rpc::InstallSnapshot {
             term,
             leader_id,
@@ -557,6 +570,9 @@ pub fn decode_rpc(data: &[u8]) -> Result<Rpc, String> {
             command: r.bytes()?,
         },
         5 => Rpc::Status,
+        8 => Rpc::ClientReadBarrier {
+            forwarded: r.bool()?,
+        },
         6 => Rpc::InstallSnapshot {
             term: r.u64()?,
             leader_id: r.u64()?,

@@ -32,12 +32,17 @@
 //! sidecar. Evidence reports are written as JSON + human text under
 //! `evora-evolution-evidence/`.
 
+pub mod advisor;
 pub mod coordinator;
 pub mod fabric;
 pub mod gate;
 pub mod state;
 pub mod twin;
 
+pub use advisor::{
+    analyze_workload, recommend_tiers, AdvisorReport, IndexRecommendation, ShardKeyRecommendation,
+    TierRecommendation,
+};
 pub use coordinator::{
     ActivationOutcome, ComponentStatus, CoordinatorStatus, EvolutionCoordinator,
 };

@@ -423,6 +423,12 @@ fn value_matches_type(v: &Value, ty: &SqlType) -> bool {
         (Value::Weight(_), SqlType::Weight(_)) => true,
         (Value::Temperature(_), SqlType::Temperature(_)) => true,
         (Value::Duration(_), SqlType::Duration(_)) => true,
+        (Value::Array(items), SqlType::Vector(dim)) => {
+            dim.map(|d| items.len() == d as usize).unwrap_or(true)
+                && items
+                    .iter()
+                    .all(|i| matches!(i, Value::Float32(_) | Value::Float64(_)))
+        }
         _ => false,
     }
 }

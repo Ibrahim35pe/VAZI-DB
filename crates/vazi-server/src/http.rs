@@ -8,6 +8,7 @@
 //! API contract: docs/openapi.yaml + docs/HTTP_API.md.
 
 use crate::codec;
+use crate::consensus::RouterState;
 use crate::json::Json;
 use crate::tls::ConnStream;
 use crate::{check_role, log, Identity, RestTxn, Shared};
@@ -68,6 +69,15 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/evolution/gate/approve"),
     ("POST", "/v1/evolution/gate/apply"),
     ("POST", "/v1/evolution/twin"),
+    ("POST", "/v1/blobs/uploads"),
+    ("GET", "/v1/blobs/uploads/{id}"),
+    ("PUT", "/v1/blobs/uploads/{id}/chunks/{index}"),
+    ("POST", "/v1/blobs/uploads/{id}/commit"),
+    ("DELETE", "/v1/blobs/uploads/{id}"),
+    ("GET", "/v1/blobs"),
+    ("GET", "/v1/blobs/{id}"),
+    ("DELETE", "/v1/blobs/{id}"),
+    ("GET", "/v1/blobs/{id}/chunks/{index}"),
     ("GET", "/portal"),
     ("GET", "/portal/{path}"),
     ("GET", "/studio"),
@@ -110,10 +120,14 @@ impl Request {
     }
 }
 
-struct HttpError {
-    status: u16,
-    code: u32,
-    message: String,
+#[derive(Debug)]
+pub(crate) struct HttpError {
+    pub(crate) status: u16,
+    pub(crate) code: u32,
+    pub(crate) message: String,
+    /// Extra response headers (already CRLF-terminated lines), e.g.
+    /// `Content-Range` on a 416 from the blob range endpoint.
+    pub(crate) extra_headers: String,
 }
 
 impl From<VaziError> for HttpError {
@@ -143,17 +157,19 @@ impl From<VaziError> for HttpError {
             status,
             code: e.code.as_u32(),
             message: e.message,
+            extra_headers: String::new(),
         }
     }
 }
 
 type HttpResult = std::result::Result<(u16, Json), HttpError>;
 
-fn err(status: u16, code: u32, message: impl Into<String>) -> HttpError {
+pub(crate) fn err(status: u16, code: u32, message: impl Into<String>) -> HttpError {
     HttpError {
         status,
         code,
         message: message.into(),
+        extra_headers: String::new(),
     }
 }
 
@@ -215,6 +231,55 @@ pub(crate) fn handle_http_connection(stream: ConnStream, shared: &Shared) -> Res
                 .unwrap_or(false)
         {
             return crate::ws::handle_websocket(reader, shared, &request, &peer_ip);
+        }
+        // Streaming blob endpoints move raw chunk bytes, so they
+        // bypass the JSON router (auth/rate-limit pipeline is shared
+        // inside blob::handle).
+        if crate::blob::is_blob_path(&request.path) {
+            // Blob chunks are node-local files and do not
+            // replicate; refuse mutations in consensus mode
+            // instead of silently diverging (reads stay local).
+            if shared.consensus_enabled() && request.method != "GET" {
+                shared.metrics.error();
+                let _ = write_error(
+                    reader.get_mut(),
+                    &err(
+                        501,
+                        ErrorCode::NotImplemented.as_u32(),
+                        "blob uploads/deletes are not supported in consensus mode: blob files are node-local and would diverge from the cluster; store media in a BINARY column (replicated) instead",
+                    ),
+                    keep_alive,
+                );
+                if !keep_alive {
+                    reader.get_mut().shutdown_write();
+                    return Ok(());
+                }
+                continue;
+            }
+            match crate::blob::handle(shared, &request, &peer_ip) {
+                Ok(resp) => {
+                    if resp.status >= 400 {
+                        shared.metrics.error();
+                    }
+                    write_response(
+                        reader.get_mut(),
+                        resp.status,
+                        &resp.content_type,
+                        &resp.body,
+                        keep_alive,
+                        &resp.extra_headers,
+                    )?;
+                }
+                Err(e) => {
+                    shared.metrics.error();
+                    write_error(reader.get_mut(), &e, keep_alive)?;
+                }
+            }
+            if !keep_alive {
+                reader.get_mut().shutdown_write();
+                return Ok(());
+            }
+            continue;
         }
         let response = route(shared, &request, &peer_ip);
         match response {
@@ -298,6 +363,14 @@ fn read_request(
         ),
         None => (codec::percent_decode(&target), Vec::new()),
     };
+    // Blob chunk/control bodies are capped far below the general
+    // request limit, enforced here *before* the body is read so the
+    // server never buffers more than one chunk (see blob::body_cap).
+    let max_body = if crate::blob::is_blob_path(&path) {
+        crate::blob::body_cap(&method, &path, max_body)
+    } else {
+        max_body
+    };
     let mut request = Request {
         method,
         path,
@@ -368,6 +441,7 @@ fn status_text(status: u16) -> &'static str {
     match status {
         200 => "OK",
         201 => "Created",
+        206 => "Partial Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -375,9 +449,11 @@ fn status_text(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
+        416 => "Range Not Satisfiable",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         _ => "Status",
     }
 }
@@ -455,13 +531,14 @@ fn write_error(writer: &mut ConnStream, e: &HttpError, keep_alive: bool) -> Resu
         429 => "Retry-After: 60\r\n",
         _ => "",
     };
+    let extra = format!("{extra}{}", e.extra_headers);
     write_response(
         writer,
         e.status,
         "application/json; charset=utf-8",
         body.to_string_compact().as_bytes(),
         keep_alive,
-        extra,
+        &extra,
     )
 }
 
@@ -543,12 +620,19 @@ fn route(shared: &Shared, request: &Request, peer_ip: &str) -> HttpResult {
             200,
             Json::obj(vec![(
                 "migrations",
-                Json::Array(shared.db.migrations().iter().map(migration_json).collect()),
+                Json::Array(
+                    shared
+                        .db()
+                        .migrations()
+                        .iter()
+                        .map(migration_json)
+                        .collect(),
+                ),
             )]),
         )),
         ("POST", ["v1", "migrations"]) => migration_create(shared, &identity, request),
         ("GET", ["v1", "migrations", id]) => {
-            let migration = shared.db.migration(id)?;
+            let migration = shared.db().migration(id)?;
             Ok((
                 200,
                 Json::obj(vec![("migration", migration_json(&migration))]),
@@ -746,7 +830,7 @@ fn audit_endpoint(shared: &Shared, identity: &Identity, request: &Request) -> Ht
             return Err(vazi_core::audit::invalid_category(cat).into());
         }
     }
-    let events = vazi_core::audit::read(shared.db.dir(), category, limit)?;
+    let events = vazi_core::audit::read(&shared.config.data_dir, category, limit)?;
     shared.audit(
         "admin",
         &identity.name,
@@ -809,16 +893,44 @@ pub(crate) fn server_event_json(event: &str, detail: &str) -> String {
     .to_string_compact()
 }
 
+fn consensus_json(shared: &Shared) -> Json {
+    match &shared.consensus {
+        None => Json::obj(vec![("enabled", Json::Bool(false))]),
+        Some(runtime) => {
+            let status = runtime.status();
+            Json::obj(vec![
+                ("enabled", Json::Bool(true)),
+                ("node_id", Json::u64(status.id)),
+                ("role", Json::str(status.role.as_str())),
+                ("term", Json::u64(status.term)),
+                (
+                    "leader_id",
+                    status.leader_id.map(Json::u64).unwrap_or(Json::Null),
+                ),
+                ("commit_index", Json::u64(status.commit_index)),
+                ("last_applied", Json::u64(status.last_applied)),
+                ("snapshot_index", Json::u64(status.snapshot_index)),
+                (
+                    "peers",
+                    Json::Array(status.peers.iter().map(|id| Json::u64(*id)).collect()),
+                ),
+                ("listen", Json::str(runtime.listen_addr.to_string())),
+            ])
+        }
+    }
+}
+
 fn health_json(shared: &Shared) -> Json {
     Json::obj(vec![
+        ("consensus", consensus_json(shared)),
         ("status", Json::str("ok")),
         ("server", Json::str(crate::SERVER_NAME)),
         ("version", Json::str(env!("CARGO_PKG_VERSION"))),
-        ("database", Json::str(shared.db.database_name())),
+        ("database", Json::str(shared.db().database_name())),
         (
             "active_revision",
             shared
-                .db
+                .db()
                 .active_schema_revision()
                 .map(|r| Json::u64(r.id.0))
                 .unwrap_or(Json::Null),
@@ -827,19 +939,19 @@ fn health_json(shared: &Shared) -> Json {
             "uptime_secs",
             Json::u64(shared.started_at.elapsed().as_secs()),
         ),
-        ("change_seq", Json::u64(shared.db.latest_change_seq())),
+        ("change_seq", Json::u64(shared.db().latest_change_seq())),
         ("tls", Json::Bool(shared.tls.is_some())),
         (
             "encrypted_at_rest",
-            Json::Bool(shared.db.engine().is_encrypted()),
+            Json::Bool(shared.db().engine().is_encrypted()),
         ),
         (
             "disk_available_bytes",
-            vazi_core::disk::disk_space(shared.db.dir())
+            vazi_core::disk::disk_space(shared.db().dir())
                 .map(|d| Json::u64(d.available_bytes))
                 .unwrap_or(Json::Null),
         ),
-        ("wal_bytes", Json::u64(shared.db.engine().wal_bytes())),
+        ("wal_bytes", Json::u64(shared.db().engine().wal_bytes())),
         ("wal_health", Json::str(wal_health(shared))),
         ("mtls", Json::str(mtls_mode(shared))),
         (
@@ -890,7 +1002,7 @@ fn wal_health(shared: &Shared) -> &'static str {
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(64 * 1024 * 1024);
-    if shared.db.engine().wal_bytes() > warn {
+    if shared.db().engine().wal_bytes() > warn {
         "warn"
     } else {
         "ok"
@@ -901,6 +1013,7 @@ fn metrics_json(shared: &Shared) -> Json {
     use std::sync::atomic::Ordering::Relaxed;
     let m = &shared.metrics;
     Json::obj(vec![
+        ("consensus", consensus_json(shared)),
         ("queries_total", Json::u64(m.queries_total.load(Relaxed))),
         ("errors_total", Json::u64(m.errors_total.load(Relaxed))),
         (
@@ -931,17 +1044,17 @@ fn metrics_json(shared: &Shared) -> Json {
             "rate_limited_total",
             Json::u64(m.rate_limited_total.load(Relaxed)),
         ),
-        ("wal_bytes", Json::u64(shared.db.engine().wal_bytes())),
-        ("wal_lsn", Json::u64(shared.db.engine().current_lsn())),
-        ("commit_seq", Json::u64(shared.db.engine().commit_seq())),
-        ("change_seq", Json::u64(shared.db.latest_change_seq())),
+        ("wal_bytes", Json::u64(shared.db().engine().wal_bytes())),
+        ("wal_lsn", Json::u64(shared.db().engine().current_lsn())),
+        ("commit_seq", Json::u64(shared.db().engine().commit_seq())),
+        ("change_seq", Json::u64(shared.db().latest_change_seq())),
         (
             "active_sessions",
-            Json::u64(shared.db.list_sessions().len() as u64),
+            Json::u64(shared.db().list_sessions().len() as u64),
         ),
         (
             "active_transactions",
-            Json::u64(shared.db.engine().active_txns() as u64),
+            Json::u64(shared.db().engine().active_txns() as u64),
         ),
         (
             "rest_transactions",
@@ -951,7 +1064,7 @@ fn metrics_json(shared: &Shared) -> Json {
             "uptime_secs",
             Json::u64(shared.started_at.elapsed().as_secs()),
         ),
-        ("database", Json::str(shared.db.database_name())),
+        ("database", Json::str(shared.db().database_name())),
         // Phase B operations monitoring.
         ("tls", Json::Bool(shared.tls.is_some())),
         (
@@ -964,7 +1077,7 @@ fn metrics_json(shared: &Shared) -> Json {
         ),
         (
             "encrypted_at_rest",
-            Json::Bool(shared.db.engine().is_encrypted()),
+            Json::Bool(shared.db().engine().is_encrypted()),
         ),
         ("mtls", Json::str(mtls_mode(shared))),
         (
@@ -1018,33 +1131,33 @@ fn metrics_json(shared: &Shared) -> Json {
         ("wal_health", Json::str(wal_health(shared))),
         (
             "data_dir_bytes",
-            Json::u64(vazi_core::disk::dir_bytes(shared.db.dir())),
+            Json::u64(vazi_core::disk::dir_bytes(shared.db().dir())),
         ),
         (
             "audit_log_bytes",
-            Json::u64(vazi_core::audit::audit_bytes(shared.db.dir())),
+            Json::u64(vazi_core::audit::audit_bytes(shared.db().dir())),
         ),
         (
             "disk_total_bytes",
-            vazi_core::disk::disk_space(shared.db.dir())
+            vazi_core::disk::disk_space(shared.db().dir())
                 .map(|d| Json::u64(d.total_bytes))
                 .unwrap_or(Json::Null),
         ),
         (
             "disk_free_bytes",
-            vazi_core::disk::disk_space(shared.db.dir())
+            vazi_core::disk::disk_space(shared.db().dir())
                 .map(|d| Json::u64(d.free_bytes))
                 .unwrap_or(Json::Null),
         ),
         (
             "disk_available_bytes",
-            vazi_core::disk::disk_space(shared.db.dir())
+            vazi_core::disk::disk_space(shared.db().dir())
                 .map(|d| Json::u64(d.available_bytes))
                 .unwrap_or(Json::Null),
         ),
         (
             "disk_used_percent",
-            vazi_core::disk::disk_space(shared.db.dir())
+            vazi_core::disk::disk_space(shared.db().dir())
                 .map(|d| Json::u64(d.used_percent()))
                 .unwrap_or(Json::Null),
         ),
@@ -1128,8 +1241,17 @@ fn query_endpoint(shared: &Shared, identity: &Identity, request: &Request) -> Ht
     }
     let mut session =
         shared.open_session_as("vazi-http", revision, allow_retired, Some(identity))?;
+    let mut router = RouterState::new(
+        "vazi-http",
+        Some(identity.clone()),
+        revision,
+        allow_retired,
+        shared
+            .db_generation
+            .load(std::sync::atomic::Ordering::SeqCst),
+    );
     shared.metrics.query();
-    let result = session.execute(&sql, &params);
+    let result = shared.execute_routed(&mut session, &mut router, &sql, &params);
     let pinned = session.schema_revision().map(|r| r.0);
     session.disconnect();
     let result = result?;
@@ -1184,7 +1306,16 @@ fn txn_begin(shared: &Shared, identity: &Identity, request: &Request) -> HttpRes
     sweep_rest_txns(shared);
     let mut session =
         shared.open_session_as("vazi-http-txn", revision, allow_retired, Some(identity))?;
-    session.execute(begin_sql, &[])?;
+    let mut router = RouterState::new(
+        "vazi-http-txn",
+        Some(identity.clone()),
+        revision,
+        allow_retired,
+        shared
+            .db_generation
+            .load(std::sync::atomic::Ordering::SeqCst),
+    );
+    shared.execute_routed(&mut session, &mut router, begin_sql, &[])?;
     let pinned = session.schema_revision().map(|r| r.0);
     let (random, _) = crypto::random_bytes(16);
     let id = format!("txn_{}", crypto::hex(&random));
@@ -1192,6 +1323,7 @@ fn txn_begin(shared: &Shared, identity: &Identity, request: &Request) -> HttpRes
         id.clone(),
         RestTxn {
             session,
+            router,
             owner: identity.rate_key(),
             expires_at: Instant::now() + Duration::from_secs(shared.config.rest_txn_ttl_secs),
         },
@@ -1240,7 +1372,7 @@ fn txn_status(shared: &Shared, identity: &Identity, id: &str) -> HttpResult {
     let (revision, in_txn) = with_rest_txn(shared, identity, id, |txn| {
         Ok((
             txn.session.schema_revision().map(|r| r.0),
-            txn.session.in_transaction(),
+            txn.session.in_transaction() || txn.router.in_buffered_txn(),
         ))
     })?;
     Ok((
@@ -1275,8 +1407,11 @@ fn txn_query(shared: &Shared, identity: &Identity, id: &str, request: &Request) 
     }
     shared.metrics.query();
     let (result, pinned) = with_rest_txn(shared, identity, id, |txn| {
-        let result = txn.session.execute(&sql, &params)?;
-        Ok((result, txn.session.schema_revision().map(|r| r.0)))
+        let RestTxn {
+            session, router, ..
+        } = txn;
+        let result = shared.execute_routed(session, router, &sql, &params)?;
+        Ok((result, session.schema_revision().map(|r| r.0)))
     })?;
     Ok((200, result_json(&result, pinned)))
 }
@@ -1303,9 +1438,12 @@ fn txn_finish(shared: &Shared, identity: &Identity, id: &str, commit: bool) -> H
             }
         }
     };
-    let result = txn
-        .session
-        .execute(if commit { "COMMIT" } else { "ROLLBACK" }, &[]);
+    let result = shared.execute_routed(
+        &mut txn.session,
+        &mut txn.router,
+        if commit { "COMMIT" } else { "ROLLBACK" },
+        &[],
+    );
     txn.session.disconnect();
     let result = result?;
     Ok((
@@ -1330,15 +1468,15 @@ fn txn_finish(shared: &Shared, identity: &Identity, id: &str, commit: bool) -> H
 // ---------------------------------------------------------------------------
 
 fn databases_json(shared: &Shared) -> Json {
-    let catalog = shared.db.catalog_snapshot();
+    let catalog = shared.db().catalog_snapshot();
     Json::obj(vec![(
         "databases",
         Json::Array(vec![Json::obj(vec![
-            ("name", Json::str(shared.db.database_name())),
+            ("name", Json::str(shared.db().database_name())),
             (
                 "active_revision",
                 shared
-                    .db
+                    .db()
                     .active_schema_revision()
                     .map(|r| Json::u64(r.id.0))
                     .unwrap_or(Json::Null),
@@ -1346,7 +1484,7 @@ fn databases_json(shared: &Shared) -> Json {
             (
                 "canonical_revision",
                 shared
-                    .db
+                    .db()
                     .canonical_revision()
                     .map(|r| Json::u64(r.0))
                     .unwrap_or(Json::Null),
@@ -1361,23 +1499,23 @@ fn databases_json(shared: &Shared) -> Json {
                         .collect(),
                 ),
             ),
-            ("change_seq", Json::u64(shared.db.latest_change_seq())),
+            ("change_seq", Json::u64(shared.db().latest_change_seq())),
         ])]),
     )])
 }
 
 fn database_json(shared: &Shared, name: &str) -> HttpResult {
-    if name != shared.db.database_name() {
+    if name != shared.db().database_name() {
         return Err(err(
             404,
             ErrorCode::UndefinedTable.as_u32(),
             format!(
                 "database {name:?} does not exist (this server serves {:?})",
-                shared.db.database_name()
+                shared.db().database_name()
             ),
         ));
     }
-    let catalog = shared.db.catalog_snapshot();
+    let catalog = shared.db().catalog_snapshot();
     let tables: Vec<Json> = catalog
         .tables
         .iter()
@@ -1437,11 +1575,11 @@ fn database_json(shared: &Shared, name: &str) -> HttpResult {
     Ok((
         200,
         Json::obj(vec![
-            ("name", Json::str(shared.db.database_name())),
+            ("name", Json::str(shared.db().database_name())),
             (
                 "active_revision",
                 shared
-                    .db
+                    .db()
                     .active_schema_revision()
                     .map(|r| Json::u64(r.id.0))
                     .unwrap_or(Json::Null),
@@ -1484,7 +1622,7 @@ fn schemas_json(shared: &Shared) -> Json {
         (
             "active_revision",
             shared
-                .db
+                .db()
                 .active_schema_revision()
                 .map(|r| Json::u64(r.id.0))
                 .unwrap_or(Json::Null),
@@ -1493,7 +1631,7 @@ fn schemas_json(shared: &Shared) -> Json {
             "revisions",
             Json::Array(
                 shared
-                    .db
+                    .db()
                     .schema_revisions()
                     .iter()
                     .map(revision_summary_json)
@@ -1504,7 +1642,7 @@ fn schemas_json(shared: &Shared) -> Json {
             "branches",
             Json::Array(
                 shared
-                    .db
+                    .db()
                     .schema_branches()
                     .into_iter()
                     .map(|(name, head)| {
@@ -1523,7 +1661,7 @@ fn schema_json(shared: &Shared, revision: &str) -> HttpResult {
     let id: u64 = revision
         .parse()
         .map_err(|_| err(400, 1001, format!("invalid revision {revision:?}")))?;
-    let rev = shared.db.schema_revision(vazi_core::RevisionId(id))?;
+    let rev = shared.db().schema_revision(vazi_core::RevisionId(id))?;
     let mut fields = match revision_summary_json(&rev) {
         Json::Object(fields) => fields,
         _ => unreachable!(),
@@ -1688,12 +1826,13 @@ fn broadcast_migration(shared: &Shared, migration: &Migration) {
 
 fn migration_create(shared: &Shared, identity: &Identity, request: &Request) -> HttpResult {
     require_admin(shared, identity)?;
+    shared.reject_if_consensus("schema migration lifecycle")?;
     let body = request.json_body()?;
     let manifest = body
         .get("manifest")
         .and_then(|v| v.as_str())
         .ok_or_else(|| VaziError::invalid("body.manifest (string) is required"))?;
-    let id = shared.db.create_migration(manifest)?;
+    let id = shared.db().create_migration(manifest)?;
     shared.audit(
         "migration",
         &identity.name,
@@ -1701,7 +1840,7 @@ fn migration_create(shared: &Shared, identity: &Identity, request: &Request) -> 
         "success",
         &format!("migration={id}"),
     );
-    let migration = shared.db.migration(&id)?;
+    let migration = shared.db().migration(&id)?;
     broadcast_migration(shared, &migration);
     Ok((
         201,
@@ -1716,6 +1855,9 @@ fn migration_action(
     request: &Request,
 ) -> HttpResult {
     require_admin(shared, identity)?;
+    if action != "validate" {
+        shared.reject_if_consensus("schema migration lifecycle")?;
+    }
     let body = request.json_body()?;
     let id = body
         .get("id")
@@ -1731,8 +1873,8 @@ fn migration_action(
     );
     match action {
         "validate" => {
-            let report = shared.db.validate_migration(&id)?;
-            let migration = shared.db.migration(&id)?;
+            let report = shared.db().validate_migration(&id)?;
+            let migration = shared.db().migration(&id)?;
             broadcast_migration(shared, &migration);
             Ok((
                 200,
@@ -1786,7 +1928,7 @@ fn migration_action(
         }
         "stage" => {
             let backfill = body.get("backfill").and_then(|v| v.as_bool());
-            let migration = shared.db.stage_migration(&id, backfill)?;
+            let migration = shared.db().stage_migration(&id, backfill)?;
             broadcast_migration(shared, &migration);
             Ok((
                 200,
@@ -1794,7 +1936,7 @@ fn migration_action(
             ))
         }
         "activate" => {
-            let migration = shared.db.activate_migration(&id)?;
+            let migration = shared.db().activate_migration(&id)?;
             broadcast_migration(shared, &migration);
             Ok((
                 200,
@@ -1802,9 +1944,9 @@ fn migration_action(
             ))
         }
         "plan" => {
-            let plan = shared.db.plan_migration(&id)?;
+            let plan = shared.db().plan_migration(&id)?;
             let plan_lines = plan.describe();
-            broadcast_migration(shared, &shared.db.migration(&id)?);
+            broadcast_migration(shared, &shared.db().migration(&id)?);
             Ok((
                 200,
                 Json::obj(vec![
@@ -1827,8 +1969,8 @@ fn migration_action(
             ))
         }
         "drain" => {
-            let leases = shared.db.drain_migration(&id)?;
-            let migration = shared.db.migration(&id)?;
+            let leases = shared.db().drain_migration(&id)?;
+            let migration = shared.db().migration(&id)?;
             broadcast_migration(shared, &migration);
             Ok((
                 200,
@@ -1842,7 +1984,7 @@ fn migration_action(
             ))
         }
         "retire" => {
-            let migration = shared.db.retire_migration(&id)?;
+            let migration = shared.db().retire_migration(&id)?;
             broadcast_migration(shared, &migration);
             Ok((
                 200,
@@ -1850,7 +1992,7 @@ fn migration_action(
             ))
         }
         "rollback" => {
-            let migration = shared.db.rollback_migration(&id)?;
+            let migration = shared.db().rollback_migration(&id)?;
             broadcast_migration(shared, &migration);
             Ok((
                 200,
@@ -1884,7 +2026,7 @@ fn lease_json(lease: &vazi_sql::compat::LeaseInfo) -> Json {
 fn sessions_json(shared: &Shared) -> Json {
     Json::obj(vec![(
         "sessions",
-        Json::Array(shared.db.list_sessions().iter().map(lease_json).collect()),
+        Json::Array(shared.db().list_sessions().iter().map(lease_json).collect()),
     )])
 }
 
@@ -1942,7 +2084,7 @@ fn changes_endpoint(shared: &Shared, request: &Request) -> HttpResult {
         None => 100,
     };
     let table = request.query_param("table");
-    let events = shared.db.changes_since(since, table, limit);
+    let events = shared.db().changes_since(since, table, limit);
     let next_since = events.last().map(|e| e.seq).unwrap_or(since);
     Ok((
         200,
@@ -1952,7 +2094,7 @@ fn changes_endpoint(shared: &Shared, request: &Request) -> HttpResult {
                 Json::Array(events.iter().map(change_event_json).collect()),
             ),
             ("next_since", Json::u64(next_since)),
-            ("latest_seq", Json::u64(shared.db.latest_change_seq())),
+            ("latest_seq", Json::u64(shared.db().latest_change_seq())),
         ]),
     ))
 }
@@ -2466,7 +2608,7 @@ fn parse_timestamp_micros(text: &str) -> Result<i64> {
 // ---------------------------------------------------------------------------
 
 fn evolution_coordinator(shared: &Shared) -> vazi_evolution::EvolutionCoordinator {
-    vazi_evolution::EvolutionCoordinator::new(shared.db.clone())
+    vazi_evolution::EvolutionCoordinator::new(shared.db())
 }
 
 fn evolution_status(shared: &Shared, identity: &Identity) -> HttpResult {
@@ -2507,6 +2649,7 @@ fn evolution_client_register(
     request: &Request,
 ) -> HttpResult {
     require_admin(shared, identity)?;
+    shared.reject_if_consensus("evolution client registry")?;
     let body = request.json_body()?;
     let get_str = |key: &str| -> Result<String> {
         body.get(key)
@@ -2558,6 +2701,7 @@ fn evolution_client_register(
 
 fn evolution_client_delete(shared: &Shared, identity: &Identity, client_id: &str) -> HttpResult {
     require_admin(shared, identity)?;
+    shared.reject_if_consensus("evolution client registry")?;
     let fabric = evolution_coordinator(shared).fabric();
     if fabric.deregister_client(client_id)? {
         Ok((200, Json::obj(vec![("deregistered", Json::Bool(true))])))
@@ -2663,6 +2807,7 @@ fn evolution_gate_request(body: &Json, actor: &str) -> Result<vazi_evolution::Ga
 
 fn evolution_gate_evaluate(shared: &Shared, identity: &Identity, request: &Request) -> HttpResult {
     require_admin(shared, identity)?;
+    shared.reject_if_consensus("evolution gate")?;
     let body = request.json_body()?;
     let gate_request = evolution_gate_request(&body, &identity.name)?;
     let evidence = evolution_coordinator(shared).submit_gate(&gate_request)?;
@@ -2682,6 +2827,7 @@ fn evolution_gate_evaluate(shared: &Shared, identity: &Identity, request: &Reque
 
 fn evolution_gate_approve(shared: &Shared, identity: &Identity, request: &Request) -> HttpResult {
     require_admin(shared, identity)?;
+    shared.reject_if_consensus("evolution gate")?;
     let body = request.json_body()?;
     let evidence_id = body
         .get("evidence_id")
@@ -2704,6 +2850,7 @@ fn evolution_gate_approve(shared: &Shared, identity: &Identity, request: &Reques
 
 fn evolution_gate_apply(shared: &Shared, identity: &Identity, request: &Request) -> HttpResult {
     require_admin(shared, identity)?;
+    shared.reject_if_consensus("evolution gate apply")?;
     let body = request.json_body()?;
     let gate_request = evolution_gate_request(&body, &identity.name)?;
     let outcome = evolution_coordinator(shared).activate(&gate_request)?;

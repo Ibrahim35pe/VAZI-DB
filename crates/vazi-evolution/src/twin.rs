@@ -109,6 +109,34 @@ impl PrivacyBudgetManager {
     pub fn remaining(&self) -> f64 {
         (self.budget - self.spent).max(0.0)
     }
+    /// Basic composition: epsilons add. This is an accounting bound for
+    /// the noised statistic releases, not an end-to-end DP proof for the
+    /// whole twin pipeline (see module docs).
+    pub fn basic_composition_epsilon(&self) -> f64 {
+        self.allocations.iter().map(|(_, e)| *e).sum()
+    }
+    /// Advanced composition bound for the recorded allocations at a
+    /// chosen delta: sqrt(2 ln(1/delta) * sum(eps_i^2)) +
+    /// sum(eps_i * (exp(eps_i)-1)). Returns None for invalid delta.
+    /// Accounting only; it does not upgrade the twin to formal DP.
+    pub fn advanced_composition_epsilon(&self, delta: f64) -> Option<f64> {
+        if !(delta > 0.0 && delta < 1.0) {
+            return None;
+        }
+        let sum_sq: f64 = self.allocations.iter().map(|(_, e)| e * e).sum();
+        let drift: f64 = self
+            .allocations
+            .iter()
+            .map(|(_, e)| e * (e.exp() - 1.0))
+            .sum();
+        Some((2.0 * (1.0 / delta).ln() * sum_sq).sqrt() + drift)
+    }
+    /// zCDP-style rho accounting if each allocation were an
+    /// epsilon-DP Laplace release converted conservatively as
+    /// rho_i = eps_i^2 / 2. Reported for comparison only.
+    pub fn zcdp_rho_accounting(&self) -> f64 {
+        self.allocations.iter().map(|(_, e)| e * e / 2.0).sum()
+    }
 }
 
 /// Privacy report: budget accounting + honest guarantee label.
@@ -116,6 +144,9 @@ impl PrivacyBudgetManager {
 pub struct PrivacyReport {
     pub epsilon_budget: f64,
     pub epsilon_spent: f64,
+    pub basic_composition_epsilon: f64,
+    pub advanced_composition_epsilon_delta_1e6: f64,
+    pub zcdp_rho_accounting: f64,
     pub allocations: Vec<(String, f64)>,
     pub guarantee_en: String,
     pub guarantee_ar: String,
@@ -127,6 +158,11 @@ impl PrivacyReport {
         Self {
             epsilon_budget: m.budget,
             epsilon_spent: m.spent,
+            basic_composition_epsilon: m.basic_composition_epsilon(),
+            advanced_composition_epsilon_delta_1e6: m
+                .advanced_composition_epsilon(1e-6)
+                .unwrap_or(f64::INFINITY),
+            zcdp_rho_accounting: m.zcdp_rho_accounting(),
             allocations: m.allocations.clone(),
             guarantee_en: "DP-style Laplace noise on learned aggregate statistics under the recorded epsilon budget; personal values are generated synthetically and verified absent from the twin. NOT a formal differential-privacy guarantee.".to_string(),
             guarantee_ar: "ضوضاء لابلاس بأسلوب الخصوصية التفاضلية على إحصاءات مجمّعة متعلَّمة ضمن ميزانية إبسيلون المسجَّلة؛ القيم الشخصية مولّدة اصطناعيًا ومُتحقَّق من غيابها عن التوأم. ليست ضمان خصوصية تفاضلية رسميًا.".to_string(),
@@ -140,6 +176,12 @@ impl PrivacyReport {
                 self.epsilon_budget,
                 self.epsilon_spent,
                 self.allocations.len()
+            ),
+            format!(
+                "composition accounting: basic_epsilon={:.4} advanced_epsilon(delta=1e-6)={:.4} zcdp_rho={:.4} (accounting only, not a formal DP proof)",
+                self.basic_composition_epsilon,
+                self.advanced_composition_epsilon_delta_1e6,
+                self.zcdp_rho_accounting
             ),
             format!("guarantee: {}", self.guarantee_en),
             format!("الضمان: {}", self.guarantee_ar),
@@ -552,7 +594,7 @@ impl TwinReport {
             })
             .collect();
         format!(
-            "{{\"dest\":{},\"tables\":{},\"rows_source\":{},\"rows_twin\":{},\"rows_skipped\":{},\"epsilon_budget\":{},\"epsilon_spent\":{},\"guarantee_en\":{},\"guarantee_ar\":{},\"not_guaranteed_en\":{},\"fk_violations\":{},\"utility_score\":{},\"correlation_divergence\":{},\"avg_record_bytes_source\":{},\"avg_record_bytes_twin\":{},\"personal_values_copied\":{},\"exact_rows_copied\":{},\"columns\":[{}]}}",
+            "{{\"dest\":{},\"tables\":{},\"rows_source\":{},\"rows_twin\":{},\"rows_skipped\":{},\"epsilon_budget\":{},\"epsilon_spent\":{},\"basic_composition_epsilon\":{},\"advanced_composition_epsilon_delta_1e6\":{},\"zcdp_rho_accounting\":{},\"guarantee_en\":{},\"guarantee_ar\":{},\"not_guaranteed_en\":{},\"fk_violations\":{},\"utility_score\":{},\"correlation_divergence\":{},\"avg_record_bytes_source\":{},\"avg_record_bytes_twin\":{},\"personal_values_copied\":{},\"exact_rows_copied\":{},\"columns\":[{}]}}",
             json_escape(&self.dest),
             self.tables,
             self.rows_source,
@@ -560,6 +602,9 @@ impl TwinReport {
             self.rows_skipped,
             json_f64(self.privacy.epsilon_budget),
             json_f64(self.privacy.epsilon_spent),
+            json_f64(self.privacy.basic_composition_epsilon),
+            json_f64(self.privacy.advanced_composition_epsilon_delta_1e6),
+            json_f64(self.privacy.zcdp_rho_accounting),
             json_escape(&self.privacy.guarantee_en),
             json_escape(&self.privacy.guarantee_ar),
             json_escape(&self.privacy.not_guaranteed_en),
@@ -1813,5 +1858,24 @@ impl DataSimilarityAnalyzer {
             corr_div_sum / corr_pairs as f64
         };
         (similarity, utility, corr_div, personal_copied, exact_rows)
+    }
+}
+
+#[cfg(test)]
+mod privacy_accounting_tests {
+    use super::PrivacyBudgetManager;
+
+    #[test]
+    fn composition_accounting_is_monotone_and_bounded_by_budget() {
+        let mut m = PrivacyBudgetManager::new(1.0).unwrap();
+        m.allocate("a", 0.25).unwrap();
+        m.allocate("b", 0.25).unwrap();
+        assert!((m.basic_composition_epsilon() - 0.5).abs() < 1e-12);
+        let advanced = m.advanced_composition_epsilon(1e-6).unwrap();
+        assert!(advanced.is_finite() && advanced > 0.0);
+        assert!(m.advanced_composition_epsilon(0.0).is_none());
+        assert!(m.advanced_composition_epsilon(1.0).is_none());
+        assert!((m.zcdp_rho_accounting() - 0.0625).abs() < 1e-12);
+        assert!(m.allocate("too much", 0.6).is_err());
     }
 }

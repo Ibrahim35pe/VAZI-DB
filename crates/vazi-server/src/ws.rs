@@ -124,10 +124,10 @@ pub(crate) fn handle_websocket(
         Json::obj(vec![
             ("type", Json::str("hello")),
             ("server", Json::str(crate::SERVER_NAME)),
-            ("database", Json::str(shared.db.database_name())),
+            ("database", Json::str(shared.db().database_name())),
             ("identity", Json::str(identity.name.clone())),
             ("role", Json::str(identity.role.as_str())),
-            ("change_seq", Json::u64(shared.db.latest_change_seq())),
+            ("change_seq", Json::u64(shared.db().latest_change_seq())),
             (
                 "delivery",
                 Json::str("at-least-once with resume token = change seq"),
@@ -375,7 +375,7 @@ fn handle_client_message(
                     let since = message
                         .get("since")
                         .and_then(|v| v.as_u64())
-                        .unwrap_or_else(|| shared.db.latest_change_seq());
+                        .unwrap_or_else(|| shared.db().latest_change_seq());
                     let table = message
                         .get("table")
                         .and_then(|v| v.as_str())
@@ -387,13 +387,13 @@ fn handle_client_message(
                             ("channel", Json::str("changes")),
                             ("table", table.clone().map(Json::str).unwrap_or(Json::Null)),
                             ("resume_token", Json::u64(since)),
-                            ("latest_seq", Json::u64(shared.db.latest_change_seq())),
+                            ("latest_seq", Json::u64(shared.db().latest_change_seq())),
                         ])
                         .to_string_compact()
                         .as_bytes(),
                     ));
                     let (stop_tx, stop_rx) = mpsc::channel::<()>();
-                    let db = shared.db.clone();
+                    let db = shared.db();
                     let tx = out_tx.clone();
                     *change_pump = Some(std::thread::spawn(move || {
                         let mut cursor = since;
@@ -453,7 +453,7 @@ fn handle_client_message(
                     ));
                     if channel == "migrations" {
                         // Current snapshot so late subscribers see state.
-                        for migration in shared.db.migrations() {
+                        for migration in shared.db().migrations() {
                             let payload = Json::obj(vec![
                                 ("type", Json::str("migration")),
                                 ("migration", migration_json(&migration)),

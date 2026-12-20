@@ -77,6 +77,26 @@ fn run(args: &[String]) -> Result<(), String> {
                     .map_err(|e| e.to_string())?;
                 i += 2;
             }
+            "--consensus-id" => {
+                config.consensus = true;
+                config.consensus_id =
+                    Some(value(i)?.parse().map_err(|_| "invalid --consensus-id")?);
+                i += 2;
+            }
+            "--consensus-listen" => {
+                config.consensus = true;
+                config.consensus_listen = Some(value(i)?);
+                i += 2;
+            }
+            "--consensus-peers" => {
+                config.consensus = true;
+                config.consensus_peers = Some(value(i)?);
+                i += 2;
+            }
+            "--consensus-secret-file" => {
+                config.consensus_secret_file = Some(PathBuf::from(value(i)?));
+                i += 2;
+            }
             "--rate-limit" => {
                 config.rate_limit_per_minute =
                     value(i)?.parse().map_err(|_| "invalid --rate-limit")?;
@@ -84,7 +104,7 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             "--help" | "-h" => {
                 println!(
-                    "vazi-server {}\nusage: vazi-server [--config file] [--host H] [--port P] [--http-port P|off] [--pg-port P|off] [--rate-limit N] [--data-dir D] [--database NAME] [--allow-anonymous]\nenv: VAZI_HOST VAZI_PORT VAZI_HTTP_PORT VAZI_PG_PORT VAZI_RATE_LIMIT_PER_MINUTE VAZI_DATA_DIR VAZI_DATABASE VAZI_ADMIN_USER VAZI_ADMIN_PASSWORD VAZI_ALLOW_ANONYMOUS",
+                    "vazi-server {}\nusage: vazi-server [--config file] [--host H] [--port P] [--http-port P|off] [--pg-port P|off] [--rate-limit N] [--data-dir D] [--database NAME] [--allow-anonymous] [--consensus-id N --consensus-listen HOST:PORT --consensus-peers 1=HOST:PORT,2=HOST:PORT,... [--consensus-secret-file PATH]]\nenv: VAZI_HOST VAZI_PORT VAZI_HTTP_PORT VAZI_PG_PORT VAZI_RATE_LIMIT_PER_MINUTE VAZI_DATA_DIR VAZI_DATABASE VAZI_ADMIN_USER VAZI_ADMIN_PASSWORD VAZI_ALLOW_ANONYMOUS VAZI_CONSENSUS VAZI_CONSENSUS_ID VAZI_CONSENSUS_LISTEN VAZI_CONSENSUS_PEERS VAZI_CONSENSUS_SECRET VAZI_CONSENSUS_SECRET_FILE",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());

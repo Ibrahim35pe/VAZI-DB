@@ -13,7 +13,9 @@
 
 pub mod auth;
 pub mod backup;
+pub mod blob;
 pub(crate) mod codec;
+pub(crate) mod consensus;
 pub mod http;
 pub mod json;
 pub mod pg;
@@ -28,8 +30,7 @@ use std::io::Write as _;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tls::ConnStream;
 use vazi_core::{
@@ -132,6 +133,39 @@ pub struct ServerConfig {
     pub encryption_passphrase: Option<String>,
     pub admin_username: String,
     pub admin_password: Option<String>,
+    /// Consensus (Raft HA) mode: writes on every frontend route
+    /// through `vazi-consensus` instead of executing locally.
+    /// Layout changes in this mode: the database lives in
+    /// `<data_dir>/db` and Raft state in `<data_dir>/raft`
+    /// (auth/tokens/blobs stay in `<data_dir>`). See
+    /// docs/CONSENSUS_HA.md. Default off; non-consensus behaviour
+    /// is unchanged.
+    pub consensus: bool,
+    /// This node's Raft id (nonzero, unique in the cluster).
+    pub consensus_id: Option<u64>,
+    /// Raft listen address `host:port` (IP literal).
+    pub consensus_listen: Option<String>,
+    /// Bootstrap members `1=host:port,2=host:port,...`. Includes
+    /// this node for a fresh cluster; excludes it when joining an
+    /// existing cluster as a learner (then `add-member` via the
+    /// consensus client commits it into the config).
+    pub consensus_peers: Option<String>,
+    /// File holding the shared cluster secret (alternative to
+    /// env `VAZI_CONSENSUS_SECRET`; never in the config file
+    /// itself). Without a secret the consensus wire is plaintext.
+    pub consensus_secret_file: Option<PathBuf>,
+    /// Propose/read-barrier timeout in seconds. Default 10.
+    pub consensus_timeout_secs: u64,
+    /// Applied entries between automatic snapshots (0 = off).
+    pub consensus_snapshot_threshold: u64,
+    /// Snapshots retained per node. Default 3.
+    pub consensus_snapshot_retention: usize,
+    /// fsync Raft log/state before acknowledging. Default true;
+    /// false voids the durability guarantee on power loss.
+    pub consensus_sync: bool,
+    pub consensus_election_timeout_min_ms: u64,
+    pub consensus_election_timeout_max_ms: u64,
+    pub consensus_heartbeat_ms: u64,
 }
 
 impl Default for ServerConfig {
@@ -167,6 +201,18 @@ impl Default for ServerConfig {
             encryption_passphrase: None,
             admin_username: "admin".to_string(),
             admin_password: None,
+            consensus: false,
+            consensus_id: None,
+            consensus_listen: None,
+            consensus_peers: None,
+            consensus_secret_file: None,
+            consensus_timeout_secs: 10,
+            consensus_snapshot_threshold: 1024,
+            consensus_snapshot_retention: 3,
+            consensus_sync: true,
+            consensus_election_timeout_min_ms: 300,
+            consensus_election_timeout_max_ms: 600,
+            consensus_heartbeat_ms: 50,
         }
     }
 }
@@ -272,6 +318,49 @@ impl ServerConfig {
                     "encryption_passphrase must come from VAZI_ENCRYPTION_PASSPHRASE, not the config file",
                 ))
             }
+            "consensus" => self.consensus = parse_bool(value).ok_or_else(|| bad("consensus"))?,
+            "consensus_id" => {
+                self.consensus_id = Some(value.parse().map_err(|_| bad("consensus_id"))?)
+            }
+            "consensus_listen" => self.consensus_listen = Some(value.to_string()),
+            "consensus_peers" => self.consensus_peers = Some(value.to_string()),
+            "consensus_secret_file" => {
+                self.consensus_secret_file = Some(PathBuf::from(value))
+            }
+            "consensus_secret" => {
+                return Err(VaziError::invalid(
+                    "consensus_secret must come from VAZI_CONSENSUS_SECRET or consensus_secret_file, not the config file",
+                ))
+            }
+            "consensus_timeout_secs" => {
+                self.consensus_timeout_secs =
+                    value.parse().map_err(|_| bad("consensus_timeout_secs"))?
+            }
+            "consensus_snapshot_threshold" => {
+                self.consensus_snapshot_threshold =
+                    value.parse().map_err(|_| bad("consensus_snapshot_threshold"))?
+            }
+            "consensus_snapshot_retention" => {
+                self.consensus_snapshot_retention =
+                    value.parse().map_err(|_| bad("consensus_snapshot_retention"))?
+            }
+            "consensus_sync" => {
+                self.consensus_sync = parse_bool(value).ok_or_else(|| bad("consensus_sync"))?
+            }
+            "consensus_election_timeout_min_ms" => {
+                self.consensus_election_timeout_min_ms = value
+                    .parse()
+                    .map_err(|_| bad("consensus_election_timeout_min_ms"))?
+            }
+            "consensus_election_timeout_max_ms" => {
+                self.consensus_election_timeout_max_ms = value
+                    .parse()
+                    .map_err(|_| bad("consensus_election_timeout_max_ms"))?
+            }
+            "consensus_heartbeat_ms" => {
+                self.consensus_heartbeat_ms =
+                    value.parse().map_err(|_| bad("consensus_heartbeat_ms"))?
+            }
             "admin_username" => self.admin_username = value.to_string(),
             // Deliberately not accepted from a config file: secrets come
             // from the environment or the CLI, not a file in a repo.
@@ -321,6 +410,21 @@ impl ServerConfig {
             ("VAZI_ARGON2_M_KIB", "argon2_m_kib"),
             ("VAZI_ARGON2_T_COST", "argon2_t_cost"),
             ("VAZI_ARGON2_P_LANES", "argon2_p_lanes"),
+            ("VAZI_CONSENSUS", "consensus"),
+            ("VAZI_CONSENSUS_ID", "consensus_id"),
+            ("VAZI_CONSENSUS_LISTEN", "consensus_listen"),
+            ("VAZI_CONSENSUS_PEERS", "consensus_peers"),
+            ("VAZI_CONSENSUS_SECRET_FILE", "consensus_secret_file"),
+            ("VAZI_CONSENSUS_TIMEOUT_SECS", "consensus_timeout_secs"),
+            (
+                "VAZI_CONSENSUS_SNAPSHOT_THRESHOLD",
+                "consensus_snapshot_threshold",
+            ),
+            (
+                "VAZI_CONSENSUS_SNAPSHOT_RETENTION",
+                "consensus_snapshot_retention",
+            ),
+            ("VAZI_CONSENSUS_SYNC", "consensus_sync"),
         ];
         for (env, key) in pairs {
             if let Ok(value) = std::env::var(env) {
@@ -394,6 +498,47 @@ impl ServerConfig {
             return Err(VaziError::invalid(
                 "argon2 parameters must be m_kib >= 8, t_cost >= 1, p_lanes >= 1 (OWASP default m=19456,t=2,p=1)",
             ));
+        }
+        if self.consensus {
+            match self.consensus_id {
+                None | Some(0) => {
+                    return Err(VaziError::invalid(
+                        "consensus mode needs consensus_id (nonzero, unique per node)",
+                    ))
+                }
+                _ => {}
+            }
+            if self.consensus_listen.is_none() {
+                return Err(VaziError::invalid(
+                    "consensus mode needs consensus_listen (host:port)",
+                ));
+            }
+            match &self.consensus_peers {
+                None => {
+                    return Err(VaziError::invalid(
+                        "consensus mode needs consensus_peers (id=host:port,...)",
+                    ))
+                }
+                Some(peers) => {
+                    consensus::parse_consensus_peers(peers)?;
+                }
+            }
+            if self.consensus_timeout_secs == 0 {
+                return Err(VaziError::invalid("consensus_timeout_secs must be > 0"));
+            }
+            if self.consensus_snapshot_retention == 0 {
+                return Err(VaziError::invalid(
+                    "consensus_snapshot_retention must be > 0",
+                ));
+            }
+            if self.consensus_election_timeout_min_ms == 0
+                || self.consensus_election_timeout_max_ms < self.consensus_election_timeout_min_ms
+                || self.consensus_heartbeat_ms == 0
+            {
+                return Err(VaziError::invalid(
+                    "consensus election/heartbeat timeouts must be positive with max >= min",
+                ));
+            }
         }
         if self.pbkdf2_iterations < 1000 {
             return Err(VaziError::invalid(
@@ -487,12 +632,22 @@ impl Identity {
 
 pub(crate) struct RestTxn {
     pub session: Session,
+    pub router: consensus::RouterState,
     pub owner: String,
     pub expires_at: Instant,
 }
 
 pub(crate) struct Shared {
-    pub db: Arc<VaziDb>,
+    /// Current database handle. Swapped (with a generation bump)
+    /// when a consensus snapshot restore replaces the database
+    /// directory; always fetch through `Shared::db()` instead of
+    /// caching, or you may read the superseded copy.
+    pub db_handle: Arc<RwLock<Arc<VaziDb>>>,
+    pub db_generation: Arc<AtomicU64>,
+    /// Unique id for this server instance (PG LISTEN registry key).
+    pub instance_id: u64,
+    /// Raft runtime in consensus mode; None = local execution.
+    pub consensus: Option<Arc<consensus::ConsensusRuntime>>,
     pub auth: AuthStore,
     pub tokens: tokens::TokenStore,
     pub config: ServerConfig,
@@ -501,6 +656,8 @@ pub(crate) struct Shared {
     pub started_at: Instant,
     /// REST transactions by id (Phase 9).
     pub rest_txns: Mutex<HashMap<String, RestTxn>>,
+    /// Streaming blob store under <data_dir>/blobs (see blob module).
+    pub blobs: blob::BlobStore,
     /// Fixed-window rate limiter: key -> (window_start_unix_secs, count).
     pub rate_windows: Mutex<HashMap<String, (u64, u32)>>,
     /// WebSocket broadcast subscribers: (id, channel, sender of JSON text).
@@ -517,9 +674,24 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    /// Phase 13 audit append (persisted in the data dir, no secrets).
+    /// The current database handle (see `db_handle`).
+    pub fn db(&self) -> Arc<VaziDb> {
+        self.db_handle.read().unwrap().clone()
+    }
+
+    /// Phase 13 audit append (persisted in the server data dir,
+    /// no secrets). In consensus mode this is the node-local root
+    /// directory, not the replicated `<data_dir>/db`, so audit
+    /// history survives snapshot restores.
     pub fn audit(&self, category: &str, actor: &str, action: &str, outcome: &str, detail: &str) {
-        self.db.audit(category, actor, action, outcome, detail);
+        let _ = vazi_core::audit::append(
+            &self.config.data_dir,
+            category,
+            actor,
+            action,
+            outcome,
+            detail,
+        );
     }
 
     /// Fixed-window (60s) per-key rate limit. 0 configured = unlimited.
@@ -670,11 +842,11 @@ impl Shared {
         identity: Option<&Identity>,
     ) -> Result<Session> {
         let mut options = ConnectOptions::new(client_name, env!("CARGO_PKG_VERSION"));
-        options.database = Some(self.db.database_name().to_string());
+        options.database = Some(self.db().database_name().to_string());
         options.schema_revision = revision.map(RevisionId);
         options.allow_retired = allow_retired;
         options.lease_ttl_millis = self.config.lease_ttl_millis;
-        let mut session = self.db.connect(options)?;
+        let mut session = self.db().connect(options)?;
         if let Some(identity) = identity {
             session.set_identity(&identity.name, identity.role == Role::Admin);
         }
@@ -689,14 +861,35 @@ pub struct ServerHandle {
     pub http_addr: Option<std::net::SocketAddr>,
     /// PostgreSQL-wire listener address, if enabled.
     pub pg_addr: Option<std::net::SocketAddr>,
+    /// Raft consensus listen address, in consensus mode.
+    pub consensus_addr: Option<std::net::SocketAddr>,
     shutdown: Arc<AtomicBool>,
     joins: Vec<std::thread::JoinHandle<()>>,
+    /// Database handle as opened at startup. In consensus mode a
+    /// snapshot restore can swap the live database; use
+    /// `current_db()` for the live handle.
     pub db: Arc<VaziDb>,
+    shared: Arc<Shared>,
     /// Exclusive data-directory lock for this server's lifetime.
     _dir_lock: Option<vazi_storage::DataDirLock>,
 }
 
 impl ServerHandle {
+    /// Live database handle (follows consensus snapshot restores).
+    pub fn current_db(&self) -> Arc<VaziDb> {
+        self.shared.db()
+    }
+
+    /// Consensus status text (`id=.. role=.. term=.. leader=..
+    /// commit_index=.. last_applied=..`), or None when consensus
+    /// mode is off.
+    pub fn consensus_status(&self) -> Option<String> {
+        self.shared
+            .consensus
+            .as_ref()
+            .map(|runtime| runtime.status().to_text())
+    }
+
     /// Graceful shutdown: stop accepting on all listeners, let the
     /// accept loops exit. In-flight connection threads finish their
     /// current request and exit on the next frame boundary / client
@@ -713,6 +906,9 @@ impl ServerHandle {
         }
         for join in self.joins.drain(..) {
             let _ = join.join();
+        }
+        if let Some(runtime) = &self.shared.consensus {
+            runtime.shutdown();
         }
         // Release the data-directory lock explicitly; the database
         // handle in this struct drops right after.
@@ -751,10 +947,31 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| "vazi".to_string())
     });
+    // Consensus layout: database in <data_dir>/db, Raft state in
+    // <data_dir>/raft, so snapshot restore can swap the database
+    // directory without touching auth/tokens/blobs or the data-dir
+    // lock. Refuse a legacy single-node layout instead of silently
+    // starting an empty cluster database next to real data.
+    let db_dir = if config.consensus {
+        let nested = config.data_dir.join("db");
+        let legacy_db =
+            config.data_dir.join("data.vazi").exists() || config.data_dir.join("wal.log").exists();
+        if legacy_db && !nested.join("data.vazi").exists() {
+            return Err(VaziError::invalid(format!(
+                "consensus mode expects the database in {}/db, but {} looks like a single-node data directory; stop the server, move the database files into a db/ subdirectory (auth/tokens stay at the top), or start consensus with a fresh data_dir and let the cluster replicate/snapshot into it",
+                config.data_dir.display(),
+                config.data_dir.display()
+            )));
+        }
+        std::fs::create_dir_all(&nested)?;
+        nested
+    } else {
+        config.data_dir.clone()
+    };
     let db = VaziDb::open_named_with_config(
-        &config.data_dir,
+        &db_dir,
         &db_name,
-        encryption,
+        encryption.clone(),
         config.max_record_bytes,
     )?;
     let auth = AuthStore::open_with_params(
@@ -848,7 +1065,7 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
                     ),
                 );
             }
-            let key = wal_archive_key(&config, db.engine().is_encrypted())?;
+            let key = wal_archive_key(&config, &db_dir, db.engine().is_encrypted())?;
             Some((archive_dir.clone(), key))
         }
         None => None,
@@ -866,8 +1083,34 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
     };
     let pg_addr = pg_listener.as_ref().map(|l| l.local_addr()).transpose()?;
     let shutdown = Arc::new(AtomicBool::new(false));
+    // Streaming blob store: creates <data_dir>/blobs, sweeps expired
+    // incomplete uploads and crash orphans before serving.
+    let blobs = blob::BlobStore::open(&config.data_dir)?;
+    let db_handle = Arc::new(RwLock::new(db.clone()));
+    let db_generation = Arc::new(AtomicU64::new(0));
+    // Consensus node starts before any client listener accepts:
+    // a node that cannot join the cluster must not take writes.
+    let consensus_runtime = if config.consensus {
+        Some(Arc::new(consensus::start_consensus(
+            &config,
+            db.clone(),
+            db_handle.clone(),
+            db_generation.clone(),
+            encryption.clone(),
+            &db_name,
+        )?))
+    } else {
+        None
+    };
+    let consensus_addr = consensus_runtime
+        .as_ref()
+        .map(|runtime| runtime.listen_addr);
+    static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
     let shared = Arc::new(Shared {
-        db: db.clone(),
+        db_handle,
+        db_generation,
+        instance_id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::SeqCst),
+        consensus: consensus_runtime,
         auth,
         tokens: token_store,
         config,
@@ -875,6 +1118,7 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
         metrics: Metrics::default(),
         started_at: Instant::now(),
         rest_txns: Mutex::new(HashMap::new()),
+        blobs,
         rate_windows: Mutex::new(HashMap::new()),
         broadcast: Mutex::new(Vec::new()),
         next_subscriber: AtomicU64::new(1),
@@ -886,11 +1130,14 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
         "info",
         "server_listening",
         &format!(
-            "addr={addr} http_addr={} pg_addr={} database={} protocol=VZP/1+HTTP/1.1+WS tls={} mtls={} wal_archive={}",
+            "addr={addr} http_addr={} pg_addr={} consensus_addr={} database={} protocol=VZP/1+HTTP/1.1+WS tls={} mtls={} wal_archive={}",
             http_addr
                 .map(|a| a.to_string())
                 .unwrap_or_else(|| "off".into()),
             pg_addr
+                .map(|a| a.to_string())
+                .unwrap_or_else(|| "off".into()),
+            consensus_addr
                 .map(|a| a.to_string())
                 .unwrap_or_else(|| "off".into()),
             db.database_name(),
@@ -940,9 +1187,11 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
         addr,
         http_addr,
         pg_addr,
+        consensus_addr,
         shutdown,
         joins,
         db,
+        shared,
         _dir_lock: Some(dir_lock),
     })
 }
@@ -953,17 +1202,17 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
 /// `VAZI_ENCRYPTION_KEY_HEX`). Plaintext databases archive keyless.
 fn wal_archive_key(
     config: &ServerConfig,
+    db_dir: &Path,
     db_encrypted: bool,
 ) -> Result<Option<vazi_crypto::AeadKey>> {
     if !db_encrypted {
         return Ok(None);
     }
     if let Some(passphrase) = &config.encryption_passphrase {
-        let header =
-            vazi_storage::buffer_pool::read_enc_header(&config.data_dir.join("data.vazi"))?
-                .ok_or_else(|| {
-                    VaziError::corrupt("database reports encrypted but has no encryption header")
-                })?;
+        let header = vazi_storage::buffer_pool::read_enc_header(&db_dir.join("data.vazi"))?
+            .ok_or_else(|| {
+                VaziError::corrupt("database reports encrypted but has no encryption header")
+            })?;
         return vazi_crypto::derive_key(passphrase, &header.salt, header.params).map(Some);
     }
     if let Ok(hex) = std::env::var("VAZI_ENCRYPTION_KEY_HEX") {
@@ -1029,7 +1278,10 @@ fn wal_archive_once(
     key: Option<&vazi_crypto::AeadKey>,
     last_archived: &mut Option<(u64, u64)>,
 ) {
-    match backup::archive_wal_snapshot(&shared.config.data_dir, archive_dir, key, last_archived) {
+    // The WAL lives in the database directory (<data_dir>/db in
+    // consensus mode, <data_dir> otherwise).
+    let db_dir = shared.db().dir().to_path_buf();
+    match backup::archive_wal_snapshot(&db_dir, archive_dir, key, last_archived) {
         Ok(Some(info)) => {
             shared
                 .metrics
@@ -1238,8 +1490,37 @@ struct Connection {
     username: Option<String>,
     role: Option<Role>,
     session: Option<Session>,
+    /// Consensus routing state for this connection's session.
+    router: Option<consensus::RouterState>,
     prepared: HashMap<u64, String>,
     next_prepared: u64,
+}
+
+impl Connection {
+    /// (Re)create the router after authentication, carrying the
+    /// identity and schema pin from HELLO.
+    fn init_router(&mut self, shared: &Shared) {
+        let hello = self.hello.as_ref().expect("hello before router");
+        let identity = match (&self.username, self.role) {
+            (Some(username), Some(role)) => Some(Identity {
+                name: username.clone(),
+                role,
+                kind: if username == "anonymous" {
+                    "anonymous"
+                } else {
+                    "user"
+                },
+            }),
+            _ => None,
+        };
+        self.router = Some(consensus::RouterState::new(
+            &hello.client_name,
+            identity,
+            hello.schema_revision,
+            hello.allow_retired,
+            shared.db_generation.load(Ordering::SeqCst),
+        ));
+    }
 }
 
 fn send_error(stream: &mut ConnStream, code: u32, message: &str, fatal: bool) -> Result<()> {
@@ -1262,6 +1543,7 @@ fn handle_connection(mut stream: ConnStream, shared: &Shared) -> Result<()> {
         username: None,
         role: None,
         session: None,
+        router: None,
         prepared: HashMap::new(),
         next_prepared: 1,
     };
@@ -1334,13 +1616,13 @@ fn dispatch(
                     "client_name and client_version are required in HELLO",
                 ));
             }
-            if !hello.database.is_empty() && hello.database != shared.db.database_name() {
+            if !hello.database.is_empty() && hello.database != shared.db().database_name() {
                 return Err(VaziError::new(
                     ErrorCode::UndefinedTable,
                     format!(
                         "database {:?} does not exist (this is {:?})",
                         hello.database,
-                        shared.db.database_name()
+                        shared.db().database_name()
                     ),
                 ));
             }
@@ -1350,8 +1632,8 @@ fn dispatch(
                 negotiated_version: negotiated,
                 server_name: SERVER_NAME.to_string(),
                 server_version: env!("CARGO_PKG_VERSION").to_string(),
-                database: shared.db.database_name().to_string(),
-                active_revision: shared.db.active_schema_revision().map(|r| r.id.0),
+                database: shared.db().database_name().to_string(),
+                active_revision: shared.db().active_schema_revision().map(|r| r.id.0),
                 auth_required: !shared.config.allow_anonymous,
                 max_frame: shared.config.max_frame as u32,
                 pinned_revision: None,
@@ -1366,6 +1648,7 @@ fn dispatch(
                 hello_ok.lease_id = session.lease_id();
                 hello_ok.role = Some(Role::Admin);
                 conn.session = Some(session);
+                conn.init_router(shared);
             }
             write_frame(stream, msg::HELLO_OK, &hello_ok.encode())?;
             Ok(true)
@@ -1407,6 +1690,7 @@ fn dispatch(
                 lease_id: session.lease_id(),
             };
             conn.session = Some(session);
+            conn.init_router(shared);
             log(
                 "info",
                 "client_authenticated",
@@ -1471,11 +1755,11 @@ fn dispatch(
 fn open_session(shared: &Shared, conn: &Connection) -> Result<Session> {
     let hello = conn.hello.as_ref().expect("hello before session");
     let mut options = ConnectOptions::new(&hello.client_name, &hello.client_version);
-    options.database = Some(shared.db.database_name().to_string());
+    options.database = Some(shared.db().database_name().to_string());
     options.schema_revision = hello.schema_revision.map(RevisionId);
     options.allow_retired = hello.allow_retired;
     options.lease_ttl_millis = shared.config.lease_ttl_millis;
-    let mut session = shared.db.connect(options)?;
+    let mut session = shared.db().connect(options)?;
     if let (Some(username), Some(role)) = (&conn.username, conn.role) {
         session.set_identity(username, role == Role::Admin);
     }
@@ -1538,7 +1822,7 @@ pub(crate) fn check_role(role: Role, sql: &str) -> Result<()> {
 
 fn handle_query_message(
     stream: &mut ConnStream,
-    _shared: &Shared,
+    shared: &Shared,
     conn: &mut Connection,
     msg_type: u8,
     payload: &[u8],
@@ -1552,7 +1836,7 @@ fn handle_query_message(
             r.finish()?;
             if let Err(e) = check_role(role, &sql) {
                 if e.code == ErrorCode::PermissionDenied {
-                    _shared.audit(
+                    shared.audit(
                         "permission",
                         conn.username.as_deref().unwrap_or("unknown"),
                         "statement_denied",
@@ -1562,9 +1846,13 @@ fn handle_query_message(
                 }
                 return Err(e);
             }
-            let session = conn.session.as_mut().expect("session checked");
-            _shared.metrics.query();
-            let result = session.execute(&sql, &params)?;
+            shared.metrics.query();
+            let Connection {
+                session, router, ..
+            } = conn;
+            let session = session.as_mut().expect("session checked");
+            let router = router.as_mut().expect("router checked");
+            let result = shared.execute_routed(session, router, &sql, &params)?;
             send_result(stream, &result, session.schema_revision().map(|r| r.0))
         }
         msg::PREPARE => {
@@ -1573,7 +1861,7 @@ fn handle_query_message(
             r.finish()?;
             if let Err(e) = check_role(role, &sql) {
                 if e.code == ErrorCode::PermissionDenied {
-                    _shared.audit(
+                    shared.audit(
                         "permission",
                         conn.username.as_deref().unwrap_or("unknown"),
                         "statement_denied",
@@ -1602,7 +1890,7 @@ fn handle_query_message(
                 })?;
             if let Err(e) = check_role(role, &sql) {
                 if e.code == ErrorCode::PermissionDenied {
-                    _shared.audit(
+                    shared.audit(
                         "permission",
                         conn.username.as_deref().unwrap_or("unknown"),
                         "statement_denied",
@@ -1612,9 +1900,13 @@ fn handle_query_message(
                 }
                 return Err(e);
             }
-            let session = conn.session.as_mut().expect("session checked");
-            _shared.metrics.query();
-            let result = session.execute(&sql, &params)?;
+            shared.metrics.query();
+            let Connection {
+                session, router, ..
+            } = conn;
+            let session = session.as_mut().expect("session checked");
+            let router = router.as_mut().expect("router checked");
+            let result = shared.execute_routed(session, router, &sql, &params)?;
             send_result(stream, &result, session.schema_revision().map(|r| r.0))
         }
         msg::CLOSE_PREPARED => {
@@ -1639,8 +1931,14 @@ fn handle_query_message(
                     )))
                 }
             };
-            let session = conn.session.as_mut().expect("session checked");
-            let result = session.execute(sql, &[])?;
+            let result = {
+                let Connection {
+                    session, router, ..
+                } = conn;
+                let session = session.as_mut().expect("session checked");
+                let router = router.as_mut().expect("router checked");
+                shared.execute_routed(session, router, sql, &[])?
+            };
             send_ok(stream, &result.message, result.rows_affected, conn)
         }
         msg::COMMIT | msg::ROLLBACK => {
@@ -1651,8 +1949,14 @@ fn handle_query_message(
             } else {
                 "ROLLBACK"
             };
-            let session = conn.session.as_mut().expect("session checked");
-            let result = session.execute(sql, &[])?;
+            let result = {
+                let Connection {
+                    session, router, ..
+                } = conn;
+                let session = session.as_mut().expect("session checked");
+                let router = router.as_mut().expect("router checked");
+                shared.execute_routed(session, router, sql, &[])?
+            };
             send_ok(stream, &result.message, result.rows_affected, conn)
         }
         _ => unreachable!(),
@@ -1666,7 +1970,15 @@ fn send_ok(
     conn: &Connection,
 ) -> Result<()> {
     let (pinned, in_txn) = match &conn.session {
-        Some(s) => (s.schema_revision().map(|r| r.0), s.in_transaction()),
+        Some(s) => (
+            s.schema_revision().map(|r| r.0),
+            s.in_transaction()
+                || conn
+                    .router
+                    .as_ref()
+                    .map(|router| router.in_buffered_txn())
+                    .unwrap_or(false),
+        ),
         None => (None, false),
     };
     let mut w = Writer::new();

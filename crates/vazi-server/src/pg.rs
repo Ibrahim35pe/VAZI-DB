@@ -21,8 +21,9 @@
 //! ('X'), and role enforcement identical to VZP/REST. With
 //! `tls_require`, a plaintext startup is refused.
 
+use crate::consensus::RouterState;
 use crate::tls::ConnStream;
-use crate::{check_role, log, Shared};
+use crate::{check_role, log, Identity, Shared};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -622,7 +623,7 @@ fn array_oid_for(elem_oid: u32) -> Option<u32> {
 }
 
 fn catalog_view(shared: &Shared) -> CatalogView {
-    let catalog = shared.db.catalog_snapshot();
+    let catalog = shared.db().catalog_snapshot();
     let mut view = CatalogView::default();
     for table in &catalog.tables {
         let mut columns = Vec::new();
@@ -2856,7 +2857,7 @@ fn catalog_relation(
     settings: &HashMap<String, String>,
 ) -> CatalogRelation {
     let view = catalog_view(shared);
-    let database = shared.db.database_name().to_string();
+    let database = shared.db().database_name().to_string();
     match relation {
         "information_schema.tables" => {
             let columns = vec![
@@ -4312,6 +4313,9 @@ enum ListenOp {
 
 struct Conn {
     session: Session,
+    /// Consensus routing state (buffered explicit/implicit
+    /// transactions); inert when consensus mode is off.
+    router: RouterState,
     role: Role,
     username: String,
     database: String,
@@ -4492,7 +4496,13 @@ impl Conn {
         check_role(self.role, sql).map_err(PgError::from)?;
         let was_in_txn = self.session.in_transaction();
         shared.metrics.query();
-        let result = self.session.execute(sql, params).map_err(PgError::from)?;
+        // Consensus mode: writes propose to Raft (followers
+        // forward), reads barrier-then-local, explicit/implicit
+        // transactions buffer and commit as one atomic batch.
+        // Off: plain local execution, unchanged.
+        let result = shared
+            .execute_routed(&mut self.session, &mut self.router, sql, params)
+            .map_err(PgError::from)?;
         self.after_sql_success(sql, &result, was_in_txn);
         Ok(result)
     }
@@ -4586,6 +4596,9 @@ impl Conn {
                     ));
                 }
                 shared.metrics.query();
+                if !self.session.in_transaction() {
+                    shared.consensus_read_barrier().map_err(PgError::from)?;
+                }
                 let result =
                     execute_catalog_query(shared, query, params, &self.username, &self.settings)?;
                 let tag = format!("SELECT {}", result.rows.len());
@@ -4599,6 +4612,9 @@ impl Conn {
                     ));
                 }
                 shared.metrics.query();
+                if !self.session.in_transaction() {
+                    shared.consensus_read_barrier().map_err(PgError::from)?;
+                }
                 let result = self.execute_scalar(items, params)?;
                 let tag = format!("SELECT {}", result.rows.len());
                 Ok(CachedOutcome { result, tag })
@@ -5417,10 +5433,12 @@ impl Conn {
         let count = rows.len();
 
         // Atomic insert: wrap in a transaction when in autocommit.
+        // Routed, so in consensus mode the chunk inserts buffer
+        // and COMMIT proposes them as one atomic Raft batch.
         let wrap_txn = !self.session.in_transaction();
         if wrap_txn {
-            self.session
-                .execute("BEGIN", &[])
+            shared
+                .execute_routed(&mut self.session, &mut self.router, "BEGIN", &[])
                 .map_err(|e| Flow::Pg(PgError::from(e)))?;
         }
         let insert_result = (|| -> std::result::Result<(), PgError> {
@@ -5457,9 +5475,8 @@ impl Conn {
             Ok(()) => {
                 if wrap_txn {
                     let was_in_txn = true;
-                    let result = self
-                        .session
-                        .execute("COMMIT", &[])
+                    let result = shared
+                        .execute_routed(&mut self.session, &mut self.router, "COMMIT", &[])
                         .map_err(|e| Flow::Pg(PgError::from(e)))?;
                     self.after_sql_success("COMMIT", &result, was_in_txn);
                 }
@@ -5470,7 +5487,8 @@ impl Conn {
             }
             Err(error) => {
                 if wrap_txn {
-                    let _ = self.session.execute("ROLLBACK", &[]);
+                    let _ =
+                        shared.execute_routed(&mut self.session, &mut self.router, "ROLLBACK", &[]);
                     self.pending_notifies.clear();
                     self.pending_listen_ops.clear();
                     self.txn_failed = false;
@@ -5852,17 +5870,36 @@ fn send_error(stream: &mut PgStream, severity: &str, error: &PgError) {
 
 impl Conn {
     /// Open the implicit transaction for an extended batch if needed.
-    fn begin_extended_batch(&mut self) {
+    /// In consensus mode this starts a buffered transaction that
+    /// proposes as one atomic batch at Sync; a barrier failure
+    /// (no quorum) errors the batch instead of writing locally.
+    fn begin_extended_batch(&mut self, shared: &Shared) -> FlowResult<()> {
+        if shared.consensus_enabled() {
+            if !self.session.in_transaction() && !self.router.in_buffered_txn() {
+                shared
+                    .begin_implicit_batch(&mut self.session, &mut self.router)
+                    .map_err(|e| Flow::Pg(PgError::from(e)))?;
+                self.implicit_txn = true;
+                self.batch_failed = false;
+            }
+            return Ok(());
+        }
         if !self.session.in_transaction() && self.session.execute("BEGIN", &[]).is_ok() {
             self.implicit_txn = true;
             self.batch_failed = false;
         }
+        Ok(())
     }
 
     /// Sync: commit/roll back the implicit batch transaction, then
     /// ReadyForQuery (notifications first).
-    fn handle_sync(&mut self, stream: &mut PgStream) -> Result<()> {
-        self.end_implicit_batch();
+    fn handle_sync(&mut self, shared: &Shared, stream: &mut PgStream) -> Result<()> {
+        // A failed Raft commit of the implicit batch surfaces as
+        // an ErrorResponse before ReadyForQuery, as a failed
+        // COMMIT would in PostgreSQL.
+        if let Err(error) = self.end_implicit_batch(shared) {
+            send_error(stream, "ERROR", &error);
+        }
         self.drain_notifications(stream);
         stream.send(b'Z', &[self.ready_status()]);
         stream.flush()
@@ -5871,13 +5908,27 @@ impl Conn {
     /// Commit/roll back the implicit extended-batch transaction
     /// without sending ReadyForQuery (Sync adds it; a following
     /// simple Query produces its own).
-    fn end_implicit_batch(&mut self) {
+    fn end_implicit_batch(&mut self, shared: &Shared) -> std::result::Result<(), PgError> {
         self.skipping_to_sync = false;
         if self.implicit_txn {
             let failed = self.batch_failed;
             self.implicit_txn = false;
             self.batch_failed = false;
-            if self.session.in_transaction() {
+            if shared.consensus_enabled() {
+                // Commit = propose the buffered batch atomically;
+                // failure is reported to the client at Sync.
+                match shared.end_implicit_batch(&mut self.session, &mut self.router, failed) {
+                    Ok(Some(result)) => {
+                        let committed = !result.message.starts_with("ROLLBACK");
+                        self.on_txn_ended(committed);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.on_txn_ended(false);
+                        return Err(PgError::from(e));
+                    }
+                }
+            } else if self.session.in_transaction() {
                 if failed {
                     let _ = self.session.execute("ROLLBACK", &[]);
                     self.on_txn_ended(false);
@@ -5895,6 +5946,7 @@ impl Conn {
                 }
             }
         }
+        Ok(())
     }
 
     fn drain_notifications(&mut self, stream: &mut PgStream) {
@@ -6349,7 +6401,7 @@ pub(crate) fn handle_pg_connection(stream: TcpStream, shared: &Shared) -> Result
         }
     };
     let mut stream = PgStream::new(stream);
-    if !database.is_empty() && database != shared.db.database_name() {
+    if !database.is_empty() && database != shared.db().database_name() {
         send_error(
             &mut stream,
             "FATAL",
@@ -6357,7 +6409,7 @@ pub(crate) fn handle_pg_connection(stream: TcpStream, shared: &Shared) -> Result
                 "3D000",
                 format!(
                     "database \"{database}\" does not exist (this server serves \"{}\")",
-                    shared.db.database_name()
+                    shared.db().database_name()
                 ),
             ),
         );
@@ -6436,7 +6488,7 @@ pub(crate) fn handle_pg_connection(stream: TcpStream, shared: &Shared) -> Result
         secret,
     };
 
-    let mut settings = default_settings(shared.db.database_name());
+    let mut settings = default_settings(shared.db().database_name());
     for (key, value) in &startup_settings {
         let key = key.to_ascii_lowercase();
         if key == "application_name"
@@ -6449,12 +6501,25 @@ pub(crate) fn handle_pg_connection(stream: TcpStream, shared: &Shared) -> Result
     }
     let mut conn = Conn {
         session,
+        router: RouterState::new(
+            "vazi-pg-wire",
+            Some(Identity {
+                name: username.clone(),
+                role,
+                kind: "user",
+            }),
+            None,
+            false,
+            shared
+                .db_generation
+                .load(std::sync::atomic::Ordering::SeqCst),
+        ),
         role,
         username: username.clone(),
-        database: shared.db.database_name().to_string(),
+        database: shared.db().database_name().to_string(),
         pid,
         conn_id,
-        db_key: Arc::as_ptr(&shared.db) as usize,
+        db_key: shared.instance_id as usize,
         statements: HashMap::new(),
         portals: HashMap::new(),
         skipping_to_sync: false,
@@ -6537,35 +6602,41 @@ fn run_main_loop(shared: &Shared, stream: &mut PgStream, conn: &mut Conn) -> Res
         let outcome: FlowResult<()> = match kind {
             b'Q' => {
                 // A simple query ends any implicit extended batch.
-                conn.end_implicit_batch();
+                if let Err(error) = conn.end_implicit_batch(shared) {
+                    send_error(stream, "ERROR", &error);
+                    conn.drain_notifications(stream);
+                    stream.send(b'Z', &[conn.ready_status()]);
+                    stream.flush()?;
+                    continue;
+                }
                 let sql = cstring(&payload);
                 match conn.handle_simple_query(shared, stream, &sql) {
                     Ok(()) => Ok(()),
                     Err(error) => Err(error),
                 }
             }
-            b'P' => {
-                conn.begin_extended_batch();
-                conn.handle_parse(shared, stream, &payload)
-            }
-            b'B' => {
-                conn.begin_extended_batch();
-                conn.handle_bind(shared, stream, &payload)
-            }
-            b'D' => {
-                conn.begin_extended_batch();
-                conn.handle_describe(shared, stream, &payload)
-            }
-            b'E' => {
-                conn.begin_extended_batch();
-                conn.handle_execute(shared, stream, &payload)
-            }
-            b'C' => {
-                conn.begin_extended_batch();
-                conn.handle_close(stream, &payload)
-            }
+            b'P' => match conn.begin_extended_batch(shared) {
+                Ok(()) => conn.handle_parse(shared, stream, &payload),
+                Err(error) => Err(error),
+            },
+            b'B' => match conn.begin_extended_batch(shared) {
+                Ok(()) => conn.handle_bind(shared, stream, &payload),
+                Err(error) => Err(error),
+            },
+            b'D' => match conn.begin_extended_batch(shared) {
+                Ok(()) => conn.handle_describe(shared, stream, &payload),
+                Err(error) => Err(error),
+            },
+            b'E' => match conn.begin_extended_batch(shared) {
+                Ok(()) => conn.handle_execute(shared, stream, &payload),
+                Err(error) => Err(error),
+            },
+            b'C' => match conn.begin_extended_batch(shared) {
+                Ok(()) => conn.handle_close(stream, &payload),
+                Err(error) => Err(error),
+            },
             b'S' => {
-                conn.handle_sync(stream)?;
+                conn.handle_sync(shared, stream)?;
                 continue;
             }
             b'H' => {
