@@ -183,14 +183,6 @@ impl Drop for ServerGuard {
     }
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 #[test]
 fn init_examples_run_against_live_server() {
     if !tool_available("node") && !tool_available("python3") {
@@ -198,21 +190,24 @@ fn init_examples_run_against_live_server() {
     }
     let dir = temp_dir("init-live");
     let data_dir = dir.join("data");
-    let port = free_port();
-    let mut http_port = free_port();
-    while http_port == port {
-        http_port = free_port();
-    }
+    // Bind ephemeral ports (0) and learn the real port from the
+    // server's own `server_listening` log line. Probing a free port,
+    // dropping the listener, and hoping the server wins the race to
+    // rebind it is flaky under parallel tests: another process can
+    // take the port, readiness then connects to *that* process, and
+    // the example later gets ECONNREFUSED when it exits.
     let mut child = Command::new(vazi_bin())
         .args([
             "server",
             "start",
             "--data-dir",
             &data_dir.display().to_string(),
+            "--host",
+            "127.0.0.1",
             "--port",
-            &port.to_string(),
+            "0",
             "--http-port",
-            &http_port.to_string(),
+            "0",
             "--allow-anonymous",
         ])
         .stdout(Stdio::null())
@@ -221,22 +216,35 @@ fn init_examples_run_against_live_server() {
         ))
         .spawn()
         .unwrap();
-    // Wait for the port.
-    let mut up = false;
-    for _ in 0..100 {
+    // Wait for the server to report its bound address.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let port = loop {
         if let Some(status) = child.try_wait().unwrap() {
             panic!(
                 "server exited during startup with {status}: {}",
                 std::fs::read_to_string(dir.join("server.stderr.log")).unwrap_or_default()
             );
         }
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            up = true;
-            break;
+        let log = std::fs::read_to_string(dir.join("server.stderr.log")).unwrap_or_default();
+        if let Some(port) = log
+            .lines()
+            .find(|line| line.contains("event=server_listening"))
+            .and_then(|line| {
+                line.split_whitespace()
+                    .find_map(|field| field.strip_prefix("addr="))
+            })
+            .and_then(|addr| addr.rsplit(':').next())
+            .and_then(|port| port.parse::<u16>().ok())
+            .filter(|port| *port != 0)
+        {
+            break port;
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    assert!(up, "server did not come up on {port}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "server did not report a listening address: {log}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
     let _server = ServerGuard(child);
 
     let sdk_root = repo_root().join("sdk");

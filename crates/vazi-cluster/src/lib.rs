@@ -462,6 +462,13 @@ pub struct Cluster {
     next_version: AtomicU64,
     /// Serializes membership changes (one rebalance at a time).
     membership_lock: Mutex<()>,
+    /// Routing gate: puts/gets hold the read side for their whole
+    /// operation; rebalance cutover + final catch-up copy + cleanup
+    /// hold the write side. Without this, a write that resolved its
+    /// targets before the dual-write window opened could land on
+    /// the old owners after the copy scan passed its shard, then be
+    /// deleted by cleanup without ever reaching the new owners.
+    routing_gate: RwLock<()>,
 }
 
 impl Cluster {
@@ -489,6 +496,7 @@ impl Cluster {
             rebalancing: RwLock::new(None),
             next_version: AtomicU64::new(1),
             membership_lock: Mutex::new(()),
+            routing_gate: RwLock::new(()),
         }))
     }
 
@@ -575,53 +583,74 @@ impl Cluster {
         deleted: bool,
         epoch_override: Option<u64>,
     ) -> Result<u64> {
+        // Hold the routing gate for the whole write so rebalance
+        // cutover/cleanup cannot interleave with target resolution
+        // and application (see `routing_gate`).
+        let _gate = self.routing_gate.read().unwrap();
         let shard = self.shard_of(key);
-        let (map_epoch, owners) = self.write_targets(shard);
-        let epoch = epoch_override.unwrap_or(map_epoch);
-        let targets = self.live_nodes(&owners);
-        if targets.is_empty() {
-            return Err(VaziError::new(
-                ErrorCode::ProtocolError,
-                format!(
-                    "shard {shard} unavailable: no live owner among {owners:?} \
-                     (replication_factor={})",
-                    self.config.replication_factor
-                ),
-            ));
-        }
         let version = self.next_version.fetch_add(1, Ordering::SeqCst);
-        let record = Record {
-            key: key.to_string(),
-            value: value.to_vec(),
-            version,
-            epoch,
-            deleted,
-        };
-        // Fencing is checked by every target; a stale-epoch write is
-        // rejected before it can land anywhere (check first target —
-        // all targets share the fence after cutover — then write).
-        for node in &targets {
-            node.check_epoch(epoch)?;
-        }
-        let mut applied = 0usize;
+        // A rebalance opening its dual-write window fences incoming
+        // owners to the new epoch; a write that resolved targets
+        // just before that can then be rejected by some targets
+        // mid-apply. Never acknowledge such a partial write:
+        // re-resolve targets/epoch and re-apply the same version
+        // (version-checked upserts make re-application idempotent)
+        // until every live target accepts, or the attempt bound is
+        // hit. Caller-stamped epochs (stale-writer path) are not
+        // retried — fencing rejection is the point there.
+        let max_attempts = if epoch_override.is_some() { 1 } else { 64 };
         let mut last_err = None;
-        for node in &targets {
-            match node.put_record(&record) {
-                Ok(_) => applied += 1,
-                Err(e) => last_err = Some(e),
+        for _attempt in 0..max_attempts {
+            let (map_epoch, owners) = self.write_targets(shard);
+            let epoch = epoch_override.unwrap_or(map_epoch);
+            let targets = self.live_nodes(&owners);
+            if targets.is_empty() {
+                return Err(VaziError::new(
+                    ErrorCode::ProtocolError,
+                    format!(
+                        "shard {shard} unavailable: no live owner among {owners:?} \
+                         (replication_factor={})",
+                        self.config.replication_factor
+                    ),
+                ));
             }
+            let record = Record {
+                key: key.to_string(),
+                value: value.to_vec(),
+                version,
+                epoch,
+                deleted,
+            };
+            if epoch_override.is_some() {
+                // Stale-writer path: reject before landing anywhere.
+                for node in &targets {
+                    node.check_epoch(epoch)?;
+                }
+            }
+            let mut applied = 0usize;
+            let mut attempt_err = None;
+            for node in &targets {
+                match node.put_record(&record) {
+                    Ok(_) => applied += 1,
+                    Err(e) => attempt_err = Some(e),
+                }
+            }
+            if attempt_err.is_none() && applied == targets.len() {
+                return Ok(version);
+            }
+            last_err = attempt_err;
         }
-        if applied == 0 {
-            return Err(last_err.unwrap_or_else(|| {
-                VaziError::new(ErrorCode::ProtocolError, "write reached no owner")
-            }));
-        }
-        Ok(version)
+        Err(last_err
+            .unwrap_or_else(|| VaziError::new(ErrorCode::ProtocolError, "write reached no owner")))
     }
 
     /// Read: consult live owners (old ∪ new during rebalance), return
     /// the highest-version record; read-repair owners that are behind.
     pub fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        // Read-repair writes back to owners, so reads take the gate
+        // too: repair must not resurrect rows on a node cleanup is
+        // about to (or just did) strip of the shard.
+        let _gate = self.routing_gate.read().unwrap();
         let shard = self.shard_of(key);
         let (_, owners) = self.write_targets(shard);
         let targets = self.live_nodes(&owners);
@@ -791,9 +820,18 @@ impl Cluster {
             progress(mv.shard, i + 1, total);
         }
 
-        // 3. Cutover: publish the new map, close the dual-write
-        //    window, fence everyone (including departing nodes, so a
-        //    partitioned ex-owner rejects stale writes).
+        // 3. Cutover under the routing gate's write side: in-flight
+        //    puts/gets drain first, then publish the new map, close
+        //    the dual-write window, fence everyone (including
+        //    departing nodes, so a partitioned ex-owner rejects stale
+        //    writes), run a final catch-up copy, and clean up — all
+        //    with no writer able to interleave. The catch-up copy is
+        //    what closes the race where a write that resolved old
+        //    owners before the window opened landed after phase 2's
+        //    scan of its shard: it is now guaranteed visible on an
+        //    old owner and merged (newest version wins) onto the
+        //    added owners before cleanup can delete it anywhere.
+        let _gate = self.routing_gate.write().unwrap();
         {
             let mut map = self.map.write().unwrap();
             *map = plan.new_map.clone();
@@ -812,9 +850,45 @@ impl Cluster {
                 node.fence(plan.to_epoch);
             }
         }
+        for mv in &plan.moves {
+            if mv.added.is_empty() {
+                continue;
+            }
+            let mut newest: HashMap<String, Record> = HashMap::new();
+            let mut source_ids = mv.from.clone();
+            for id in &mv.to {
+                if !source_ids.contains(id) {
+                    source_ids.push(id.clone());
+                }
+            }
+            for source in self.live_nodes(&source_ids) {
+                for rec in source.scan()? {
+                    if self.shard_of(&rec.key) != mv.shard {
+                        continue;
+                    }
+                    let entry = newest.entry(rec.key.clone()).or_insert_with(|| rec.clone());
+                    if rec.version > entry.version {
+                        *entry = rec;
+                    }
+                }
+            }
+            for target_id in &mv.added {
+                if let Some(target) = self.node(target_id) {
+                    if target.is_alive() {
+                        for rec in newest.values() {
+                            let mut rec = rec.clone();
+                            rec.epoch = plan.to_epoch;
+                            target.put_record(&rec)?;
+                        }
+                    }
+                }
+            }
+        }
 
         // 4. Cleanup: drop rows from nodes that no longer own the
-        //    shard (only after cutover, so no read can miss them).
+        //    shard (only after cutover + catch-up, still under the
+        //    gate, so no read can miss them and no write can
+        //    resurrect them).
         for mv in &plan.moves {
             for removed_id in &mv.removed {
                 if let Some(node) = self.node(removed_id) {

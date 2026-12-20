@@ -263,16 +263,12 @@ fn corruption_is_detected_by_verify_and_open() {
     assert!(!ok, "corrupt page must be detected: {out}");
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-fn spawn_server(dir: &Path, port: u16) -> Child {
-    Command::new(vazi_bin())
+/// Spawn on an ephemeral port and learn the real port from the
+/// server's `server_listening` log line — probing a free port and
+/// rebinding it races parallel tests (see phase10).
+fn spawn_server(dir: &Path) -> (Child, u16) {
+    let log_path = dir.join("server.stderr.log");
+    let mut child = Command::new(vazi_bin())
         .args([
             "server",
             "start",
@@ -281,16 +277,44 @@ fn spawn_server(dir: &Path, port: u16) -> Child {
             "--host",
             "127.0.0.1",
             "--port",
-            &port.to_string(),
+            "0",
             "--http-port",
             "off",
             "--pg-port",
             "off",
         ])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(std::fs::File::create(&log_path).unwrap()))
         .spawn()
-        .unwrap()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!(
+                "server exited during startup with {status}: {}",
+                std::fs::read_to_string(&log_path).unwrap_or_default()
+            );
+        }
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if let Some(port) = log
+            .lines()
+            .find(|line| line.contains("event=server_listening"))
+            .and_then(|line| {
+                line.split_whitespace()
+                    .find_map(|field| field.strip_prefix("addr="))
+            })
+            .and_then(|addr| addr.rsplit(':').next())
+            .and_then(|port| port.parse::<u16>().ok())
+            .filter(|port| *port != 0)
+        {
+            return (child, port);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "server did not report a listening address: {log}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 fn connect(port: u16) -> vazi_rs::VaziClient {
@@ -330,8 +354,7 @@ fn crash_kill9_committed_prefix_survives() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let port = free_port();
-    let mut server = spawn_server(&db, port);
+    let (mut server, port) = spawn_server(&db);
     let mut client = connect(port);
     client
         .query("CREATE TABLE t (id BIGINT PRIMARY KEY, v TEXT)", &[])
@@ -373,8 +396,7 @@ fn crash_kill9_committed_prefix_survives() {
     assert!(acked >= 20);
 
     // Restart on the same data dir; recovery replays committed WAL.
-    let port2 = free_port();
-    let mut server2 = spawn_server(&db, port2);
+    let (mut server2, port2) = spawn_server(&db);
     let mut client = connect(port2);
     let result = client.query("SELECT id FROM t ORDER BY id", &[]).unwrap();
     let ids: Vec<i64> = result

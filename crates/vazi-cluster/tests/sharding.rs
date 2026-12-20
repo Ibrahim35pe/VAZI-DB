@@ -186,12 +186,15 @@ fn rebalance_with_concurrent_writer_threads() {
         cluster.put(&format!("seed:{i}"), b"s").unwrap();
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let written = Arc::new(AtomicU64::new(0));
+    // Per-writer progress so the main thread can wait until every
+    // writer is actually running before rebalancing (no sleep-and-
+    // hope: under load a writer may not be scheduled for >50ms).
+    let progress: Vec<Arc<AtomicU64>> = (0..4).map(|_| Arc::new(AtomicU64::new(0))).collect();
     let mut writers = Vec::new();
-    for t in 0..4 {
+    for (t, slot) in progress.iter().enumerate() {
         let cluster = cluster.clone();
         let stop = stop.clone();
-        let written = written.clone();
+        let written = slot.clone();
         writers.push(std::thread::spawn(move || {
             let mut i = 0u64;
             while !stop.load(Ordering::SeqCst) {
@@ -208,8 +211,20 @@ fn rebalance_with_concurrent_writer_threads() {
             i
         }));
     }
-    // Let writers get going, then rebalance underneath them.
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    // Wait until every writer has completed at least one write,
+    // then rebalance underneath them.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while progress.iter().any(|p| p.load(Ordering::SeqCst) == 0) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "writers never started: {:?}",
+            progress
+                .iter()
+                .map(|p| p.load(Ordering::SeqCst))
+                .collect::<Vec<_>>()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     cluster
         .add_node(Node::open("d", &base.join("d")).unwrap())
         .unwrap();
