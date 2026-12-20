@@ -5874,7 +5874,7 @@ impl Conn {
     /// proposes as one atomic batch at Sync; a barrier failure
     /// (no quorum) errors the batch instead of writing locally.
     fn begin_extended_batch(&mut self, shared: &Shared) -> FlowResult<()> {
-        if shared.consensus_enabled() {
+        if shared.consensus_enabled() || shared.replication_enabled() {
             if !self.session.in_transaction() && !self.router.in_buffered_txn() {
                 shared
                     .begin_implicit_batch(&mut self.session, &mut self.router)
@@ -5914,7 +5914,7 @@ impl Conn {
             let failed = self.batch_failed;
             self.implicit_txn = false;
             self.batch_failed = false;
-            if shared.consensus_enabled() {
+            if shared.consensus_enabled() || shared.replication_enabled() {
                 // Commit = propose the buffered batch atomically;
                 // failure is reported to the client at Sync.
                 match shared.end_implicit_batch(&mut self.session, &mut self.router, failed) {

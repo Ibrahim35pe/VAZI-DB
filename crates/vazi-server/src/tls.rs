@@ -272,7 +272,7 @@ pub fn cert_subject_cn(der: &[u8]) -> Option<String> {
 }
 
 /// Extract DER blocks of one PEM label type.
-fn pem_blocks(pem: &str, label: &str) -> Vec<Vec<u8>> {
+pub(crate) fn pem_blocks(pem: &str, label: &str) -> Vec<Vec<u8>> {
     let begin = format!("-----BEGIN {label}-----");
     let end = format!("-----END {label}-----");
     let mut out = Vec::new();

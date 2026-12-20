@@ -434,7 +434,7 @@ impl Checker<'_> {
                             self.require(Privilege::Select, &table, &cols)?;
                         }
                     }
-                    "vector_search" => {
+                    "vector_search" | "vector_search_ann" => {
                         if let Some(table) = literal(0) {
                             let cols = table_columns(self.catalog, &table).unwrap_or_default();
                             self.require(Privilege::Select, &table, &cols)?;

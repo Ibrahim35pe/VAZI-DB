@@ -2598,6 +2598,7 @@ impl VaziDb {
                 meta.schema
                     .activate_revision(to_revision, RevisionStatus::Serving)?;
                 meta.catalog = planned_catalog;
+                self.bump_catalog_version();
                 if migration.backfilled {
                     meta.compat.canonical_revision = Some(to_revision);
                 }
@@ -2859,6 +2860,7 @@ impl VaziDb {
                         let mut rebuilt = catalog_from_revision(&from_rev, &meta.catalog);
                         crate::preserve_advanced(&meta.catalog, &mut rebuilt);
                         meta.catalog = rebuilt;
+                        self.bump_catalog_version();
                     } else {
                         meta.schema
                             .set_revision_status(to_revision, RevisionStatus::Retired)?;

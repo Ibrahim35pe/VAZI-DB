@@ -1040,7 +1040,7 @@ fn eval_args(
     args.iter().map(|a| eval(a, row, group, params)).collect()
 }
 
-fn text_arg(v: &Value, what: &str) -> Result<String> {
+pub(crate) fn text_arg(v: &Value, what: &str) -> Result<String> {
     match v {
         Value::Text(s) => Ok(s.clone()),
         other => Err(VaziError::new(
@@ -1050,7 +1050,7 @@ fn text_arg(v: &Value, what: &str) -> Result<String> {
     }
 }
 
-fn int_arg(v: &Value, what: &str) -> Result<i64> {
+pub(crate) fn int_arg(v: &Value, what: &str) -> Result<i64> {
     match v {
         Value::Int64(n) => Ok(*n),
         Value::Int32(n) => Ok(*n as i64),
@@ -1416,6 +1416,14 @@ pub fn eval_advanced_func(
             | "json_build_object"
             | "to_jsonb"
             | "to_json"
+            | "geo_point"
+            | "geo_lat"
+            | "geo_lon"
+            | "geo_distance_km"
+            | "geo_distance"
+            | "geo_within_km"
+            | "geo_within"
+            | "geo_in_bbox"
     ) {
         return None;
     }
@@ -1770,6 +1778,13 @@ pub fn eval_advanced_func(
                 }
                 Ok(Value::Json(json_to_string(&value_to_json(&vals[0]))))
             }
+            // ---- geospatial scalars (see crate::geo) ----
+            "geo_point" | "geo_lat" | "geo_lon" | "geo_distance_km" | "geo_distance"
+            | "geo_within_km" | "geo_within" | "geo_in_bbox" => {
+                let vals = eval_args(args, row, group, params)?;
+                crate::geo::eval_geo_func(bare, &vals)
+                    .expect("geo name list and eval_geo_func agree")
+            }
             _ => unreachable!("guarded by name list"),
         }
     })();
@@ -1835,7 +1850,7 @@ fn scan_table_ctx(
     Ok(out)
 }
 
-fn ctx_value(ctx: &CtxRow, column: &str) -> Value {
+pub(crate) fn ctx_value(ctx: &CtxRow, column: &str) -> Value {
     ctx.cols
         .iter()
         .find(|c| c.name.eq_ignore_ascii_case(column))
@@ -1858,7 +1873,7 @@ pub fn srf_columns(catalog: &Catalog, table_ref: &TableRef) -> Option<Vec<String
                 .map(|s| s.to_string())
                 .collect(),
         ),
-        "vector_search" => {
+        "vector_search" | "vector_search_ann" => {
             let args = table_ref.func_args.as_ref()?;
             let table_name = match args.first() {
                 Some(Expr::Literal(Value::Text(s))) => s.clone(),
@@ -1890,11 +1905,14 @@ pub fn materialize_table_srf(
     match table_ref.name.as_str() {
         "graph_traverse" => Some(graph_traverse(db, txn, catalog, table_ref, params)),
         "vector_search" => Some(vector_search(db, txn, catalog, table_ref, params)),
+        "vector_search_ann" => Some(crate::ann::vector_search_ann_srf(
+            db, txn, catalog, table_ref, params,
+        )),
         _ => None,
     }
 }
 
-fn srf_arg_values(table_ref: &TableRef, params: &[Value]) -> Result<Vec<Value>> {
+pub(crate) fn srf_arg_values(table_ref: &TableRef, params: &[Value]) -> Result<Vec<Value>> {
     let func_args = table_ref.func_args.as_deref().unwrap_or(&[]);
     let mut vals = Vec::with_capacity(func_args.len());
     for arg in func_args {
@@ -2063,9 +2081,14 @@ fn vector_search(
     params: &[Value],
 ) -> Result<Materialized> {
     let vals = srf_arg_values(table_ref, params)?;
+    if vals.len() == 6 {
+        // 6th argument = nprobe: opt-in IVF approximate search
+        // (see crate::ann). Without it this function stays exact.
+        return crate::ann::vector_search_ann_vals(db, txn, catalog, table_ref, &vals, params);
+    }
     if vals.len() < 4 || vals.len() > 5 {
         return Err(VaziError::invalid(
-            "vector_search('table', 'vector_col', query, k[, 'cosine'|'l2'|'inner_product'])",
+            "vector_search('table', 'vector_col', query, k[, 'cosine'|'l2'|'inner_product'[, nprobe]])",
         ));
     }
     let table = resolve_srf_table(catalog, &vals, "vector_search")?;
@@ -2170,7 +2193,10 @@ fn vector_search(
     })
 }
 
-fn apply_column_aliases(table_ref: &TableRef, columns: Vec<String>) -> Result<Vec<String>> {
+pub(crate) fn apply_column_aliases(
+    table_ref: &TableRef,
+    columns: Vec<String>,
+) -> Result<Vec<String>> {
     if table_ref.column_aliases.is_empty() {
         return Ok(columns);
     }

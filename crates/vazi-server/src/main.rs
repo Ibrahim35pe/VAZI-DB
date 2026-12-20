@@ -97,6 +97,50 @@ fn run(args: &[String]) -> Result<(), String> {
                 config.consensus_secret_file = Some(PathBuf::from(value(i)?));
                 i += 2;
             }
+            "--replication-port" => {
+                config
+                    .set("replication_port", &value(i)?)
+                    .map_err(|e| e.to_string())?;
+                i += 2;
+            }
+            "--replication-id" => {
+                config.replication_id = Some(value(i)?);
+                i += 2;
+            }
+            "--replication-primary" => {
+                config.replication_primary = Some(value(i)?);
+                i += 2;
+            }
+            "--replication-databases" => {
+                config
+                    .set("replication_databases", &value(i)?)
+                    .map_err(|e| e.to_string())?;
+                i += 2;
+            }
+            "--replication-secret-file" => {
+                config.replication_secret_file = Some(PathBuf::from(value(i)?));
+                i += 2;
+            }
+            "--replication-sync-policy" => {
+                config.replication_sync_policy = value(i)?;
+                i += 2;
+            }
+            "--replication-tls-require" => {
+                config.replication_tls_require = true;
+                i += 1;
+            }
+            "--replication-tls-ca" => {
+                config.replication_tls_ca = Some(PathBuf::from(value(i)?));
+                i += 2;
+            }
+            "--replication-tls-cert" => {
+                config.replication_tls_cert = Some(PathBuf::from(value(i)?));
+                i += 2;
+            }
+            "--replication-tls-key" => {
+                config.replication_tls_key = Some(PathBuf::from(value(i)?));
+                i += 2;
+            }
             "--rate-limit" => {
                 config.rate_limit_per_minute =
                     value(i)?.parse().map_err(|_| "invalid --rate-limit")?;
@@ -104,7 +148,7 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             "--help" | "-h" => {
                 println!(
-                    "vazi-server {}\nusage: vazi-server [--config file] [--host H] [--port P] [--http-port P|off] [--pg-port P|off] [--rate-limit N] [--data-dir D] [--database NAME] [--allow-anonymous] [--consensus-id N --consensus-listen HOST:PORT --consensus-peers 1=HOST:PORT,2=HOST:PORT,... [--consensus-secret-file PATH]]\nenv: VAZI_HOST VAZI_PORT VAZI_HTTP_PORT VAZI_PG_PORT VAZI_RATE_LIMIT_PER_MINUTE VAZI_DATA_DIR VAZI_DATABASE VAZI_ADMIN_USER VAZI_ADMIN_PASSWORD VAZI_ALLOW_ANONYMOUS VAZI_CONSENSUS VAZI_CONSENSUS_ID VAZI_CONSENSUS_LISTEN VAZI_CONSENSUS_PEERS VAZI_CONSENSUS_SECRET VAZI_CONSENSUS_SECRET_FILE",
+                    "vazi-server {}\nusage: vazi-server [--config file] [--host H] [--port P] [--http-port P|off] [--pg-port P|off] [--rate-limit N] [--data-dir D] [--database NAME] [--allow-anonymous] [--consensus-id N --consensus-listen HOST:PORT --consensus-peers 1=HOST:PORT,2=HOST:PORT,... [--consensus-secret-file PATH]] [--replication-port P --replication-id ID [--replication-primary HOST:PORT --replication-databases DB,...] [--replication-secret-file PATH] [--replication-sync-policy fail|block] [--replication-tls-require] [--replication-tls-ca PATH] [--replication-tls-cert PATH --replication-tls-key PATH]]\nenv: VAZI_HOST VAZI_PORT VAZI_HTTP_PORT VAZI_PG_PORT VAZI_RATE_LIMIT_PER_MINUTE VAZI_DATA_DIR VAZI_DATABASE VAZI_ADMIN_USER VAZI_ADMIN_PASSWORD VAZI_ALLOW_ANONYMOUS VAZI_CONSENSUS VAZI_CONSENSUS_ID VAZI_CONSENSUS_LISTEN VAZI_CONSENSUS_PEERS VAZI_CONSENSUS_SECRET VAZI_CONSENSUS_SECRET_FILE VAZI_REPLICATION_PORT VAZI_REPLICATION_ID VAZI_REPLICATION_PRIMARY VAZI_REPLICATION_DATABASES VAZI_REPLICATION_SECRET VAZI_REPLICATION_SECRET_FILE VAZI_REPLICATION_SYNC_POLICY VAZI_REPLICATION_TLS_REQUIRE VAZI_REPLICATION_TLS_CA",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());

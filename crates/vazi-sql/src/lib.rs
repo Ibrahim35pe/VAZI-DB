@@ -33,18 +33,26 @@
 //! `migration`). Transform definitions + compatibility config persist in
 //! the same meta blob as catalog + schema history.
 
+pub mod adaptive;
 pub mod advanced;
+pub mod ann;
 pub mod changes;
 pub mod compat;
+pub mod geo;
 pub mod grants;
 pub mod migration;
+pub mod optimizer;
 pub mod parallel;
 pub mod parser;
 pub mod phase_d;
 pub mod phase_f;
 mod query;
+pub mod tiering;
 mod value;
+pub mod vectorized;
 
+pub use adaptive::{AdaptiveConfig, AdaptiveStats, IndexRecommendation};
+pub use ann::AnnInfo;
 pub use changes::{ChangeEvent, ChangeOp};
 /// Phase 4/5 APIs re-exported for CLI and embedders.
 pub use compat::{CompatConfig, CompatRules, ConnectOptions, FieldTransform, LeaseInfo};
@@ -59,9 +67,12 @@ pub use phase_d::{
     MaterializedView, ReplayEntry, ReplayOutcome, ReplayReport, Severity, TranslatedChanges,
     TtlPolicy,
 };
+pub use tiering::{TableTierInfo, TierReport};
 pub use value::format_value;
 pub use vazi_schema as schema;
 pub use vazi_storage::EncryptionKey;
+pub use vazi_storage::WalStats;
+pub use vazi_storage::{Tier, TierPolicy, TierStats};
 pub use vazi_transform as transform;
 
 use parser::{AlterAction, ColumnSpec, Expr, SelectStmt};
@@ -309,8 +320,20 @@ pub struct VaziDb {
     /// Table ids of live session TEMP tables (all sessions), so VACUUM
     /// never reclaims their rows and id allocation stays unique.
     temp_table_ids: Mutex<HashSet<u64>>,
+    /// Monotonic catalog version, bumped on every catalog mutation
+    /// (DDL, ANALYZE, migration activation, branch merge). Plan
+    /// cache entries are keyed by it, so DDL invalidates stale
+    /// parsed+bound plans in every session.
+    catalog_version: std::sync::atomic::AtomicU64,
+    /// In-memory extended ANALYZE statistics (min/max, MCV) for the
+    /// cost-based optimizer; not persisted (see optimizer module).
+    extended_stats: Mutex<Arc<optimizer::ExtendedStats>>,
     database_name: String,
     data_dir: PathBuf,
+    /// Adaptive indexing workload/advisor state (see `adaptive`).
+    pub(crate) adaptive: Mutex<adaptive::AdaptiveState>,
+    /// Per-table access recency for tiered storage (see `tiering`).
+    pub(crate) tier_access: Mutex<vazi_storage::AccessTracker>,
 }
 
 /// Advanced catalog collections (schemas, RLS policies, routines,
@@ -463,9 +486,13 @@ impl VaziDb {
             row_locks: Mutex::new(HashMap::new()),
             row_lock_holders: Mutex::new(HashMap::new()),
             temp_table_ids: Mutex::new(HashSet::new()),
+            catalog_version: std::sync::atomic::AtomicU64::new(1),
+            extended_stats: Mutex::new(Arc::new(optimizer::ExtendedStats::new())),
             change_log,
             database_name,
             data_dir: dir.to_path_buf(),
+            adaptive: Mutex::new(adaptive::AdaptiveState::default()),
+            tier_access: Mutex::new(vazi_storage::AccessTracker::default()),
         });
         db.sync_indexes();
         Ok(db)
@@ -487,6 +514,31 @@ impl VaziDb {
 
     pub fn catalog_snapshot(&self) -> Catalog {
         self.meta.lock().unwrap().catalog.clone()
+    }
+
+    /// Current catalog version (see the field docs). Observable via
+    /// `SHOW plan_cache`.
+    pub fn catalog_version(&self) -> u64 {
+        self.catalog_version.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn bump_catalog_version(&self) {
+        self.catalog_version.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn extended_stats_snapshot(&self) -> Arc<optimizer::ExtendedStats> {
+        self.extended_stats.lock().unwrap().clone()
+    }
+
+    pub(crate) fn store_extended_stats(
+        &self,
+        table_id: u64,
+        columns: std::collections::HashMap<vazi_core::FieldId, optimizer::ColumnExtStats>,
+    ) {
+        let mut guard = self.extended_stats.lock().unwrap();
+        let mut next = (**guard).clone();
+        next.insert(table_id, columns);
+        *guard = Arc::new(next);
     }
 
     // -- Phase 4 schema API -------------------------------------------------
@@ -595,6 +647,7 @@ impl VaziDb {
         }
         let current: Vec<u64> = guard.catalog.indexes.iter().map(|i| i.id).collect();
         drop(guard);
+        self.bump_catalog_version();
         for id in old_index_ids {
             if !current.contains(&id) {
                 self.engine.unregister_index(id);
@@ -988,6 +1041,7 @@ impl VaziDb {
             plan_cache: HashMap::new(),
             plan_cache_hits: 0,
             plan_cache_misses: 0,
+            plan_cache_invalidations: 0,
             statement_timeout_ms: 0,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             slow_query_ms: 0,
@@ -1195,6 +1249,7 @@ impl VaziDb {
         }
         let current: Vec<u64> = guard.catalog.indexes.iter().map(|i| i.id).collect();
         drop(guard);
+        self.bump_catalog_version();
         for id in old_index_ids {
             if !current.contains(&id) {
                 self.engine.unregister_index(id);
@@ -1218,6 +1273,21 @@ pub(crate) struct TempTable {
     table: TableDef,
     indexes: Vec<vazi_catalog::IndexDef>,
     on_commit_drop: bool,
+}
+
+/// One plan-cache entry: parsed statements plus the binding
+/// context they were resolved against. `bound_tables` records the
+/// (name, table_id) pairs resolved at fill time, so a dropped and
+/// recreated table can never silently reuse an old binding (the
+/// catalog-version check already forces re-binding; this is the
+/// observable record of what was bound).
+pub(crate) struct CachedPlan {
+    catalog_version: u64,
+    pinned_revision: Option<vazi_core::RevisionId>,
+    temp_fingerprint: u64,
+    #[allow(dead_code)]
+    bound_tables: Vec<(String, u64)>,
+    statements: Vec<Statement>,
 }
 
 pub struct Session {
@@ -1255,11 +1325,16 @@ pub struct Session {
     temp_tables: Vec<TempTable>,
     cursors: HashMap<String, phase_f::CursorState>,
     config: HashMap<String, String>,
-    /// Bounded parsed-statement (plan) cache: SQL text -> AST.
-    /// Cleared wholesale at capacity; observable via SHOW plan_cache.
-    plan_cache: HashMap<String, Vec<Statement>>,
+    /// Bounded parsed+bound plan cache: SQL text -> entry keyed by
+    /// catalog version + pinned schema revision + temp-table
+    /// fingerprint. Any DDL bumps the catalog version, so a stale
+    /// entry is detected, counted as an invalidation, and re-parsed
+    /// and re-bound instead of being executed. Cleared wholesale at
+    /// capacity; observable via SHOW plan_cache.
+    plan_cache: HashMap<String, CachedPlan>,
     plan_cache_hits: u64,
     plan_cache_misses: u64,
+    plan_cache_invalidations: u64,
     statement_timeout_ms: u64,
     cancel_flag: Arc<AtomicBool>,
     slow_query_ms: u64,
@@ -1586,6 +1661,7 @@ impl Session {
             }
         }
         self.db.sync_indexes();
+        self.db.bump_catalog_version();
         self.pinned_revision = pinned;
         let _ = self.touch_lease(false);
     }
@@ -1630,19 +1706,95 @@ impl Session {
         result
     }
 
-    fn execute_inner(&mut self, sql: &str, params: &[Value]) -> Result<QueryResult> {
-        let statements = match self.plan_cache.get(sql) {
-            Some(cached) => {
-                self.plan_cache_hits += 1;
-                cached.clone()
+    /// Fingerprint of this session's temp tables (names, ids, column
+    /// counts): temp DDL is session-local and does not bump the
+    /// catalog version, so the plan cache keys on this too.
+    fn temp_fingerprint(&self) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |bytes: &[u8]| {
+            for b in bytes {
+                hash ^= *b as u64;
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
             }
-            None => {
+        };
+        for temp in &self.temp_tables {
+            mix(temp.table.name.as_bytes());
+            mix(&temp.table.id.to_le_bytes());
+            mix(&(temp.table.columns.len() as u64).to_le_bytes());
+            mix(&(temp.indexes.len() as u64).to_le_bytes());
+        }
+        hash
+    }
+
+    /// Resolve the tables a statement set references against the
+    /// current catalog (the "bound" half of the plan cache entry).
+    /// Unresolvable names are recorded with id 0; execution produces
+    /// the real error, exactly as without the cache.
+    fn bind_tables(&self, statements: &[Statement]) -> Vec<(String, u64)> {
+        let mut names: Vec<String> = Vec::new();
+        for stmt in statements {
+            match stmt {
+                Statement::Select(select) => {
+                    if !select.from.name.is_empty() {
+                        names.push(select.from.name.clone());
+                    }
+                    for join in &select.joins {
+                        names.push(join.table.name.clone());
+                    }
+                }
+                Statement::Insert { table, .. }
+                | Statement::Update { table, .. }
+                | Statement::Delete { table, .. } => names.push(table.clone()),
+                _ => {}
+            }
+        }
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let catalog = self.session_catalog();
+        names
+            .into_iter()
+            .map(|name| {
+                let id = catalog.table(&name).map(|t| t.id).unwrap_or(0);
+                (name, id)
+            })
+            .collect()
+    }
+
+    fn execute_inner(&mut self, sql: &str, params: &[Value]) -> Result<QueryResult> {
+        let catalog_version = self.db.catalog_version();
+        let temp_fingerprint = self.temp_fingerprint();
+        let statements = match self.plan_cache.get(sql) {
+            Some(cached)
+                if cached.catalog_version == catalog_version
+                    && cached.pinned_revision == self.pinned_revision
+                    && cached.temp_fingerprint == temp_fingerprint =>
+            {
+                self.plan_cache_hits += 1;
+                cached.statements.clone()
+            }
+            stale => {
+                if stale.is_some() {
+                    // Same SQL, older catalog/revision/temp shape:
+                    // DDL happened since this plan was bound.
+                    self.plan_cache_invalidations += 1;
+                }
                 self.plan_cache_misses += 1;
                 let parsed = parse_all(sql)?;
                 if self.plan_cache.len() >= 128 {
                     self.plan_cache.clear();
                 }
-                self.plan_cache.insert(sql.to_string(), parsed.clone());
+                let bound_tables = self.bind_tables(&parsed);
+                self.plan_cache.insert(
+                    sql.to_string(),
+                    CachedPlan {
+                        catalog_version,
+                        pinned_revision: self.pinned_revision,
+                        temp_fingerprint,
+                        bound_tables,
+                        statements: parsed.clone(),
+                    },
+                );
                 parsed
             }
         };
@@ -1652,8 +1804,14 @@ impl Session {
         }
         let mut last = QueryResult::default();
         for stmt in statements {
+            let stmt_for_hooks = stmt.clone();
             match self.execute_statement(stmt, params) {
-                Ok(result) => last = result,
+                Ok(result) => {
+                    last = result;
+                    // Adaptive indexing observation / tier access
+                    // recording (never fails the statement).
+                    self.after_statement_hooks(&stmt_for_hooks);
+                }
                 // Phase D: append a bilingual fix hint (original message
                 // and code preserved as a prefix).
                 Err(e) => {
@@ -1970,7 +2128,13 @@ impl Session {
         // (nested statements on the same session reinstall the same
         // values and restore the outer ones).
         let prev = parallel::set_current(self.parallel_config());
+        let prev_vec = vectorized::set_current(vectorized::VectorizedConfig::from_session_config(
+            &self.config,
+        ));
+        let prev_ext = optimizer::set_current_extended(Some(self.db.extended_stats_snapshot()));
         let result = self.execute_statement_inner_impl(stmt, params);
+        optimizer::restore_current_extended(prev_ext);
+        vectorized::restore_current(prev_vec);
         parallel::restore_current(prev);
         result
     }
@@ -2632,6 +2796,15 @@ impl Session {
             ));
         } else if let Some(note) = &stats.parallel_note {
             lines.push(format!("  -> {note}"));
+        }
+        if let Some(vec_stats) = &stats.vectorized {
+            lines.push(format!(
+                "  -> Vectorized execution: chunks={} scanned_rows={} selected_rows={} grouped={}",
+                vec_stats.chunks,
+                vec_stats.scanned_rows,
+                vec_stats.selected_rows,
+                vec_stats.grouped
+            ));
         }
         lines.push(format!(
             "Execution time: {elapsed_ms:.3} ms, rows returned: {}, rows affected: {}",
@@ -5313,15 +5486,7 @@ impl Session {
         if table.checks.is_empty() {
             return Ok(());
         }
-        let plan = TablePlan {
-            table: table.clone(),
-            alias: table.name.clone(),
-            index: None,
-            pushed: Vec::new(),
-            needed: table.active_columns().into_iter().cloned().collect(),
-            pruned: Vec::new(),
-            source: None,
-        };
+        let plan = TablePlan::simple(table.clone(), table.name.clone());
         let ctx = materialize(&plan, record);
         for check in &table.checks {
             let expr = parser::parse_expr_only(&check.expr_sql)?;
@@ -5782,15 +5947,7 @@ impl Session {
         catalog: &Catalog,
         params: &[Value],
     ) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
-        let plan = TablePlan {
-            table: table.clone(),
-            alias: table.name.clone(),
-            index: None,
-            pushed: Vec::new(),
-            needed: table.active_columns().into_iter().cloned().collect(),
-            pruned: Vec::new(),
-            source: None,
-        };
+        let plan = TablePlan::simple(table.clone(), table.name.clone());
         let mut columns = Vec::new();
         for proj in returning {
             match proj {
@@ -6382,22 +6539,86 @@ impl Session {
             None => catalog.tables.clone(),
         };
         let mut stats = Vec::new();
+        let mut extended: Vec<(
+            u64,
+            std::collections::HashMap<vazi_core::FieldId, optimizer::ColumnExtStats>,
+        )> = Vec::new();
         for table_def in &tables {
             let rows = self.db.engine.scan(txn, table_def.id)?;
-            let mut columns = Vec::new();
-            for col in table_def.active_columns() {
-                let mut distinct = std::collections::HashSet::new();
-                let mut nulls = 0u64;
-                for (_, rec) in &rows {
+            // Single pass over the rows for every column: exact
+            // distinct/null counts (persisted) plus extended
+            // min/max/MCV statistics (in-memory, optimizer only).
+            struct ColState {
+                counts: HashMap<Vec<u8>, (u64, Value)>,
+                nulls: u64,
+                min: Option<f64>,
+                max: Option<f64>,
+                all_numeric: bool,
+            }
+            let active = table_def.active_columns();
+            let mut states: Vec<ColState> = active
+                .iter()
+                .map(|_| ColState {
+                    counts: HashMap::new(),
+                    nulls: 0,
+                    min: None,
+                    max: None,
+                    all_numeric: true,
+                })
+                .collect();
+            for (_, rec) in &rows {
+                for (col, state) in active.iter().zip(states.iter_mut()) {
                     match rec.get(col.field_id) {
-                        Some(Value::Null) | None => nulls += 1,
+                        Some(Value::Null) | None => state.nulls += 1,
                         Some(v) => {
-                            distinct.insert(vazi_txn::canonical_key(v));
+                            let entry = state
+                                .counts
+                                .entry(vazi_txn::canonical_key(v))
+                                .or_insert_with(|| (0, v.clone()));
+                            entry.0 += 1;
+                            match vazi_txn::as_f64(v) {
+                                Some(x)
+                                    if matches!(
+                                        v,
+                                        Value::Int16(_)
+                                            | Value::Int32(_)
+                                            | Value::Int64(_)
+                                            | Value::UInt64(_)
+                                            | Value::Float64(_)
+                                            | Value::Float32(_)
+                                            | Value::Decimal(_)
+                                    ) =>
+                                {
+                                    state.min = Some(state.min.map_or(x, |m: f64| m.min(x)));
+                                    state.max = Some(state.max.map_or(x, |m: f64| m.max(x)));
+                                }
+                                _ => state.all_numeric = false,
+                            }
                         }
                     }
                 }
-                columns.push((col.field_id, distinct.len() as u64, nulls));
             }
+            let mut columns = Vec::new();
+            let mut ext_columns = std::collections::HashMap::new();
+            for (col, state) in active.iter().zip(states) {
+                let non_null = rows.len() as u64 - state.nulls;
+                columns.push((col.field_id, state.counts.len() as u64, state.nulls));
+                let mcv = state
+                    .counts
+                    .values()
+                    .max_by_key(|(count, _)| *count)
+                    .filter(|_| non_null > 0)
+                    .map(|(count, value)| (value.clone(), *count as f64 / non_null as f64));
+                ext_columns.insert(
+                    col.field_id,
+                    optimizer::ColumnExtStats {
+                        min: if state.all_numeric { state.min } else { None },
+                        max: if state.all_numeric { state.max } else { None },
+                        mcv,
+                    },
+                );
+            }
+            extended.push((table_def.id, ext_columns));
             stats.push(vazi_catalog::TableStats {
                 table_id: table_def.id,
                 row_count: rows.len() as u64,
@@ -6413,6 +6634,9 @@ impl Session {
             }
             Ok(())
         })?;
+        for (table_id, columns) in extended {
+            self.db.store_extended_stats(table_id, columns);
+        }
         Ok(QueryResult::message(format!("ANALYZE {count} table(s)")))
     }
 
@@ -6741,6 +6965,20 @@ impl Session {
         };
         let mut inserted = 0u64;
         let mut images: Vec<Record> = Vec::new();
+        // Batch-insert hot path: hoist per-row invariant work out of
+        // the loop (touched-field set, trigger presence, RETURNING
+        // image retention).
+        let touched: HashSet<vazi_core::FieldId> =
+            target_columns.iter().map(|c| c.field_id).collect();
+        let want_images = returning.is_some();
+        let has_before_triggers = catalog
+            .triggers
+            .iter()
+            .any(|t| t.table_id == table.id && t.timing == "before" && t.event == "insert");
+        let has_after_triggers = catalog
+            .triggers
+            .iter()
+            .any(|t| t.table_id == table.id && t.timing == "after" && t.event == "insert");
         for (row_idx, values) in value_rows.into_iter().enumerate() {
             let default_mask = default_masks.get(row_idx);
             if values.len() != target_columns.len() {
@@ -6788,22 +7026,22 @@ impl Session {
                 }
             }
             self.compute_generated(table, &mut record, params)?;
-            let touched: HashSet<vazi_core::FieldId> =
-                target_columns.iter().map(|c| c.field_id).collect();
             let mut record = self.project_write(table, record, &touched)?;
             // Phase C: BEFORE triggers may mutate NEW before constraints.
             // RETURN NULL skips this row entirely.
-            if !self.fire_triggers(
-                table,
-                parser::TriggerTiming::Before,
-                parser::TriggerEvent::Insert,
-                None,
-                Some(&mut record),
-                None,
-                txn,
-                catalog,
-                params,
-            )? {
+            if has_before_triggers
+                && !self.fire_triggers(
+                    table,
+                    parser::TriggerTiming::Before,
+                    parser::TriggerEvent::Insert,
+                    None,
+                    Some(&mut record),
+                    None,
+                    txn,
+                    catalog,
+                    params,
+                )?
+            {
                 continue;
             }
             self.enforce_checks(table, &record, txn, catalog, params)?;
@@ -6832,16 +7070,16 @@ impl Session {
                             let mut cols: Vec<query::ColVal> = Vec::new();
                             for col in table.active_columns() {
                                 cols.push(query::ColVal {
-                                    qualifier: table.name.clone(),
-                                    name: col.name.clone(),
+                                    qualifier: std::sync::Arc::from(table.name.as_str()),
+                                    name: std::sync::Arc::from(col.name.as_str()),
                                     value: existing
                                         .get(col.field_id)
                                         .cloned()
                                         .unwrap_or(Value::Null),
                                 });
                                 cols.push(query::ColVal {
-                                    qualifier: "excluded".to_string(),
-                                    name: col.name.clone(),
+                                    qualifier: std::sync::Arc::from("excluded"),
+                                    name: std::sync::Arc::from(col.name.as_str()),
                                     value: record.get(col.field_id).cloned().unwrap_or(Value::Null),
                                 });
                             }
@@ -6939,7 +7177,9 @@ impl Session {
                                 catalog,
                                 params,
                             )?;
-                            images.push(updated);
+                            if want_images {
+                                images.push(updated);
+                            }
                             inserted += 1;
                             continue;
                         }
@@ -6960,6 +7200,29 @@ impl Session {
                 self.check_special_unique(&child, catalog, &child_record, None, txn, params)?;
                 let row_id = self.db.engine.insert(txn, child.id, child_record.clone())?;
                 self.capture_change(&child, ChangeOp::Insert, row_id, &child_record);
+                if has_after_triggers {
+                    self.fire_triggers(
+                        table,
+                        parser::TriggerTiming::After,
+                        parser::TriggerEvent::Insert,
+                        None,
+                        Some(&mut record.clone()),
+                        None,
+                        txn,
+                        catalog,
+                        params,
+                    )?;
+                }
+                if want_images {
+                    images.push(record);
+                }
+                inserted += 1;
+                continue;
+            }
+            self.check_special_unique(table, catalog, &record, None, txn, params)?;
+            let row_id = self.db.engine.insert(txn, table.id, record.clone())?;
+            self.capture_change(table, ChangeOp::Insert, row_id, &record);
+            if has_after_triggers {
                 self.fire_triggers(
                     table,
                     parser::TriggerTiming::After,
@@ -6971,25 +7234,10 @@ impl Session {
                     catalog,
                     params,
                 )?;
-                images.push(record);
-                inserted += 1;
-                continue;
             }
-            self.check_special_unique(table, catalog, &record, None, txn, params)?;
-            let row_id = self.db.engine.insert(txn, table.id, record.clone())?;
-            self.capture_change(table, ChangeOp::Insert, row_id, &record);
-            self.fire_triggers(
-                table,
-                parser::TriggerTiming::After,
-                parser::TriggerEvent::Insert,
-                None,
-                Some(&mut record.clone()),
-                None,
-                txn,
-                catalog,
-                params,
-            )?;
-            images.push(record);
+            if want_images {
+                images.push(record);
+            }
             inserted += 1;
         }
         self.fire_statement_triggers(
@@ -7146,8 +7394,8 @@ impl Session {
                         .iter()
                         .zip(row)
                         .map(|(name, value)| query::ColVal {
-                            qualifier: r.alias.clone(),
-                            name: name.clone(),
+                            qualifier: std::sync::Arc::from(r.alias.as_str()),
+                            name: std::sync::Arc::from(name.as_str()),
                             value,
                         })
                         .collect(),
@@ -7377,15 +7625,10 @@ impl Session {
                 params,
             )?
         };
-        let plan = TablePlan {
-            table: table.clone(),
-            alias: alias.clone().unwrap_or_else(|| table.name.clone()),
-            index: None,
-            pushed: Vec::new(),
-            needed: table.active_columns().into_iter().cloned().collect(),
-            pruned: Vec::new(),
-            source: None,
-        };
+        let plan = TablePlan::simple(
+            table.clone(),
+            alias.clone().unwrap_or_else(|| table.name.clone()),
+        );
         let mut updated = 0u64;
         let mut images: Vec<Record> = Vec::new();
         for (row_id, old_record) in rows {
@@ -7638,15 +7881,10 @@ impl Session {
                 params,
             )?
         };
-        let plan = TablePlan {
-            table: table.clone(),
-            alias: alias.clone().unwrap_or_else(|| table.name.clone()),
-            index: None,
-            pushed: Vec::new(),
-            needed: table.active_columns().into_iter().cloned().collect(),
-            pruned: Vec::new(),
-            source: None,
-        };
+        let plan = TablePlan::simple(
+            table.clone(),
+            alias.clone().unwrap_or_else(|| table.name.clone()),
+        );
         let mut deleted = 0u64;
         let mut images: Vec<Record> = Vec::new();
         for (row_id, record) in rows {
@@ -7743,8 +7981,8 @@ fn trigger_ctx(table: &TableDef, old: Option<&Record>, new: Option<&Record>) -> 
         if let Some(record) = record {
             for col in table.active_columns() {
                 cols.push(query::ColVal {
-                    qualifier: qualifier.to_string(),
-                    name: col.name.clone(),
+                    qualifier: std::sync::Arc::from(qualifier),
+                    name: std::sync::Arc::from(col.name.as_str()),
                     value: record
                         .fields
                         .get(&col.field_id)

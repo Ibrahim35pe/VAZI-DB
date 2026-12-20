@@ -18,7 +18,9 @@ pub(crate) mod codec;
 pub(crate) mod consensus;
 pub mod http;
 pub mod json;
+pub mod multidb;
 pub mod pg;
+pub mod replication;
 pub mod static_files;
 pub mod tls;
 pub mod tokens;
@@ -166,6 +168,34 @@ pub struct ServerConfig {
     pub consensus_election_timeout_min_ms: u64,
     pub consensus_election_timeout_max_ms: u64,
     pub consensus_heartbeat_ms: u64,
+    /// Leader-follower replication (see `replication` module and
+    /// docs/DISTRIBUTED_REPLICATION.md). Mutually exclusive with
+    /// consensus mode. Primary: `replication_port` (Some(0) =
+    /// ephemeral) + `replication_id`. Standby:
+    /// `replication_primary` (host:port) + `replication_id` +
+    /// `replication_databases` + credential (env
+    /// VAZI_REPLICATION_SECRET / `replication_secret_file`, or a
+    /// client certificate pinned by fingerprint on the primary).
+    pub replication_port: Option<u16>,
+    pub replication_id: Option<String>,
+    pub replication_primary: Option<String>,
+    pub replication_databases: Vec<String>,
+    pub replication_secret_file: Option<PathBuf>,
+    /// Synchronous-standby ack timeout (ms). Default 5000.
+    pub replication_sync_timeout_ms: u64,
+    /// "fail" (default: sync write errors when a sync standby is
+    /// down/paused past the timeout) or "block" (wait for the
+    /// sync ack indefinitely).
+    pub replication_sync_policy: String,
+    /// Refuse plaintext replication transport.
+    pub replication_tls_require: bool,
+    /// Standby side: CA bundle verifying the primary certificate.
+    pub replication_tls_ca: Option<PathBuf>,
+    /// Standby side: client certificate/key for mTLS.
+    pub replication_tls_cert: Option<PathBuf>,
+    pub replication_tls_key: Option<PathBuf>,
+    /// Standby side: TLS server name to verify (default localhost).
+    pub replication_tls_server_name: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -210,9 +240,21 @@ impl Default for ServerConfig {
             consensus_snapshot_threshold: 1024,
             consensus_snapshot_retention: 3,
             consensus_sync: true,
-            consensus_election_timeout_min_ms: 300,
-            consensus_election_timeout_max_ms: 600,
-            consensus_heartbeat_ms: 50,
+            consensus_election_timeout_min_ms: 1500,
+            consensus_election_timeout_max_ms: 3000,
+            consensus_heartbeat_ms: 200,
+            replication_port: None,
+            replication_id: None,
+            replication_primary: None,
+            replication_databases: Vec::new(),
+            replication_secret_file: None,
+            replication_sync_timeout_ms: 5000,
+            replication_sync_policy: "fail".to_string(),
+            replication_tls_require: false,
+            replication_tls_ca: None,
+            replication_tls_cert: None,
+            replication_tls_key: None,
+            replication_tls_server_name: None,
         }
     }
 }
@@ -361,6 +403,44 @@ impl ServerConfig {
                 self.consensus_heartbeat_ms =
                     value.parse().map_err(|_| bad("consensus_heartbeat_ms"))?
             }
+            "replication_port" => {
+                self.replication_port =
+                    parse_optional_port(value).ok_or_else(|| bad("replication_port"))?
+            }
+            "replication_id" => self.replication_id = Some(value.to_string()),
+            "replication_primary" => self.replication_primary = Some(value.to_string()),
+            "replication_databases" => {
+                self.replication_databases = value
+                    .split(',')
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .collect()
+            }
+            "replication_secret_file" => {
+                self.replication_secret_file = Some(PathBuf::from(value))
+            }
+            "replication_secret" => {
+                return Err(VaziError::invalid(
+                    "replication_secret must come from VAZI_REPLICATION_SECRET or replication_secret_file, not the config file",
+                ))
+            }
+            "replication_sync_timeout_ms" => {
+                self.replication_sync_timeout_ms =
+                    value.parse().map_err(|_| bad("replication_sync_timeout_ms"))?
+            }
+            "replication_sync_policy" => self.replication_sync_policy = value.to_string(),
+            "replication_tls_require" => {
+                self.replication_tls_require =
+                    parse_bool(value).ok_or_else(|| bad("replication_tls_require"))?
+            }
+            "replication_tls_ca" => self.replication_tls_ca = Some(PathBuf::from(value)),
+            "replication_tls_cert" => {
+                self.replication_tls_cert = Some(PathBuf::from(value))
+            }
+            "replication_tls_key" => self.replication_tls_key = Some(PathBuf::from(value)),
+            "replication_tls_server_name" => {
+                self.replication_tls_server_name = Some(value.to_string())
+            }
             "admin_username" => self.admin_username = value.to_string(),
             // Deliberately not accepted from a config file: secrets come
             // from the environment or the CLI, not a file in a repo.
@@ -425,6 +505,24 @@ impl ServerConfig {
                 "consensus_snapshot_retention",
             ),
             ("VAZI_CONSENSUS_SYNC", "consensus_sync"),
+            ("VAZI_REPLICATION_PORT", "replication_port"),
+            ("VAZI_REPLICATION_ID", "replication_id"),
+            ("VAZI_REPLICATION_PRIMARY", "replication_primary"),
+            ("VAZI_REPLICATION_DATABASES", "replication_databases"),
+            ("VAZI_REPLICATION_SECRET_FILE", "replication_secret_file"),
+            (
+                "VAZI_REPLICATION_SYNC_TIMEOUT_MS",
+                "replication_sync_timeout_ms",
+            ),
+            ("VAZI_REPLICATION_SYNC_POLICY", "replication_sync_policy"),
+            ("VAZI_REPLICATION_TLS_REQUIRE", "replication_tls_require"),
+            ("VAZI_REPLICATION_TLS_CA", "replication_tls_ca"),
+            ("VAZI_REPLICATION_TLS_CERT", "replication_tls_cert"),
+            ("VAZI_REPLICATION_TLS_KEY", "replication_tls_key"),
+            (
+                "VAZI_REPLICATION_TLS_SERVER_NAME",
+                "replication_tls_server_name",
+            ),
         ];
         for (env, key) in pairs {
             if let Ok(value) = std::env::var(env) {
@@ -540,6 +638,44 @@ impl ServerConfig {
                 ));
             }
         }
+        if self.replication_port.is_some() || self.replication_primary.is_some() {
+            if self.consensus {
+                return Err(VaziError::invalid(
+                    "replication and consensus are mutually exclusive HA modes; enable one",
+                ));
+            }
+            match &self.replication_id {
+                None => {
+                    return Err(VaziError::invalid(
+                        "replication needs replication_id (unique per node)",
+                    ))
+                }
+                Some(id) if id.trim().is_empty() => {
+                    return Err(VaziError::invalid("replication_id must not be empty"))
+                }
+                _ => {}
+            }
+            if self.replication_sync_policy != "fail" && self.replication_sync_policy != "block" {
+                return Err(VaziError::invalid(
+                    "replication_sync_policy must be fail or block",
+                ));
+            }
+            if self.replication_sync_timeout_ms == 0 {
+                return Err(VaziError::invalid(
+                    "replication_sync_timeout_ms must be > 0",
+                ));
+            }
+            if self.replication_primary.is_some() && self.replication_databases.is_empty() {
+                return Err(VaziError::invalid(
+                    "a replication standby needs replication_databases (comma-separated databases to replicate)",
+                ));
+            }
+            if self.replication_tls_cert.is_some() != self.replication_tls_key.is_some() {
+                return Err(VaziError::invalid(
+                    "replication_tls_cert and replication_tls_key must be configured together",
+                ));
+            }
+        }
         if self.pbkdf2_iterations < 1000 {
             return Err(VaziError::invalid(
                 "pbkdf2_iterations must be >= 1000 (default 210000)",
@@ -631,6 +767,8 @@ impl Identity {
 }
 
 pub(crate) struct RestTxn {
+    /// Extra database this transaction runs on (None = primary).
+    pub database: Option<String>,
     pub session: Session,
     pub router: consensus::RouterState,
     pub owner: String,
@@ -648,6 +786,8 @@ pub(crate) struct Shared {
     pub instance_id: u64,
     /// Raft runtime in consensus mode; None = local execution.
     pub consensus: Option<Arc<consensus::ConsensusRuntime>>,
+    /// Additional named databases in this process (see `multidb`).
+    pub databases: Arc<multidb::DatabaseRegistry>,
     pub auth: AuthStore,
     pub tokens: tokens::TokenStore,
     pub config: ServerConfig,
@@ -671,6 +811,9 @@ pub(crate) struct Shared {
     /// attempt failed (health/metrics visibility; archiving never
     /// crashes the server).
     pub wal_archive_last_error: Mutex<Option<String>>,
+    /// Leader-follower replication runtime (inert when not
+    /// configured; see `replication` module).
+    pub replication: Arc<replication::ReplicationRuntime>,
 }
 
 impl Shared {
@@ -841,16 +984,40 @@ impl Shared {
         allow_retired: bool,
         identity: Option<&Identity>,
     ) -> Result<Session> {
+        self.open_session_as_on(None, client_name, revision, allow_retired, identity)
+    }
+
+    /// `open_session_as` on a named database (None/primary = the
+    /// primary database). Enforces per-database access when an
+    /// identity is given (see `multidb`).
+    pub fn open_session_as_on(
+        &self,
+        database: Option<&str>,
+        client_name: &str,
+        revision: Option<u64>,
+        allow_retired: bool,
+        identity: Option<&Identity>,
+    ) -> Result<Session> {
+        let db = self.db_named(database)?;
+        if let Some(identity) = identity {
+            self.check_database_access(identity, db.database_name())?;
+        }
         let mut options = ConnectOptions::new(client_name, env!("CARGO_PKG_VERSION"));
-        options.database = Some(self.db().database_name().to_string());
+        options.database = Some(db.database_name().to_string());
         options.schema_revision = revision.map(RevisionId);
         options.allow_retired = allow_retired;
         options.lease_ttl_millis = self.config.lease_ttl_millis;
-        let mut session = self.db().connect(options)?;
+        let mut session = db.connect(options)?;
         if let Some(identity) = identity {
             session.set_identity(&identity.name, identity.role == Role::Admin);
         }
         Ok(session)
+    }
+
+    /// True when `database` names an extra (non-primary) database.
+    #[allow(dead_code)]
+    pub fn is_extra_database(&self, database: Option<&str>) -> bool {
+        matches!(database, Some(name) if !name.is_empty() && name != self.databases.primary_name())
     }
 }
 
@@ -890,6 +1057,106 @@ impl ServerHandle {
             .map(|runtime| runtime.status().to_text())
     }
 
+    /// All databases served by this process: primary first, then
+    /// extra databases (see `multidb`).
+    pub fn list_databases(&self) -> Vec<String> {
+        let mut names = vec![self.shared.databases.primary_name().to_string()];
+        names.extend(self.shared.databases.list());
+        names
+    }
+
+    /// Handle of a named database (primary or extra), if it exists.
+    pub fn database(&self, name: &str) -> Option<Arc<VaziDb>> {
+        self.shared.db_named(Some(name)).ok()
+    }
+
+    /// Create an extra database in this server process (admin API;
+    /// same as SQL `CREATE DATABASE name` / `POST /v1/databases`).
+    pub fn create_database(&self, name: &str) -> Result<Arc<VaziDb>> {
+        let db = self.shared.databases.create(name)?;
+        self.shared
+            .audit("admin", "server-handle", "database_create", "success", name);
+        Ok(db)
+    }
+
+    /// Drop an extra database and delete its directory.
+    pub fn drop_database(&self, name: &str) -> Result<()> {
+        self.shared.databases.drop_database(name)?;
+        self.shared
+            .audit("admin", "server-handle", "database_drop", "success", name);
+        Ok(())
+    }
+
+    /// Grant a non-admin identity (user or token name) access to an
+    /// extra database.
+    pub fn grant_database_access(&self, database: &str, identity: &str) -> Result<()> {
+        self.shared.databases.grant(database, identity)
+    }
+
+    pub fn revoke_database_access(&self, database: &str, identity: &str) -> Result<bool> {
+        self.shared.databases.revoke(database, identity)
+    }
+
+    /// Replication listen address when this node is a primary
+    /// with a listener (see `replication` module).
+    pub fn replication_addr(&self) -> Option<std::net::SocketAddr> {
+        self.shared.replication.listen_addr()
+    }
+
+    /// Replication status JSON (same shape as
+    /// `GET /v1/admin/replication/status`).
+    pub fn replication_status(&self) -> json::Json {
+        self.shared.replication.status_json(&self.shared)
+    }
+
+    /// Register a standby identity on this primary (admin API;
+    /// same as `POST /v1/admin/replication/standbys`). Returns
+    /// the record and a generated secret when one was created
+    /// (shown once; only its hash is stored).
+    pub fn register_standby(
+        &self,
+        id: &str,
+        databases: Vec<String>,
+        mode: replication::StandbyMode,
+        secret: Option<&str>,
+        cert_fingerprint: Option<&str>,
+    ) -> Result<(replication::StandbyRecord, Option<String>)> {
+        self.shared.replication.register_standby(
+            "server-handle",
+            id,
+            databases,
+            mode,
+            secret,
+            cert_fingerprint,
+        )
+    }
+
+    /// Manual promotion of this standby to primary (admin API).
+    pub fn promote_replication(&self, port: Option<u16>) -> Result<json::Json> {
+        self.shared
+            .replication
+            .clone()
+            .promote("server-handle", port)
+    }
+
+    /// (Re)join as standby of the given primary (admin API).
+    pub fn rejoin_replication(
+        &self,
+        primary_addr: &str,
+        databases: Option<Vec<String>>,
+        resync: bool,
+    ) -> Result<json::Json> {
+        self.shared
+            .replication
+            .clone()
+            .rejoin("server-handle", primary_addr, databases, resync)
+    }
+
+    /// Pause/resume standby apply (admin API).
+    pub fn set_replication_paused(&self, paused: bool) -> Result<()> {
+        self.shared.replication.set_paused("server-handle", paused)
+    }
+
     /// Graceful shutdown: stop accepting on all listeners, let the
     /// accept loops exit. In-flight connection threads finish their
     /// current request and exit on the next frame boundary / client
@@ -910,6 +1177,7 @@ impl ServerHandle {
         if let Some(runtime) = &self.shared.consensus {
             runtime.shutdown();
         }
+        self.shared.replication.shutdown();
         // Release the data-directory lock explicitly; the database
         // handle in this struct drops right after.
         drop(self._dir_lock.take());
@@ -1105,12 +1373,24 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
     let consensus_addr = consensus_runtime
         .as_ref()
         .map(|runtime| runtime.listen_addr);
+    // Multi-database registry: extra named databases under
+    // <data_dir>/databases/ (refused in consensus mode, which
+    // replicates the primary database only). See `multidb`.
+    let databases = multidb::DatabaseRegistry::open(
+        &config.data_dir,
+        &db_name,
+        encryption.clone(),
+        config.max_record_bytes,
+        !config.consensus,
+    )?;
     static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+    let replication_runtime = replication::ReplicationRuntime::new(&config)?;
     let shared = Arc::new(Shared {
         db_handle,
         db_generation,
         instance_id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::SeqCst),
         consensus: consensus_runtime,
+        databases,
         auth,
         tokens: token_store,
         config,
@@ -1125,7 +1405,13 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
         tls: tls_config,
         tls_cert_path: tls_cert_path.clone(),
         wal_archive_last_error: Mutex::new(None),
+        replication: replication_runtime,
     });
+    // Replication recovery + listener/follower before any client
+    // listener accepts: a primary that cannot bind its
+    // replication port, or a standby that cannot reconcile its
+    // log, must not take writes/reads as if healthy.
+    shared.replication.clone().start(&shared)?;
     log(
         "info",
         "server_listening",
@@ -1487,6 +1773,8 @@ pub fn serve_forever(config: ServerConfig) -> Result<()> {
 
 struct Connection {
     hello: Option<Hello>,
+    /// Database selected in HELLO (None = primary).
+    database: Option<String>,
     username: Option<String>,
     role: Option<Role>,
     session: Option<Session>,
@@ -1497,6 +1785,18 @@ struct Connection {
 }
 
 impl Connection {
+    fn identity(&self) -> Identity {
+        Identity {
+            name: self.username.clone().unwrap_or_else(|| "unknown".into()),
+            role: self.role.unwrap_or(Role::ReadOnly),
+            kind: if self.username.as_deref() == Some("anonymous") {
+                "anonymous"
+            } else {
+                "user"
+            },
+        }
+    }
+
     /// (Re)create the router after authentication, carrying the
     /// identity and schema pin from HELLO.
     fn init_router(&mut self, shared: &Shared) {
@@ -1513,13 +1813,16 @@ impl Connection {
             }),
             _ => None,
         };
-        self.router = Some(consensus::RouterState::new(
-            &hello.client_name,
-            identity,
-            hello.schema_revision,
-            hello.allow_retired,
-            shared.db_generation.load(Ordering::SeqCst),
-        ));
+        self.router = Some(
+            consensus::RouterState::new(
+                &hello.client_name,
+                identity,
+                hello.schema_revision,
+                hello.allow_retired,
+                shared.db_generation.load(Ordering::SeqCst),
+            )
+            .with_database(self.database.clone()),
+        );
     }
 }
 
@@ -1540,6 +1843,7 @@ fn handle_connection(mut stream: ConnStream, shared: &Shared) -> Result<()> {
     }
     let mut conn = Connection {
         hello: None,
+        database: None,
         username: None,
         role: None,
         session: None,
@@ -1616,24 +1920,22 @@ fn dispatch(
                     "client_name and client_version are required in HELLO",
                 ));
             }
-            if !hello.database.is_empty() && hello.database != shared.db().database_name() {
-                return Err(VaziError::new(
-                    ErrorCode::UndefinedTable,
-                    format!(
-                        "database {:?} does not exist (this is {:?})",
-                        hello.database,
-                        shared.db().database_name()
-                    ),
-                ));
-            }
+            // Multi-database: HELLO may name the primary or any
+            // registered extra database; unknown names rejected.
+            let selected_db = shared.db_named(Some(&hello.database))?;
+            conn.database = if hello.database.is_empty() {
+                None
+            } else {
+                Some(hello.database.clone())
+            };
             let negotiated = hello.max_version.min(MAX_SUPPORTED_VERSION);
             conn.hello = Some(hello);
             let mut hello_ok = HelloOk {
                 negotiated_version: negotiated,
                 server_name: SERVER_NAME.to_string(),
                 server_version: env!("CARGO_PKG_VERSION").to_string(),
-                database: shared.db().database_name().to_string(),
-                active_revision: shared.db().active_schema_revision().map(|r| r.id.0),
+                database: selected_db.database_name().to_string(),
+                active_revision: selected_db.active_schema_revision().map(|r| r.id.0),
                 auth_required: !shared.config.allow_anonymous,
                 max_frame: shared.config.max_frame as u32,
                 pinned_revision: None,
@@ -1682,6 +1984,14 @@ fn dispatch(
             );
             conn.username = Some(username.clone());
             conn.role = Some(role);
+            if let Some(database) = &conn.database {
+                let identity = Identity {
+                    name: username.clone(),
+                    role,
+                    kind: "user",
+                };
+                shared.check_database_access(&identity, database)?;
+            }
             let session = open_session(shared, conn)?;
             let auth_ok = AuthOk {
                 username: username.clone(),
@@ -1754,12 +2064,13 @@ fn dispatch(
 
 fn open_session(shared: &Shared, conn: &Connection) -> Result<Session> {
     let hello = conn.hello.as_ref().expect("hello before session");
+    let db = shared.db_named(conn.database.as_deref())?;
     let mut options = ConnectOptions::new(&hello.client_name, &hello.client_version);
-    options.database = Some(shared.db().database_name().to_string());
+    options.database = Some(db.database_name().to_string());
     options.schema_revision = hello.schema_revision.map(RevisionId);
     options.allow_retired = hello.allow_retired;
     options.lease_ttl_millis = shared.config.lease_ttl_millis;
-    let mut session = shared.db().connect(options)?;
+    let mut session = db.connect(options)?;
     if let (Some(username), Some(role)) = (&conn.username, conn.role) {
         session.set_identity(username, role == Role::Admin);
     }
@@ -1799,6 +2110,11 @@ fn required_role(stmt: &Statement) -> Role {
 }
 
 pub(crate) fn check_role(role: Role, sql: &str) -> Result<()> {
+    // Database DDL is intercepted by the server layer (admin-only
+    // check in `multidb`); the SQL parser does not know it.
+    if multidb::parse_database_ddl(sql).is_some() {
+        return Ok(());
+    }
     for stmt in parse_all(sql)? {
         let needed = required_role(&stmt);
         let allowed = match role {
@@ -1846,12 +2162,26 @@ fn handle_query_message(
                 }
                 return Err(e);
             }
+            // Database DDL (CREATE/DROP DATABASE, GRANT ACCESS ...)
+            // is handled by the server layer, admin only.
+            if let Some(result) = shared.execute_database_ddl(&conn.identity(), &sql) {
+                let result = result?;
+                shared.metrics.query();
+                let pinned = conn
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.schema_revision().map(|r| r.0));
+                return send_result(stream, &result, pinned);
+            }
             shared.metrics.query();
             let Connection {
                 session, router, ..
             } = conn;
             let session = session.as_mut().expect("session checked");
             let router = router.as_mut().expect("router checked");
+            // Routed for primary and extra databases alike:
+            // consensus serves the primary only (extra databases
+            // are refused there), replication logs per database.
             let result = shared.execute_routed(session, router, &sql, &params)?;
             send_result(stream, &result, session.schema_revision().map(|r| r.0))
         }
@@ -1900,12 +2230,26 @@ fn handle_query_message(
                 }
                 return Err(e);
             }
+            // Database DDL (CREATE/DROP DATABASE, GRANT ACCESS ...)
+            // is handled by the server layer, admin only.
+            if let Some(result) = shared.execute_database_ddl(&conn.identity(), &sql) {
+                let result = result?;
+                shared.metrics.query();
+                let pinned = conn
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.schema_revision().map(|r| r.0));
+                return send_result(stream, &result, pinned);
+            }
             shared.metrics.query();
             let Connection {
                 session, router, ..
             } = conn;
             let session = session.as_mut().expect("session checked");
             let router = router.as_mut().expect("router checked");
+            // Routed for primary and extra databases alike:
+            // consensus serves the primary only (extra databases
+            // are refused there), replication logs per database.
             let result = shared.execute_routed(session, router, &sql, &params)?;
             send_result(stream, &result, session.schema_revision().map(|r| r.0))
         }
