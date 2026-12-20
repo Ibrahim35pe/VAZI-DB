@@ -130,6 +130,77 @@ function toJsonParam(value) {
   return value;
 }
 
+
+// --- Streaming blobs (chunked upload/download; docs/MEDIA_STORAGE.md) ---
+// Memory contract: upload/download hold at most one negotiated chunk
+// (default 1 MiB, server hard cap 8 MiB), never the whole blob.
+const DEFAULT_BLOB_CHUNK_SIZE = 1024 * 1024;
+const MIN_BLOB_CHUNK_SIZE = 16 * 1024;
+const MAX_BLOB_CHUNK_SIZE = 8 * 1024 * 1024;
+
+const CRC_TABLE = (() => {
+  const table = new Int32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    table[i] = c;
+  }
+  return table;
+})();
+
+/** Incremental CRC-32 (IEEE): state starts at 0xFFFFFFFF, finish with ^ 0xFFFFFFFF. */
+function crc32Update(state, buf) {
+  let crc = state;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc = CRC_TABLE[(crc ^ buf[i]) & 0xFF] ^ (crc >>> 8);
+  }
+  return crc;
+}
+function blobCrc32(buf) {
+  return (crc32Update(0xFFFFFFFF, buf) ^ 0xFFFFFFFF) >>> 0;
+}
+function crc32Hex(crc) {
+  return (crc >>> 0).toString(16).padStart(8, '0');
+}
+
+function asBuffer(piece) {
+  if (Buffer.isBuffer(piece)) return piece;
+  if (piece instanceof Uint8Array) {
+    return Buffer.from(piece.buffer, piece.byteOffset, piece.byteLength);
+  }
+  throw new VaziRestError(1001, `blob source pieces must be Uint8Array/Buffer, got ${typeof piece}`, 400);
+}
+
+/** Rechunk an async/sync iterable of byte pieces into exact
+ * chunkSize pieces (last piece may be short). Holds at most one
+ * chunk plus the caller's current piece; large pieces are sliced
+ * as views, not copied. A lone Buffer/Uint8Array source is treated
+ * as one piece (the caller already holds it whole). */
+async function* rechunkBlobSource(source, chunkSize) {
+  const iterable = (source instanceof Uint8Array) ? [source] : source;
+  let pending = Buffer.alloc(0);
+  for await (const piece of iterable) {
+    let buf = asBuffer(piece);
+    while (buf.length > 0) {
+      if (pending.length === 0 && buf.length >= chunkSize) {
+        yield buf.subarray(0, chunkSize);
+        buf = buf.subarray(chunkSize);
+      } else {
+        const take = Math.min(chunkSize - pending.length, buf.length);
+        pending = pending.length === 0
+          ? Buffer.from(buf.subarray(0, take))
+          : Buffer.concat([pending, buf.subarray(0, take)]);
+        buf = buf.subarray(take);
+        if (pending.length === chunkSize) {
+          yield pending;
+          pending = Buffer.alloc(0);
+        }
+      }
+    }
+  }
+  if (pending.length > 0) yield pending;
+}
+
 class RestClient {
   constructor(options = {}) {
     this.host = options.host || '127.0.0.1';
@@ -156,7 +227,30 @@ class RestClient {
   }
 
   request(method, path, body, options = {}) {
-    const payload = body === undefined ? null : JSON.stringify(body);
+    const payload = body === undefined ? null : Buffer.from(JSON.stringify(body));
+    return this._rawRequest(method, path, payload,
+      { 'Content-Type': 'application/json' }, options)
+      .then(({ status, body: responseBody }) => {
+        const text = responseBody.toString('utf8');
+        let json = null;
+        try { json = JSON.parse(text); } catch { /* non-JSON */ }
+        if (status >= 400) {
+          const error = json && json.error ? json.error : {};
+          throw new VaziRestError(
+            error.code || 9002,
+            error.message || `HTTP ${status}`,
+            status,
+          );
+        }
+        return json;
+      });
+  }
+
+  /** Raw binary request (blob chunks): resolves {status, headers,
+   * body: Buffer} without interpreting the status. Response is
+   * buffered whole, so use only for bounded payloads (blob chunks
+   * are capped at 8 MiB by the server). */
+  _rawRequest(method, path, payload, headers = {}, options = {}) {
     const timeoutMs = options.timeoutMs ?? this.timeoutMs;
     const signal = options.signal || null;
     return new Promise((resolve, reject) => {
@@ -176,29 +270,19 @@ class RestClient {
               }
             : {}),
           headers: {
-            'Content-Type': 'application/json',
-            ...(payload ? { 'Content-Length': Buffer.byteLength(payload) } : {}),
+            ...headers,
+            ...(payload ? { 'Content-Length': payload.length } : {}),
             ...(this.authorization() ? { Authorization: this.authorization() } : {}),
           },
         },
         (res) => {
           const chunks = [];
           res.on('data', (chunk) => chunks.push(chunk));
-          res.on('end', () => {
-            const text = Buffer.concat(chunks).toString('utf8');
-            let json = null;
-            try { json = JSON.parse(text); } catch { /* non-JSON */ }
-            if (res.statusCode >= 400) {
-              const error = json && json.error ? json.error : {};
-              done(reject, new VaziRestError(
-                error.code || 9002,
-                error.message || `HTTP ${res.statusCode}`,
-                res.statusCode,
-              ));
-            } else {
-              done(resolve, json);
-            }
-          });
+          res.on('end', () => done(resolve, {
+            status: res.statusCode,
+            headers: res.headers,
+            body: Buffer.concat(chunks),
+          }));
         },
       );
       req.on('error', (err) => done(reject, err));
@@ -331,6 +415,154 @@ class RestClient {
     }
   }
 
+  // --- Streaming blobs ---
+  // A committed blob is referenced by id; store the id in a row.
+  // No transaction spans blob commit + row insert: upload first,
+  // then insert the row referencing the id.
+
+  /** One blob HTTP call with bounded 429 retries (Retry-After,
+   * capped at 65 s, 3 attempts). Throws VaziRestError on >= 400. */
+  async _blobCall(method, path, payload, headers = {}) {
+    for (let attempt = 1; ; attempt += 1) {
+      const result = await this._rawRequest(method, path, payload, headers);
+      if (result.status === 429 && attempt < 3) {
+        const wait = Math.min(Number(result.headers['retry-after']) || 5, 65);
+        await new Promise((r) => setTimeout(r, wait * 1000));
+        continue;
+      }
+      if (result.status >= 400) {
+        let error = {};
+        try { error = JSON.parse(result.body.toString('utf8')).error || {}; } catch { /* raw */ }
+        throw new VaziRestError(
+          error.code || 9002,
+          error.message || `HTTP ${result.status}`,
+          result.status,
+        );
+      }
+      return result;
+    }
+  }
+
+  async _blobJson(method, path, body) {
+    const payload = body === undefined ? null : Buffer.from(JSON.stringify(body));
+    const { body: responseBody } = await this._blobCall(
+      method, path, payload, { 'Content-Type': 'application/json' });
+    return JSON.parse(responseBody.toString('utf8'));
+  }
+
+  /** Begin a chunked upload session. Returns the session metadata
+   * ({upload_id, blob_id, chunk_size, ...}); drive it with
+   * putBlobChunk/commitBlobUpload/abortBlobUpload, or use
+   * uploadBlob() for the whole flow. */
+  async beginBlobUpload({ name = null, contentType = null, chunkSize = null, expectedSize = null } = {}) {
+    if (chunkSize !== null
+      && (chunkSize < MIN_BLOB_CHUNK_SIZE || chunkSize > MAX_BLOB_CHUNK_SIZE)) {
+      throw new VaziRestError(1001,
+        `chunkSize must be ${MIN_BLOB_CHUNK_SIZE}..${MAX_BLOB_CHUNK_SIZE}, got ${chunkSize}`, 400);
+    }
+    return this._blobJson('POST', '/v1/blobs/uploads', {
+      ...(name !== null ? { name } : {}),
+      ...(contentType !== null ? { content_type: contentType } : {}),
+      ...(chunkSize !== null ? { chunk_size: chunkSize } : {}),
+      ...(expectedSize !== null ? { expected_size: expectedSize } : {}),
+    });
+  }
+
+  blobUploadStatus(uploadId) {
+    return this._blobJson('GET', `/v1/blobs/uploads/${uploadId}`);
+  }
+
+  /** PUT one sequential chunk (<= session chunk_size). Retrying the
+   * most recent chunk with identical bytes is idempotent. */
+  async putBlobChunk(uploadId, index, chunk) {
+    const buf = asBuffer(chunk);
+    const { body } = await this._blobCall(
+      'PUT', `/v1/blobs/uploads/${uploadId}/chunks/${index}`, buf,
+      {
+        'Content-Type': 'application/octet-stream',
+        'X-Vazi-Chunk-Crc32': crc32Hex(blobCrc32(buf)),
+      });
+    return JSON.parse(body.toString('utf8'));
+  }
+
+  commitBlobUpload(uploadId, expectedCrc32 = null) {
+    return this._blobJson('POST', `/v1/blobs/uploads/${uploadId}/commit`, {
+      ...(expectedCrc32 !== null ? { expected_crc32: crc32Hex(expectedCrc32) } : {}),
+    });
+  }
+
+  abortBlobUpload(uploadId) {
+    return this._blobJson('DELETE', `/v1/blobs/uploads/${uploadId}`);
+  }
+
+  /** Upload from an async iterable / iterable of Uint8Array pieces
+   * (a Node Readable works), a lone Buffer, rechunked to the
+   * negotiated chunk size. Holds at most one chunk (+ the caller's
+   * current piece). On error the session is aborted best-effort.
+   * Resolves the committed blob metadata. */
+  async uploadBlob(source, options = {}) {
+    const session = await this.beginBlobUpload(options);
+    let state = 0xFFFFFFFF;
+    let index = 0;
+    try {
+      for await (const chunk of rechunkBlobSource(source, session.chunk_size)) {
+        state = crc32Update(state, chunk);
+        await this.putBlobChunk(session.upload_id, index, chunk);
+        index += 1;
+      }
+      return await this.commitBlobUpload(
+        session.upload_id, (state ^ 0xFFFFFFFF) >>> 0);
+    } catch (err) {
+      try { await this.abortBlobUpload(session.upload_id); } catch { /* keep original */ }
+      throw err;
+    }
+  }
+
+  blobMeta(id) { return this._blobJson('GET', `/v1/blobs/${id}`); }
+
+  async listBlobs(limit = 100) {
+    const result = await this._blobJson('GET', `/v1/blobs?limit=${limit}`);
+    return result.blobs;
+  }
+
+  deleteBlob(id) { return this._blobJson('DELETE', `/v1/blobs/${id}`); }
+
+  /** One bounded byte range (span <= MAX_BLOB_CHUNK_SIZE). */
+  async blobRange(id, start, endInclusive) {
+    const { body } = await this._blobCall('GET', `/v1/blobs/${id}`, null,
+      { Range: `bytes=${start}-${endInclusive}` });
+    return body;
+  }
+
+  /** Async generator over a blob's chunks (each <= chunk_size).
+   * Per-chunk CRC-32 is verified as chunks arrive; the whole-blob
+   * CRC-32 is verified after the last chunk, so consume the
+   * generator fully to get that guarantee (a mismatch throws
+   * after the final yield). */
+  async *downloadBlobChunks(id) {
+    const meta = await this.blobMeta(id);
+    let state = 0xFFFFFFFF;
+    for (let index = 0; index < meta.chunk_count; index += 1) {
+      const { headers, body } = await this._blobCall(
+        'GET', `/v1/blobs/${id}/chunks/${index}`, null);
+      const declared = headers['x-vazi-chunk-crc32'];
+      const actual = crc32Hex(blobCrc32(body));
+      if (declared && declared !== actual) {
+        throw new VaziRestError(2003,
+          `blob ${id} chunk ${index} crc32 mismatch in transit: header ${declared} but body hashes to ${actual}`,
+          200);
+      }
+      state = crc32Update(state, body);
+      yield body;
+    }
+    const whole = crc32Hex((state ^ 0xFFFFFFFF) >>> 0);
+    if (whole !== meta.crc32) {
+      throw new VaziRestError(2003,
+        `blob ${id} whole-blob crc32 mismatch: metadata ${meta.crc32} but downloaded data hashes to ${whole}`,
+        200);
+    }
+  }
+
   /** Push subscription over WebSocket (global WebSocket, Node >= 22
    * or browser). Requires a token (browsers/Node cannot set the
    * Authorization header on WebSocket). Returns {close, ready}. */
@@ -371,4 +603,6 @@ class RestClient {
 module.exports = {
   RestClient, VaziRestError, VaziTimeoutError, toJsonParam,
   nextRevisionFromSchemas, appUserGrantStatements,
+  blobCrc32, rechunkBlobSource,
+  DEFAULT_BLOB_CHUNK_SIZE, MIN_BLOB_CHUNK_SIZE, MAX_BLOB_CHUNK_SIZE,
 };

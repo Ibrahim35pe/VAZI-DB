@@ -306,6 +306,10 @@ fn hex4(bytes: &[u8], pos: &mut usize) -> Result<u32> {
 
 /// One change-feed event (REST shape; row values are JSON with
 /// `$type` wrappers for semantic types).
+/// (status, response headers lower-cased, body bytes) from
+/// [`RestClient::request_raw`].
+pub type RawResponse = (u16, Vec<(String, String)>, Vec<u8>);
+
 #[derive(Debug, Clone)]
 pub struct ChangeEvent {
     pub seq: u64,
@@ -362,39 +366,16 @@ impl RestClient {
     /// Raw request; returns parsed JSON or an VaziError carrying the
     /// server's stable code.
     pub fn request(&self, method: &str, path: &str, body: Option<&Json>) -> Result<Json> {
-        let tcp = TcpStream::connect((self.host.as_str(), self.port))?;
-        let mut stream = match &self.tls_ca_path {
-            Some(ca_path) => crate::tls::connect_tls(
-                tcp,
-                ca_path,
-                self.tls_server_name.as_deref().unwrap_or(&self.host),
-            )?,
-            None => crate::tls::ClientStream::Plain(tcp),
-        };
-        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
         let body_text = body.map(|b| b.to_string_compact()).unwrap_or_default();
-        let mut request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
-            self.host,
-            body_text.len()
-        );
-        if let Some(auth) = &self.authorization {
-            request.push_str(&format!("Authorization: {auth}\r\n"));
-        }
-        request.push_str("\r\n");
-        request.push_str(&body_text);
-        stream.write_all(request.as_bytes())?;
-        let mut raw = String::new();
-        stream.read_to_string(&mut raw)?;
-        let (head, response_body) = raw
-            .split_once("\r\n\r\n")
-            .ok_or_else(|| VaziError::new(ErrorCode::ProtocolError, "malformed HTTP response"))?;
-        let status: u16 = head
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let json = parse_json(response_body)?;
+        let (status, _headers, response_body) = self.request_raw(
+            method,
+            path,
+            Some(body_text.as_bytes()),
+            "application/json",
+            &[],
+        )?;
+        let response_body = String::from_utf8_lossy(&response_body).into_owned();
+        let json = parse_json(&response_body)?;
         if status >= 400 {
             let (code, message) = match json.get("error") {
                 Some(error) => (
@@ -410,6 +391,86 @@ impl RestClient {
             return Err(VaziError::new(error_code_from_u32(code), message));
         }
         Ok(json)
+    }
+
+    /// Raw binary request (streaming blob chunks): sends `body` as-is
+    /// and returns (status, response headers lower-cased, body bytes)
+    /// without interpreting the status — callers map errors. The
+    /// response body is read by Content-Length into one buffer, so
+    /// use this only for bounded payloads (blob chunks are capped at
+    /// 8 MiB by the server); JSON calls go through `request`.
+    pub fn request_raw(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        content_type: &str,
+        extra_headers: &[(String, String)],
+    ) -> Result<RawResponse> {
+        use std::io::BufRead;
+        let tcp = TcpStream::connect((self.host.as_str(), self.port))?;
+        let mut stream = match &self.tls_ca_path {
+            Some(ca_path) => crate::tls::connect_tls(
+                tcp,
+                ca_path,
+                self.tls_server_name.as_deref().unwrap_or(&self.host),
+            )?,
+            None => crate::tls::ClientStream::Plain(tcp),
+        };
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        let body = body.unwrap_or(&[]);
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n",
+            self.host,
+            body.len()
+        );
+        if let Some(auth) = &self.authorization {
+            head.push_str(&format!("Authorization: {auth}\r\n"));
+        }
+        for (name, value) in extra_headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes())?;
+        stream.write_all(body)?;
+        stream.flush()?;
+        let mut reader = std::io::BufReader::new(stream);
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line)?;
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| VaziError::new(ErrorCode::ProtocolError, "malformed HTTP response"))?;
+        let mut headers = Vec::new();
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 || line.trim().is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                let name = name.trim().to_ascii_lowercase();
+                let value = value.trim().to_string();
+                if name == "content-length" {
+                    content_length = value.parse().unwrap_or(0);
+                }
+                headers.push((name, value));
+            }
+        }
+        // Sanity bound against a hostile/broken peer asking us to
+        // allocate unbounded memory; blob chunks are <= 8 MiB and
+        // JSON media responses are bounded by the server caps.
+        if content_length > 2 * 1024 * 1024 * 1024 {
+            return Err(VaziError::new(
+                ErrorCode::PayloadTooLarge,
+                format!("HTTP response body of {content_length} bytes exceeds client bound"),
+            ));
+        }
+        let mut response_body = vec![0u8; content_length];
+        reader.read_exact(&mut response_body)?;
+        Ok((status, headers, response_body))
     }
 
     pub fn health(&self) -> Result<Json> {

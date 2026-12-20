@@ -633,6 +633,8 @@ function rowsAsObjects(result) {
 const {
   RestClient, VaziRestError, VaziTimeoutError, toJsonParam,
   nextRevisionFromSchemas, appUserGrantStatements,
+  blobCrc32, rechunkBlobSource,
+  DEFAULT_BLOB_CHUNK_SIZE, MIN_BLOB_CHUNK_SIZE, MAX_BLOB_CHUNK_SIZE,
 } = require('./rest');
 const { select, insertInto, update, deleteFrom } = require('./query-builder');
 const { vaziMiddleware, vaziQueryHandler } = require('./middleware');
@@ -642,6 +644,8 @@ module.exports = {
   VaziClient, VaziError,
   RestClient, VaziRestError, VaziTimeoutError, toJsonParam,
   nextRevisionFromSchemas, appUserGrantStatements,
+  blobCrc32, rechunkBlobSource,
+  DEFAULT_BLOB_CHUNK_SIZE, MIN_BLOB_CHUNK_SIZE, MAX_BLOB_CHUNK_SIZE,
   select, insertInto, update, deleteFrom,
   vaziMiddleware, vaziQueryHandler,
   Pool, PooledClient,

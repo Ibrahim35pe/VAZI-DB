@@ -71,3 +71,25 @@ API: `docs/HTTP_API.md`, matrix: `docs/INTEGRATIONS.md`.
   thrown, and the statement may still execute server-side.
 - GraphQL + Prisma schema generation live in
   `integrations/typescript/` (`graphql.js`, `prisma.js`).
+
+## Streaming blobs
+
+Chunked upload/download for large media over the REST API, bounded
+to one chunk in memory on both sides (default 1 MiB/request, server
+hard cap 8 MiB; CRC-32 verified per chunk and whole-blob). See
+docs/MEDIA_STORAGE.md "Streaming blobs" for the full contract and
+honest limits (not replicated, plaintext files, refused under
+encryption at rest).
+
+```js
+const meta = await rest.uploadBlob(fs.createReadStream('clip.mp4'),
+  { name: 'clip.mp4', contentType: 'video/mp4', chunkSize: 1024 * 1024 });
+// store meta.id in a row; later, chunk by chunk:
+for await (const chunk of rest.downloadBlobChunks(meta.id)) out.write(chunk);
+```
+
+`uploadBlob` accepts an async/sync iterable of `Uint8Array` pieces
+or a lone `Buffer` and rechunks internally. Also: `blobMeta`,
+`listBlobs`, `deleteBlob`, `blobRange`, and low-level
+`beginBlobUpload` / `putBlobChunk` / `commitBlobUpload` /
+`abortBlobUpload`.

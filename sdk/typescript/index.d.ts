@@ -182,7 +182,57 @@ export class RestClient {
   changesSince(since?: number, options?: { table?: string; limit?: number }): Promise<{ events: ChangeEvent[]; next_since: number; latest_seq: number }>;
   pollChanges(options: { since?: number; table?: string; intervalMs?: number; maxEvents?: number; onEvent: (event: ChangeEvent) => boolean | void | Promise<boolean | void> }): Promise<number>;
   subscribeChanges(options: { since?: number; table?: string; onEvent: (event: ChangeEvent) => void; onError?: (error: unknown) => void }): { ready: Promise<any>; close: () => void };
+  // Streaming blobs (chunked upload/download; docs/MEDIA_STORAGE.md).
+  beginBlobUpload(options?: BlobUploadOptions): Promise<BlobUploadSession>;
+  blobUploadStatus(uploadId: string): Promise<BlobUploadSession>;
+  putBlobChunk(uploadId: string, index: number, chunk: Uint8Array): Promise<any>;
+  commitBlobUpload(uploadId: string, expectedCrc32?: number | null): Promise<BlobMeta>;
+  abortBlobUpload(uploadId: string): Promise<any>;
+  /** Upload from an async/sync iterable of byte pieces (or a lone
+   * Buffer), rechunked; holds at most one chunk in memory. */
+  uploadBlob(source: AsyncIterable<Uint8Array> | Iterable<Uint8Array> | Uint8Array, options?: BlobUploadOptions): Promise<BlobMeta>;
+  blobMeta(id: string): Promise<BlobMeta>;
+  listBlobs(limit?: number): Promise<BlobMeta[]>;
+  deleteBlob(id: string): Promise<any>;
+  blobRange(id: string, start: number, endInclusive: number): Promise<Buffer>;
+  /** Chunk-by-chunk download; consume fully for whole-blob CRC-32 verification. */
+  downloadBlobChunks(id: string): AsyncGenerator<Buffer>;
 }
+export interface BlobUploadOptions {
+  name?: string;
+  contentType?: string;
+  /** Bytes per chunk request (16 KiB..8 MiB; default 1 MiB). */
+  chunkSize?: number;
+  expectedSize?: number;
+}
+export interface BlobUploadSession {
+  upload_id: string;
+  blob_id: string;
+  chunk_size: number;
+  max_chunk_size: number;
+  max_blob_bytes: number;
+  received_bytes: number;
+  next_chunk: number;
+  expires_at_micros: number;
+}
+export interface BlobMeta {
+  id: string;
+  owner: string;
+  name: string | null;
+  content_type: string | null;
+  size: number;
+  chunk_size: number;
+  chunk_count: number;
+  /** Whole-blob CRC-32, 8 hex digits. */
+  crc32: string;
+  chunk_crc32: string[];
+  created_at_micros: number;
+}
+export function blobCrc32(data: Uint8Array): number;
+export function rechunkBlobSource(source: AsyncIterable<Uint8Array> | Iterable<Uint8Array> | Uint8Array, chunkSize: number): AsyncGenerator<Buffer>;
+export const DEFAULT_BLOB_CHUNK_SIZE: number;
+export const MIN_BLOB_CHUNK_SIZE: number;
+export const MAX_BLOB_CHUNK_SIZE: number;
 export function toJsonParam(value: VaziValue): unknown;
 export interface BuiltQuery { sql: string; params: unknown[] }
 export interface QueryBuilder {

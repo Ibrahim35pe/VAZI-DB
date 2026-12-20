@@ -23,3 +23,28 @@ No WebSocket client in this crate yet. API: `docs/HTTP_API.md`.
 - **WebSocket change feed** (`ws::ChangeFeedClient`): RFC6455 client,
   Bearer header auth, resume by seq. Plain `ws://` only (no `wss://`
   yet — use REST polling over TLS or a TLS-terminating proxy).
+
+## Streaming blobs
+
+Chunked upload/download for large media over the REST API, bounded
+to one chunk in memory on both sides (default 1 MiB/request, server
+hard cap 8 MiB; CRC-32 verified per chunk and whole-blob). See
+docs/MEDIA_STORAGE.md "Streaming blobs" for the full contract and
+honest limits (not replicated, plaintext files, refused under
+encryption at rest).
+
+```rust
+use vazi_rs::BlobUploadOptions;
+let meta = rest.upload_blob_reader(file, &BlobUploadOptions {
+    name: Some("clip.mp4".into()),
+    content_type: Some("video/mp4".into()),
+    chunk_size: Some(1024 * 1024),
+    expected_size: None,
+})?;
+// store meta.id in a row; later, chunk by chunk:
+for chunk in rest.blob_chunks(&meta.id)? { out.write_all(&chunk?)?; }
+```
+
+Also: `begin_blob_upload` → `BlobWriter` (`Write` + `finish()` /
+`abort()`), `blob_reader(id)` (`Read`), `blob_meta`, `list_blobs`,
+`delete_blob`, `blob_range`.

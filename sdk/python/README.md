@@ -58,3 +58,29 @@ API: `docs/HTTP_API.md`.
   cancellation, so the statement may still execute. `RestClient`
   already takes a `timeout` (seconds) with the same client-side
   meaning.
+
+## Streaming blobs
+
+Chunked upload/download for large media over the REST API, bounded
+to one chunk in memory on both sides (default 1 MiB/request, server
+hard cap 8 MiB; CRC-32 verified per chunk and whole-blob). See
+docs/MEDIA_STORAGE.md "Streaming blobs" for the full contract and
+honest limits (not replicated, plaintext files, refused under
+encryption at rest).
+
+```python
+with open('clip.mp4', 'rb') as f:
+    meta = rest.upload_blob(f, name='clip.mp4',
+                            content_type='video/mp4',
+                            chunk_size=1024 * 1024)
+# store meta['id'] in a row; later, chunk by chunk:
+for chunk in rest.download_blob_chunks(meta['id']):
+    out.write(chunk)
+```
+
+`upload_blob` accepts a file-like object, an iterable of bytes
+pieces, or lone bytes. Also: `begin_blob_writer()` (file-like
+writer; context manager commits/aborts), `blob_reader(id)`
+(file-like reader), `blob_meta`, `list_blobs`, `delete_blob`,
+`blob_range`, and low-level `begin_blob_upload` / `put_blob_chunk`
+/ `commit_blob_upload` / `abort_blob_upload`.

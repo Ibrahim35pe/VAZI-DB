@@ -459,6 +459,70 @@ paths:
                 epsilon: { type: number }
                 scale: { type: number }
       responses: { '201': { description: Twin report JSON (utility vs leakage, privacy budget) } }
+  /v1/blobs/uploads:
+    post:
+      summary: Begin a streaming blob upload session (readwrite/admin; bounded chunks, no whole-value buffering)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                content_type: { type: string }
+                chunk_size: { type: integer, description: "Bytes per chunk, 16 KiB..8 MiB (default 1 MiB)" }
+                size: { type: integer, description: Optional declared total size }
+      responses: { '201': { description: Upload session JSON (id, chunk_size, next_index, limits) } }
+  /v1/blobs/uploads/{id}:
+    get:
+      summary: Inspect a streaming blob upload session (owner/admin)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: Upload session JSON } }
+    delete:
+      summary: Abort a streaming blob upload session (owner/admin)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: Aborted session JSON } }
+  /v1/blobs/uploads/{id}/chunks/{index}:
+    put:
+      summary: Upload the next sequential blob chunk (raw bytes, CRC-32 header, idempotent retry of latest chunk)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: index, in: path, required: true, schema: { type: integer } }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses: { '200': { description: Updated upload session JSON } }
+  /v1/blobs/uploads/{id}/commit:
+    post:
+      summary: Commit a streaming blob upload after size and CRC-32 verification (owner/admin)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '201': { description: Committed blob metadata JSON } }
+  /v1/blobs:
+    get:
+      summary: List committed streaming blobs (metadata only)
+      responses: { '200': { description: Blob metadata list JSON } }
+  /v1/blobs/{id}:
+    get:
+      summary: Get committed blob metadata, or a bounded byte range with the Range header
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: Blob metadata JSON or range bytes }
+        '206': { description: Partial range bytes }
+        '416': { description: Range not satisfiable }
+    delete:
+      summary: Delete a committed blob (owner/admin)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: Deleted blob JSON } }
+  /v1/blobs/{id}/chunks/{index}:
+    get:
+      summary: Download one bounded blob chunk after per-chunk CRC-32 verification
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: index, in: path, required: true, schema: { type: integer } }
+      responses: { '200': { description: Raw chunk bytes } }
   /portal:
     get:
       summary: Developer Portal home (public, embedded static site, Phase 11)

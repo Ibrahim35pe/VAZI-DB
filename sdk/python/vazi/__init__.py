@@ -20,7 +20,17 @@ from .helpers import (
 )
 from .pool import Pool, PooledClient
 from .query_builder import delete_from, insert_into, select, update
-from .rest import ChangeEvent, RestClient, to_json_param
+from .rest import (
+    DEFAULT_BLOB_CHUNK_SIZE,
+    MAX_BLOB_CHUNK_SIZE,
+    MIN_BLOB_CHUNK_SIZE,
+    BlobReader,
+    BlobWriter,
+    ChangeEvent,
+    RestClient,
+    blob_crc32,
+    to_json_param,
+)
 from .ws import ChangeFeedClient
 from .values import (
     Email,
@@ -53,6 +63,12 @@ __all__ = [
     "update",
     "delete_from",
     "RestClient",
+    "BlobReader",
+    "BlobWriter",
+    "blob_crc32",
+    "DEFAULT_BLOB_CHUNK_SIZE",
+    "MIN_BLOB_CHUNK_SIZE",
+    "MAX_BLOB_CHUNK_SIZE",
     "to_json_param",
     "Email",
     "GeoPoint",
