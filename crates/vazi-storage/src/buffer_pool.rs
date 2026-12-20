@@ -12,8 +12,23 @@
 //! LRU eviction of unpinned frames (dirty victims are written back first).
 //! If every frame is pinned, fetching another page fails with
 //! `BufferPoolExhausted` instead of silently exceeding the limit.
+//!
+//! Disk-full discipline (all-or-nothing page writes): extending the
+//! data file first *reserves* the new slot (`fallocate` on Linux,
+//! `set_len` elsewhere) so an out-of-space failure happens before any
+//! page bytes are written; a write that still fails part-way is
+//! rolled back — an extending write truncates back to the last good
+//! file length, an in-place overwrite restores the previous page
+//! image. A torn trailing partial page left by an older crash (or a
+//! kill mid-write) is truncated at open only after every complete
+//! page's CRC (and AEAD tag, when encrypted) verifies, so prior
+//! commits are proven intact and the WAL — written and fsynced
+//! before any heap apply — replays whatever the partial page held.
+//! If any complete page fails verification the open refuses and the
+//! file is left untouched: corrupt committed data is never silently
+//! accepted or truncated away.
 
-use crate::page;
+use crate::page::{self, PageType};
 use vazi_core::{ErrorCode, PageId, Result, VaziError, PAGE_SIZE};
 use vazi_crypto::{AeadKey, Argon2Params};
 
@@ -136,12 +151,100 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+/// Byte offset of page `id`'s on-disk slot.
+fn slot_offset_for(encrypted: bool, id: PageId) -> u64 {
+    if encrypted {
+        ENC_HEADER_SIZE + id.0 * ENC_PAGE_SLOT
+    } else {
+        id.0 * PAGE_SIZE as u64
+    }
+}
+
+/// Read one page slot and return the plaintext page image
+/// (AEAD-opened when encrypted; page CRC is the caller's check).
+fn read_slot(file: &mut File, key: Option<&AeadKey>, id: PageId) -> Result<Vec<u8>> {
+    match key {
+        Some(key) => {
+            let mut sealed = vec![0u8; ENC_PAGE_SLOT as usize];
+            file.seek(SeekFrom::Start(slot_offset_for(true, id)))?;
+            file.read_exact(&mut sealed)?;
+            vazi_crypto::open(key, &page_aad(id), &sealed).map_err(|e| {
+                VaziError::new(
+                    ErrorCode::PageCorrupt,
+                    format!(
+                        "page {} failed AEAD authentication (tampered or wrong key): {}",
+                        id.0, e.message
+                    ),
+                )
+            })
+        }
+        None => {
+            let mut buf = vec![0u8; PAGE_SIZE];
+            file.seek(SeekFrom::Start(slot_offset_for(false, id)))?;
+            file.read_exact(&mut buf)?;
+            Ok(buf)
+        }
+    }
+}
+
+/// Prove every complete page in the file is intact before a torn
+/// trailing partial page is truncated away at open: page 0 must be a
+/// CRC-valid Meta page (or there are no complete pages at all — a
+/// fresh database whose first write tore, holding no commits), and
+/// every other complete page must be all-zero (allocated, never
+/// written) or CRC-valid (AEAD-valid too when encrypted). The one
+/// exception mirrors the open scan: a plaintext Index page with a
+/// bad CRC is derived data the caller quarantines and rebuilds, so
+/// it does not block recovery. Returns the reason on failure.
+fn verify_complete_pages(
+    file: &mut File,
+    key: Option<&AeadKey>,
+    page_count: u64,
+) -> std::result::Result<(), String> {
+    let mut meta_is_zero = false;
+    for pid in 0..page_count {
+        let id = PageId(pid);
+        let img = read_slot(file, key, id).map_err(|e| e.message)?;
+        if page::is_zero_page(&img) {
+            if pid == 0 {
+                // Fresh database whose first meta flush tore:
+                // recoverable only if every other complete page is
+                // also zero (no checkpointed data can exist yet);
+                // WAL replay then restores any committed work.
+                meta_is_zero = true;
+            }
+            continue;
+        }
+        if meta_is_zero {
+            return Err("page 0 is a zero page but later pages hold data (meta lost)".to_string());
+        }
+        if let Err(e) = page::verify(&img, id) {
+            if key.is_none() && matches!(page::page_type(&img), Ok(PageType::Index)) {
+                continue; // derived index page: quarantined at open
+            }
+            return Err(e.message);
+        }
+        if pid == 0 && !matches!(page::page_type(&img), Ok(PageType::Meta)) {
+            return Err("page 0 is not a meta page".to_string());
+        }
+    }
+    Ok(())
+}
+
 /// Owns the data file: random-access verified page reads/writes.
 pub struct PageManager {
     file: File,
     path: PathBuf,
     page_count: u64,
     key: Option<AeadKey>,
+    /// Bytes of torn trailing partial page truncated at open
+    /// (0 = clean open). See the module disk-full discipline.
+    recovered_torn_bytes: u64,
+    /// Test-only fault injection: after this many more bytes are
+    /// written, page writes fail with ENOSPC mid-write (a partial
+    /// write, like RLIMIT_FSIZE / a full disk).
+    #[cfg(test)]
+    write_budget: Option<u64>,
 }
 
 impl PageManager {
@@ -167,29 +270,92 @@ impl PageManager {
             .open(path)?;
         let len = file.metadata()?.len();
         let existing = read_enc_header(path)?;
+        let mut recovered_torn_bytes: u64 = 0;
+        // Truncate a torn trailing partial slot, but only after
+        // every complete page verifies (see verify_complete_pages):
+        // the partial slot was never a complete page, and any
+        // committed transaction that needed it is WAL-backed
+        // (commit fsyncs the WAL before heap apply; checkpoint
+        // truncates the WAL only after a fully successful flush),
+        // so replay restores it. If verification fails, refuse to
+        // open and leave the file exactly as found.
+        let recover_torn_tail = |file: &mut File,
+                                 key: Option<&AeadKey>,
+                                 whole_pages: u64,
+                                 whole_len: u64,
+                                 torn: u64|
+         -> Result<u64> {
+            if torn == 0 {
+                return Ok(0);
+            }
+            verify_complete_pages(file, key, whole_pages).map_err(|reason| {
+                VaziError::corrupt(format!(
+                    "data file has a torn trailing partial page ({torn} bytes) and \
+                     complete pages do not verify ({reason}); refusing to open or \
+                     truncate — restore from backup"
+                ))
+            })?;
+            file.set_len(whole_len)
+                .map_err(|e| vazi_wal::io_context("truncating torn trailing partial page", e))?;
+            file.sync_all().map_err(|e| {
+                vazi_wal::io_context("syncing data file after torn-tail recovery", e)
+            })?;
+            Ok(torn)
+        };
         let page_count = match (&key, &existing) {
             (Some(key), Some(header)) => {
                 header.verify_key(key)?;
-                if len < ENC_HEADER_SIZE || !(len - ENC_HEADER_SIZE).is_multiple_of(ENC_PAGE_SLOT) {
-                    return Err(VaziError::corrupt(format!(
-                        "encrypted data file length {len} is not header + whole page slots"
-                    )));
-                }
-                (len - ENC_HEADER_SIZE) / ENC_PAGE_SLOT
+                // Header is present (>= ENC_HEADER_SIZE by decode).
+                let body = len - ENC_HEADER_SIZE;
+                let whole = body / ENC_PAGE_SLOT;
+                let torn = body % ENC_PAGE_SLOT;
+                recovered_torn_bytes = recover_torn_tail(
+                    &mut file,
+                    Some(key),
+                    whole,
+                    ENC_HEADER_SIZE + whole * ENC_PAGE_SLOT,
+                    torn,
+                )?;
+                whole
             }
             (Some(key), None) => {
                 if len != 0 {
-                    return Err(VaziError::new(
-                        ErrorCode::AuthenticationFailed,
-                        "encryption key supplied but data file is plaintext; convert it first (vazi database encrypt) instead of mixing modes",
-                    ));
+                    // A torn fresh header (< ENC_HEADER_SIZE bytes
+                    // starting with the encryption magic) holds no
+                    // page and no commits: reset it and create the
+                    // header below. Anything else is a plaintext
+                    // file — never mix modes.
+                    let mut prefix = vec![0u8; len.min(ENC_MAGIC.len() as u64) as usize];
+                    file.seek(SeekFrom::Start(0))?;
+                    file.read_exact(&mut prefix)?;
+                    if len < ENC_HEADER_SIZE && prefix == ENC_MAGIC[..prefix.len()] {
+                        file.set_len(0).map_err(|e| {
+                            vazi_wal::io_context("resetting torn encryption header", e)
+                        })?;
+                        recovered_torn_bytes = len;
+                    } else {
+                        return Err(VaziError::new(
+                            ErrorCode::AuthenticationFailed,
+                            "encryption key supplied but data file is plaintext; convert it first (vazi database encrypt) instead of mixing modes",
+                        ));
+                    }
                 }
                 let header = new_header.ok_or_else(|| {
                     VaziError::internal("creating an encrypted data file needs a header (salt)")
                 })?;
-                file.seek(SeekFrom::Start(0))?;
-                file.write_all(&header.encode(key)?)?;
-                file.sync_all()?;
+                let encoded = header.encode(key)?;
+                let write_header = |file: &mut File| -> std::io::Result<()> {
+                    file.seek(SeekFrom::Start(0))?;
+                    file.write_all(&encoded)?;
+                    file.sync_all()
+                };
+                if let Err(e) = write_header(&mut file) {
+                    let _ = file.set_len(0);
+                    return Err(vazi_wal::io_context(
+                        "writing encrypted data file header",
+                        e,
+                    ));
+                }
                 0
             }
             (None, Some(_)) => {
@@ -199,12 +365,11 @@ impl PageManager {
                 ));
             }
             (None, None) => {
-                if len % PAGE_SIZE as u64 != 0 {
-                    return Err(VaziError::corrupt(format!(
-                        "data file length {len} is not a multiple of page size {PAGE_SIZE}"
-                    )));
-                }
-                len / PAGE_SIZE as u64
+                let whole = len / PAGE_SIZE as u64;
+                let torn = len % PAGE_SIZE as u64;
+                recovered_torn_bytes =
+                    recover_torn_tail(&mut file, None, whole, whole * PAGE_SIZE as u64, torn)?;
+                whole
             }
         };
         Ok(Self {
@@ -212,6 +377,9 @@ impl PageManager {
             path: path.to_path_buf(),
             page_count,
             key,
+            recovered_torn_bytes,
+            #[cfg(test)]
+            write_budget: None,
         })
     }
 
@@ -220,10 +388,26 @@ impl PageManager {
     }
 
     fn slot_offset(&self, id: PageId) -> u64 {
-        match &self.key {
-            Some(_) => ENC_HEADER_SIZE + id.0 * ENC_PAGE_SLOT,
-            None => id.0 * PAGE_SIZE as u64,
+        slot_offset_for(self.key.is_some(), id)
+    }
+
+    fn slot_len(&self) -> u64 {
+        if self.key.is_some() {
+            ENC_PAGE_SLOT
+        } else {
+            PAGE_SIZE as u64
         }
+    }
+
+    /// Current logical file length (header + whole slots). The file
+    /// is never left at any other length by a failed write.
+    fn file_len(&self) -> u64 {
+        let header = if self.key.is_some() {
+            ENC_HEADER_SIZE
+        } else {
+            0
+        };
+        header + self.page_count * self.slot_len()
     }
 
     pub fn page_count(&self) -> u64 {
@@ -232,6 +416,13 @@ impl PageManager {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Torn trailing partial-page bytes truncated at open (0 = the
+    /// file was clean). Nonzero means a previous write tore and
+    /// recovery proved the complete pages intact before truncating.
+    pub fn recovered_torn_bytes(&self) -> u64 {
+        self.recovered_torn_bytes
     }
 
     /// Read and verify a page. All-zero pages (allocated, never written
@@ -251,28 +442,126 @@ impl PageManager {
     }
 
     fn read_raw_page(&mut self, id: PageId) -> Result<Vec<u8>> {
-        match &self.key {
-            Some(key) => {
-                let mut sealed = vec![0u8; ENC_PAGE_SLOT as usize];
-                self.file.seek(SeekFrom::Start(self.slot_offset(id)))?;
-                self.file.read_exact(&mut sealed)?;
-                vazi_crypto::open(key, &page_aad(id), &sealed).map_err(|e| {
-                    VaziError::new(
-                        ErrorCode::PageCorrupt,
-                        format!(
-                            "page {} failed AEAD authentication (tampered or wrong key): {}",
-                            id.0, e.message
-                        ),
-                    )
-                })
+        read_slot(&mut self.file, self.key.as_ref(), id)
+    }
+
+    /// Raw on-disk slot bytes (sealed when encrypted), for restoring
+    /// the previous image after a partial in-place overwrite.
+    fn read_raw_slot(&mut self, id: PageId) -> std::io::Result<Vec<u8>> {
+        let mut buf = vec![0u8; self.slot_len() as usize];
+        self.file.seek(SeekFrom::Start(self.slot_offset(id)))?;
+        self.file.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
+    /// Reserve space up to `end` before extending the file, so an
+    /// out-of-space failure surfaces *before* any page bytes are
+    /// written. Linux `fallocate` truly allocates the blocks (and
+    /// fails cleanly with ENOSPC/EFBIG, leaving the length
+    /// unchanged); filesystems without it, and other platforms,
+    /// fall back to `set_len`, which at least fails cleanly under a
+    /// file-size limit instead of tearing a page. On any failure
+    /// the file is truncated back to its previous length.
+    fn reserve_space(&mut self, end: u64) -> Result<()> {
+        let old_len = self.file_len();
+        debug_assert!(end > old_len);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i32;
             }
-            None => {
-                let mut buf = vec![0u8; PAGE_SIZE];
-                self.file.seek(SeekFrom::Start(self.slot_offset(id)))?;
-                self.file.read_exact(&mut buf)?;
-                Ok(buf)
+            // SAFETY: plain libc call on our own open fd; mode 0
+            // allocates and extends the file size to offset+len.
+            let rc = unsafe {
+                fallocate(
+                    self.file.as_raw_fd(),
+                    0,
+                    old_len as i64,
+                    (end - old_len) as i64,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            let e = std::io::Error::last_os_error();
+            // EOPNOTSUPP / ENOSYS: filesystem cannot fallocate
+            // (e.g. some tmpfs/overlay setups) — fall through to
+            // set_len. Real space errors fail here, untouched.
+            if !matches!(e.raw_os_error(), Some(95) | Some(38)) {
+                let _ = self.file.set_len(old_len);
+                return Err(vazi_wal::io_context("reserving space for new page", e));
             }
         }
+        if let Err(e) = self.file.set_len(end) {
+            let _ = self.file.set_len(old_len);
+            return Err(vazi_wal::io_context("reserving space for new page", e));
+        }
+        Ok(())
+    }
+
+    /// One slot write with the test fault-injection budget applied.
+    fn write_slot_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(budget) = self.write_budget {
+            if (bytes.len() as u64) > budget {
+                if budget > 0 {
+                    self.file.write_all(&bytes[..budget as usize])?;
+                }
+                self.write_budget = Some(0);
+                return Err(std::io::Error::from_raw_os_error(28)); // ENOSPC
+            }
+            self.write_budget = Some(budget - bytes.len() as u64);
+        }
+        self.file.write_all(bytes)
+    }
+
+    /// All-or-nothing slot write. Extending writes reserve space
+    /// first and truncate back to the last good length on failure;
+    /// in-place overwrites snapshot the previous slot image and
+    /// restore it on failure (a partial overwrite under a
+    /// file-size limit otherwise corrupts a committed page — the
+    /// restore only rewrites bytes the failed write could have
+    /// touched, which are within the limit by construction).
+    /// `page_count` advances only on success.
+    fn write_slot(&mut self, id: PageId, on_disk: &[u8]) -> Result<()> {
+        debug_assert_eq!(on_disk.len() as u64, self.slot_len());
+        let offset = self.slot_offset(id);
+        let end = offset + on_disk.len() as u64;
+        let old_len = self.file_len();
+        let extending = end > old_len;
+        let previous = if extending {
+            self.reserve_space(end)?;
+            None
+        } else {
+            Some(
+                self.read_raw_slot(id)
+                    .map_err(|e| vazi_wal::io_context("reading page before overwrite", e))?,
+            )
+        };
+        let attempt = (|| -> std::io::Result<()> {
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.write_slot_bytes(on_disk)
+        })();
+        if let Err(e) = attempt {
+            if extending {
+                let _ = self.file.set_len(old_len);
+            } else if let Some(previous) = &previous {
+                // Best-effort restore of the previous image; the
+                // original error is the one reported. If even the
+                // restore tears (power loss), the page CRC fails at
+                // open and recovery refuses rather than accepting
+                // corrupt committed data.
+                let _ = self.file.seek(SeekFrom::Start(offset));
+                let _ = self.file.write_all(previous);
+            }
+            let _ = self.file.seek(SeekFrom::Start(old_len));
+            return Err(vazi_wal::io_context(&format!("writing page {}", id.0), e));
+        }
+        if id.0 >= self.page_count {
+            self.page_count = id.0 + 1;
+        }
+        Ok(())
     }
 
     /// Write a page, finalizing its checksum first.
@@ -286,17 +575,14 @@ impl PageManager {
             Some(key) => vazi_crypto::seal(key, &page_aad(id), &buf)?,
             None => buf,
         };
-        self.file.seek(SeekFrom::Start(self.slot_offset(id)))?;
-        self.file.write_all(&on_disk)?;
-        if id.0 >= self.page_count {
-            self.page_count = id.0 + 1;
-        }
-        Ok(())
+        self.write_slot(id, &on_disk)
     }
 
     /// Extend the file by one zero page and return its id. The page content
     /// is supplied later through the buffer pool; a crash before that leaves
-    /// a zero page, which recovery treats as empty.
+    /// a zero page, which recovery treats as empty. A disk-full failure
+    /// leaves the file at its previous whole-page length and consumes
+    /// no page id.
     pub fn allocate_page(&mut self) -> Result<PageId> {
         let id = PageId(self.page_count);
         // Encrypted: a sealed zero page (a raw zero slot would fail
@@ -305,9 +591,7 @@ impl PageManager {
             Some(key) => vazi_crypto::seal(key, &page_aad(id), &vec![0u8; PAGE_SIZE])?,
             None => vec![0u8; PAGE_SIZE],
         };
-        self.file.seek(SeekFrom::Start(self.slot_offset(id)))?;
-        self.file.write_all(&on_disk)?;
-        self.page_count += 1;
+        self.write_slot(id, &on_disk)?;
         Ok(id)
     }
 
@@ -326,20 +610,27 @@ impl PageManager {
     /// Truncate the data file to `pages` pages (vacuum shrink).
     pub fn truncate_pages(&mut self, pages: u64) -> Result<()> {
         if pages < self.page_count {
-            let new_len = match &self.key {
-                Some(_) => ENC_HEADER_SIZE + pages * ENC_PAGE_SLOT,
-                None => pages * PAGE_SIZE as u64,
+            let header = if self.key.is_some() {
+                ENC_HEADER_SIZE
+            } else {
+                0
             };
-            self.file.set_len(new_len)?;
+            let new_len = header + pages * self.slot_len();
+            self.file
+                .set_len(new_len)
+                .map_err(|e| vazi_wal::io_context("truncating data file", e))?;
             self.page_count = pages;
-            self.file.sync_all()?;
+            self.file
+                .sync_all()
+                .map_err(|e| vazi_wal::io_context("syncing data file after truncate", e))?;
         }
         Ok(())
     }
 
     pub fn sync(&mut self) -> Result<()> {
-        self.file.sync_all()?;
-        Ok(())
+        self.file
+            .sync_all()
+            .map_err(|e| vazi_wal::io_context("syncing data file", e))
     }
 }
 
@@ -389,6 +680,9 @@ impl BufferPool {
     pub fn page_count(&self) -> u64 {
         self.pm.page_count()
     }
+    pub fn recovered_torn_bytes(&self) -> u64 {
+        self.pm.recovered_torn_bytes()
+    }
     pub fn allocate_page(&mut self) -> Result<PageId> {
         self.pm.allocate_page()
     }
@@ -419,7 +713,15 @@ impl BufferPool {
         })?;
         let frame = self.frames.remove(&victim).unwrap();
         if frame.dirty {
-            self.pm.write_page(victim, &frame.data)?;
+            if let Err(e) = self.pm.write_page(victim, &frame.data) {
+                // Writeback failed (e.g. disk full): the page image
+                // is all-or-nothing on disk (see PageManager), and
+                // the dirty frame goes back into the pool so the
+                // write can be retried after space is freed instead
+                // of the dirty data vanishing from memory.
+                self.frames.insert(victim, frame);
+                return Err(e);
+            }
             self.stats.writebacks += 1;
         }
         self.stats.evictions += 1;
@@ -505,13 +807,17 @@ impl BufferPool {
     }
 
     /// Flush all dirty pages and fsync the data file (checkpoint step).
+    /// Pages flush in id order; on failure (disk full) the pages not
+    /// yet flushed stay dirty for a retry after space is freed, and
+    /// every page already written is whole (all-or-nothing writes).
     pub fn flush_all(&mut self) -> Result<()> {
-        let dirty: Vec<PageId> = self
+        let mut dirty: Vec<PageId> = self
             .frames
             .iter()
             .filter(|(_, f)| f.dirty)
             .map(|(id, _)| *id)
             .collect();
+        dirty.sort();
         for id in dirty {
             self.flush_page(id)?;
         }
@@ -544,7 +850,6 @@ impl BufferPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::page::PageType;
 
     fn temp_pool(name: &str, capacity: usize) -> BufferPool {
         let dir = std::env::temp_dir().join(format!("vazi-bp-{name}-{}", std::process::id()));
@@ -580,5 +885,177 @@ mod tests {
         page::verify(&back, p0).unwrap();
         pool.unpin(p0);
         assert!(pool.resident() <= 2);
+    }
+
+    fn temp_pm(name: &str) -> (PathBuf, PageManager) {
+        let dir = std::env::temp_dir().join(format!("vazi-pm-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("data.vazi");
+        let _ = std::fs::remove_file(&path);
+        let pm = PageManager::open(&path).unwrap();
+        (path, pm)
+    }
+
+    #[test]
+    fn disk_full_extending_write_rolls_back_to_whole_pages() {
+        // Partial write while extending (the reproduced RLIMIT_FSIZE
+        // failure): the file must stay at its last whole-page
+        // length, no page id is consumed, the error is a clean
+        // disk-full, and the retry after freeing space succeeds.
+        let (path, mut pm) = temp_pm("extend");
+        let p0 = pm.allocate_page().unwrap();
+        pm.write_page(p0, &page::new_page(p0, PageType::Meta))
+            .unwrap();
+        pm.sync().unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), PAGE_SIZE as u64);
+
+        pm.write_budget = Some(3000); // tears 3000 bytes into the new page
+        let err = pm.allocate_page().unwrap_err();
+        assert!(err.message.contains("disk full"), "got: {}", err.message);
+        assert_eq!(pm.page_count(), 1, "failed allocate consumes no page id");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            PAGE_SIZE as u64,
+            "file must not be left at a partial-page length"
+        );
+        // Prior page intact.
+        page::verify(&pm.read_page(p0).unwrap(), p0).unwrap();
+
+        pm.write_budget = None; // space freed
+        let p1 = pm.allocate_page().unwrap();
+        assert_eq!(p1, PageId(1));
+        pm.write_page(p1, &page::new_page(p1, PageType::Heap))
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            2 * PAGE_SIZE as u64
+        );
+    }
+
+    #[test]
+    fn disk_full_inplace_overwrite_restores_previous_page() {
+        // Partial overwrite of an existing committed page (the
+        // tiny-limit checksum-mismatch variant): the previous image
+        // must be restored byte-for-byte, not left torn.
+        let (_path, mut pm) = temp_pm("inplace");
+        let p0 = pm.allocate_page().unwrap();
+        let mut original = page::new_page(p0, PageType::Heap);
+        original[100..109].copy_from_slice(b"committed");
+        pm.write_page(p0, &original).unwrap();
+        pm.sync().unwrap();
+        let before = pm.read_page(p0).unwrap();
+
+        let mut replacement = page::new_page(p0, PageType::Heap);
+        replacement[100..109].copy_from_slice(b"replaced!");
+        pm.write_budget = Some(4000);
+        let err = pm.write_page(p0, &replacement).unwrap_err();
+        assert!(err.message.contains("disk full"), "got: {}", err.message);
+        pm.write_budget = None;
+        let after = pm.read_page(p0).unwrap();
+        assert_eq!(after, before, "previous committed page must be restored");
+        page::verify(&after, p0).unwrap();
+
+        // Retry after space freed lands the new image.
+        pm.write_page(p0, &replacement).unwrap();
+        assert_eq!(&pm.read_page(p0).unwrap()[100..109], b"replaced!");
+    }
+
+    #[test]
+    fn torn_trailing_partial_page_truncated_after_crc_proof() {
+        // Crafted torn file (crash / older partial write): meta +
+        // heap page + 3000 junk bytes. Open truncates the partial
+        // page only because both complete pages CRC-verify.
+        let (path, mut pm) = temp_pm("torn");
+        let p0 = pm.allocate_page().unwrap();
+        pm.write_page(p0, &page::new_page(p0, PageType::Meta))
+            .unwrap();
+        let p1 = pm.allocate_page().unwrap();
+        pm.write_page(p1, &page::new_page(p1, PageType::Heap))
+            .unwrap();
+        pm.sync().unwrap();
+        drop(pm);
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(&[0xAB; 3000]).unwrap();
+        }
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            2 * PAGE_SIZE as u64 + 3000
+        );
+        let mut pm = PageManager::open(&path).unwrap();
+        assert_eq!(pm.recovered_torn_bytes(), 3000);
+        assert_eq!(pm.page_count(), 2);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            2 * PAGE_SIZE as u64
+        );
+        page::verify(&pm.read_page(p1).unwrap(), p1).unwrap();
+    }
+
+    #[test]
+    fn torn_tail_with_corrupt_complete_page_refuses_and_leaves_file() {
+        // Never silently accept/truncate corrupt committed data: if
+        // a complete page fails CRC, open refuses and the file is
+        // byte-for-byte untouched for manual repair / restore.
+        let (path, mut pm) = temp_pm("torn-corrupt");
+        let p0 = pm.allocate_page().unwrap();
+        pm.write_page(p0, &page::new_page(p0, PageType::Meta))
+            .unwrap();
+        let p1 = pm.allocate_page().unwrap();
+        pm.write_page(p1, &page::new_page(p1, PageType::Heap))
+            .unwrap();
+        pm.sync().unwrap();
+        drop(pm);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[PAGE_SIZE + 500] ^= 0xFF; // corrupt committed heap page
+        bytes.extend_from_slice(&[0xCD; 1234]); // torn trailing partial page
+        std::fs::write(&path, &bytes).unwrap();
+
+        let err = match PageManager::open(&path) {
+            Ok(_) => panic!("corrupt complete page + torn tail must refuse to open"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, ErrorCode::PageCorrupt);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "refused open must not modify the file"
+        );
+    }
+
+    #[test]
+    fn encrypted_torn_trailing_slot_recovers_after_aead_proof() {
+        let dir = std::env::temp_dir().join(format!("vazi-pm-enc-torn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("data.vazi");
+        let _ = std::fs::remove_file(&path);
+        let key = vazi_crypto::derive_key(
+            "diskfull-passphrase",
+            b"0123456789abcdef",
+            vazi_crypto::Argon2Params::fast_for_tests(),
+        )
+        .unwrap();
+        let header = EncHeader::new(
+            b"0123456789abcdef".to_vec(),
+            vazi_crypto::Argon2Params::fast_for_tests(),
+        );
+        let mut pm = PageManager::open_with_key(&path, Some(key.clone()), Some(header)).unwrap();
+        let p0 = pm.allocate_page().unwrap();
+        pm.write_page(p0, &page::new_page(p0, PageType::Meta))
+            .unwrap();
+        pm.sync().unwrap();
+        drop(pm);
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(&[0xEF; 4000]).unwrap(); // torn encrypted slot
+        }
+        let mut pm = PageManager::open_with_key(&path, Some(key), None).unwrap();
+        assert_eq!(pm.recovered_torn_bytes(), 4000);
+        assert_eq!(pm.page_count(), 1);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            ENC_HEADER_SIZE + ENC_PAGE_SLOT
+        );
+        page::verify(&pm.read_page(p0).unwrap(), p0).unwrap();
     }
 }

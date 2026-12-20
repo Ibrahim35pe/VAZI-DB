@@ -1369,11 +1369,25 @@ impl Session {
                 .cloned()
                 .unwrap_or_else(|| "public".into()),
             "plan_cache" => format!(
-                "entries={} hits={} misses={} capacity=128",
+                "entries={} hits={} misses={} invalidations={} capacity=128 catalog_version={}",
                 self.plan_cache.len(),
                 self.plan_cache_hits,
-                self.plan_cache_misses
+                self.plan_cache_misses,
+                self.plan_cache_invalidations,
+                self.db.catalog_version()
             ),
+            "vectorized_execution" => {
+                if crate::vectorized::VectorizedConfig::from_session_config(&self.config).enabled {
+                    "on".into()
+                } else {
+                    "off".into()
+                }
+            }
+            "vectorized_min_rows" => {
+                crate::vectorized::VectorizedConfig::from_session_config(&self.config)
+                    .min_rows
+                    .to_string()
+            }
             _ => self.config.get(&key).cloned().unwrap_or_default(),
         };
         QueryResult {

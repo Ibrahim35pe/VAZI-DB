@@ -1439,3 +1439,172 @@ where
     });
     results.into_iter().flatten().collect()
 }
+
+// ---------------------------------------------------------------------------
+// Parallel hash join (wave-2 workstream B)
+// ---------------------------------------------------------------------------
+
+/// Hash join with partitioned build and probe phases.
+///
+/// * Build side is split into contiguous chunks; each worker builds a
+///   partial hash table and partials are merged in chunk order, so
+///   per-key build-row indices stay in original order.
+/// * Probe side is split into contiguous chunks; chunk outputs are
+///   concatenated in chunk order.
+/// * With `build_left = false` (build right, probe left — the serial
+///   shape) the output order is therefore byte-identical to the
+///   serial hash join, including LEFT JOIN null-extended rows.
+/// * With `build_left = true` (inner join only; build the smaller
+///   left input, probe right) each output row is tagged with its
+///   (left, right) indices and sorted back into serial order before
+///   returning, so the result is again identical to serial.
+/// * First-error semantics match serial probe order: chunk results
+///   are inspected in chunk order and each chunk evaluates rows
+///   sequentially. Callers must only pass pure expressions (see
+///   `expr_is_pure`); subqueries/volatile functions stay serial.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hash_join(
+    left: &[CtxRow],
+    right: &[CtxRow],
+    left_key: &Expr,
+    right_key: &Expr,
+    on: &Expr,
+    left_outer: bool,
+    null_right: &CtxRow,
+    params: &[Value],
+    workers: usize,
+    build_left: bool,
+) -> Result<Vec<CtxRow>> {
+    debug_assert!(!build_left || !left_outer);
+    let (build_rows, build_key) = if build_left {
+        (left, left_key)
+    } else {
+        (right, right_key)
+    };
+    let hash = build_hash(build_rows, build_key, params, workers)?;
+    let probe_len = if build_left { right.len() } else { left.len() };
+
+    // Probe one contiguous range; returns tagged rows.
+    let probe_range = |start: usize, end: usize| -> Result<Vec<(usize, usize, CtxRow)>> {
+        let mut out = Vec::new();
+        for probe_idx in start..end {
+            let (probe_row, probe_key) = if build_left {
+                (&right[probe_idx], right_key)
+            } else {
+                (&left[probe_idx], left_key)
+            };
+            let k = eval(probe_key, Some(probe_row), None, params)?;
+            let mut matched = false;
+            if k != Value::Null {
+                if let Some(idxs) = hash.get(&canonical_key(&k)) {
+                    for &build_idx in idxs {
+                        let (li, ri) = if build_left {
+                            (build_idx, probe_idx)
+                        } else {
+                            (probe_idx, build_idx)
+                        };
+                        let mut combined = left[li].clone();
+                        combined.cols.extend(right[ri].cols.iter().cloned());
+                        if truthy(&eval(on, Some(&combined), None, params)?)? == Some(true) {
+                            matched = true;
+                            out.push((li, ri, combined));
+                        }
+                    }
+                }
+            }
+            if !matched && left_outer {
+                let mut combined = left[probe_idx].clone();
+                combined.cols.extend(null_right.cols.iter().cloned());
+                out.push((probe_idx, usize::MAX, combined));
+            }
+        }
+        Ok(out)
+    };
+
+    let mut tagged: Vec<(usize, usize, CtxRow)> = Vec::new();
+    if workers <= 1 || probe_len < 2 {
+        tagged = probe_range(0, probe_len)?;
+    } else {
+        let bounds = chunk_bounds(probe_len, workers * 4);
+        let guard = crate::phase_f::guard_snapshot();
+        let results: Vec<Result<Vec<(usize, usize, CtxRow)>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = bounds
+                .into_iter()
+                .map(|(start, end)| {
+                    let guard = guard.clone();
+                    let probe_range = &probe_range;
+                    scope.spawn(move || {
+                        crate::phase_f::set_guard_snapshot(guard);
+                        probe_range(start, end)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(VaziError::internal("parallel join worker panicked"))
+                    })
+                })
+                .collect()
+        });
+        for result in results {
+            tagged.extend(result?);
+        }
+    }
+    if build_left {
+        // Restore serial (left-major, then right) order.
+        tagged.sort_by_key(|(li, ri, _)| (*li, *ri));
+    }
+    Ok(tagged.into_iter().map(|(_, _, row)| row).collect())
+}
+
+fn build_hash(
+    rows: &[CtxRow],
+    key: &Expr,
+    params: &[Value],
+    workers: usize,
+) -> Result<HashMap<Vec<u8>, Vec<usize>>> {
+    let build_range = |start: usize, end: usize| -> Result<HashMap<Vec<u8>, Vec<usize>>> {
+        let mut hash: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        for (i, row) in rows[start..end].iter().enumerate() {
+            let k = eval(key, Some(row), None, params)?;
+            if k != Value::Null {
+                hash.entry(canonical_key(&k)).or_default().push(start + i);
+            }
+        }
+        Ok(hash)
+    };
+    if workers <= 1 || rows.len() < 2 {
+        return build_range(0, rows.len());
+    }
+    let bounds = chunk_bounds(rows.len(), workers * 4);
+    let guard = crate::phase_f::guard_snapshot();
+    let results: Vec<Result<HashMap<Vec<u8>, Vec<usize>>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = bounds
+            .into_iter()
+            .map(|(start, end)| {
+                let guard = guard.clone();
+                let build_range = &build_range;
+                scope.spawn(move || {
+                    crate::phase_f::set_guard_snapshot(guard);
+                    build_range(start, end)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(VaziError::internal("parallel join worker panicked")))
+            })
+            .collect()
+    });
+    let mut hash: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+    for result in results {
+        for (k, idxs) in result? {
+            hash.entry(k).or_default().extend(idxs);
+        }
+    }
+    Ok(hash)
+}

@@ -31,6 +31,15 @@
 //!   aborting it) makes the caller rebuild from the heap — indexes are
 //!   derived data, heap/overflow corruption still aborts the open.
 //!
+//! Disk-full contract: page and WAL frame writes are all-or-nothing
+//! (reserve-before-extend, rollback/restore on partial write — see
+//! `buffer_pool`); a torn trailing partial page is truncated at open
+//! only after every complete page CRC-verifies, with WAL replay
+//! restoring committed work; a commit whose heap apply hits a full
+//! disk stays durable in the WAL, defers its apply, and lands whole
+//! after space is freed or on reopen. Errors surface as clean
+//! "disk full: ..." messages; prior commits stay intact.
+//!
 //! Durability contract (unchanged): `commit` fsyncs the WAL Commit frame
 //! before applying to heap pages; recovery replays committed WAL ops
 //! idempotently and discards uncommitted work; `checkpoint` flushes
@@ -45,8 +54,12 @@ pub mod btree;
 pub mod buffer_pool;
 pub mod dir_lock;
 pub mod page;
+pub mod tiered;
 
 pub use dir_lock::DataDirLock;
+pub use tiered::{AccessTracker, ColdStore, Tier, TierPolicy, TierStats};
+pub use vazi_wal::codec;
+pub use vazi_wal::WalStats;
 
 use buffer_pool::{read_enc_header, BufferPool, BufferPoolStats, EncHeader, PageManager};
 use page::PageType;
@@ -120,6 +133,11 @@ pub struct DatabaseConfig {
     /// 1..=[`HARD_MAX_RECORD_BYTES`] (1 GiB). Existing records above
     /// a lowered cap stay readable.
     pub max_record_bytes: usize,
+    /// Compress large WAL Put frames (kind 7) when it shrinks them.
+    /// Default true; `VAZI_WAL_COMPRESSION=off` disables via
+    /// [`DatabaseConfig::wal_compression_from_env`]. Replay accepts
+    /// compressed frames regardless of this setting.
+    pub wal_compression: bool,
 }
 
 impl Default for DatabaseConfig {
@@ -129,6 +147,7 @@ impl Default for DatabaseConfig {
             encryption: None,
             encryption_kdf_params: Argon2Params::default(),
             max_record_bytes: MAX_RECORD_BYTES,
+            wal_compression: true,
         }
     }
 }
@@ -170,6 +189,18 @@ impl DatabaseConfig {
             ))
         })?;
         Self::validate_max_record_bytes(parsed)
+    }
+
+    /// WAL frame compression from `VAZI_WAL_COMPRESSION`
+    /// (`off`/`false`/`0`/`no` disables; anything else, including
+    /// unset, keeps the default on).
+    pub fn wal_compression_from_env() -> bool {
+        !matches!(
+            std::env::var("VAZI_WAL_COMPRESSION")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Ok("off") | Ok("false") | Ok("0") | Ok("no")
+        )
     }
 
     pub fn validate_max_record_bytes(value: usize) -> Result<usize> {
@@ -255,6 +286,27 @@ pub struct Database {
     next_txn_id: u64,
     txns: HashMap<TxnId, Vec<StagedOp>>,
     checkpoint_lsn: u64,
+    /// Cold-tier segment store (see `tiered`): records demoted out
+    /// of the heap into compressed segments. Empty (and file-free)
+    /// until the first demotion.
+    cold: ColdStore,
+    /// While true, cold-manifest removals are in-memory only and the
+    /// caller persists once at a safe point (WAL replay
+    /// reconciliation, vacuum generation swap, promotion flush).
+    cold_deferred: bool,
+    /// Point reads (`get`) promote cold records back to the heap.
+    /// Bulk `scan` never promotes (it is the engine's load path).
+    promote_on_access: bool,
+    /// Record-level access recency for tier classification.
+    access: AccessTracker,
+    /// Committed ops whose heap apply failed after the WAL Commit
+    /// frame was already fsynced (disk full while allocating /
+    /// writing heap pages). The commit is durable in the WAL and
+    /// replays whole on reopen; in this process the ops are retried
+    /// before the next commit/checkpoint/flush (and best-effort on
+    /// reads) so they land once space is freed. Checkpoint must
+    /// never truncate the WAL while this is non-empty.
+    pending_apply: Vec<StagedOp>,
 }
 
 /// fsync a directory so a rename inside it is durable (Unix; a
@@ -262,7 +314,9 @@ pub struct Database {
 pub fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        std::fs::File::open(dir)?.sync_all()?;
+        std::fs::File::open(dir)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| vazi_wal::io_context("syncing data directory", e))?;
     }
     #[cfg(not(unix))]
     let _ = dir;
@@ -318,7 +372,8 @@ fn convert_data_file(
             check.read_page(PageId(pid))?;
         }
         drop(check);
-        std::fs::rename(&tmp_path, &data_path)?;
+        std::fs::rename(&tmp_path, &data_path)
+            .map_err(|e| vazi_wal::io_context("installing converted data file", e))?;
         sync_dir(dir)?;
         Ok(pages)
     })();
@@ -337,14 +392,18 @@ fn reset_wal_file(dir: &Path, key: Option<&AeadKey>) -> Result<()> {
     let _ = std::fs::remove_file(&tmp_path);
     let result = (|| -> Result<()> {
         {
-            let mut tmp = std::fs::File::create(&tmp_path)?;
+            let mut tmp = std::fs::File::create(&tmp_path)
+                .map_err(|e| vazi_wal::io_context("creating fresh WAL file", e))?;
             if key.is_some() {
                 use std::io::Write as _;
-                tmp.write_all(vazi_wal::ENC_WAL_HEADER)?;
+                tmp.write_all(vazi_wal::ENC_WAL_HEADER)
+                    .map_err(|e| vazi_wal::io_context("writing fresh WAL header", e))?;
             }
-            tmp.sync_all()?;
+            tmp.sync_all()
+                .map_err(|e| vazi_wal::io_context("syncing fresh WAL file", e))?;
         }
-        std::fs::rename(&tmp_path, &wal_path)?;
+        std::fs::rename(&tmp_path, &wal_path)
+            .map_err(|e| vazi_wal::io_context("installing fresh WAL file", e))?;
         sync_dir(dir)?;
         Ok(())
     })();
@@ -382,6 +441,30 @@ fn fresh_key_and_header(encryption: &EncryptionKey) -> Result<(AeadKey, EncHeade
         EncryptionKey::Passphrase(pass) => vazi_crypto::derive_key(pass, &salt, params)?,
     };
     Ok((key, EncHeader::new(salt, params)))
+}
+
+/// Fresh database whose first meta flush tore (disk full during
+/// creation): page 0 and every other page are zero, so no
+/// checkpointed data exists and the meta page can be reinitialized
+/// (WAL replay then restores any committed work). A zero meta over
+/// nonzero pages is real corruption, not a fresh tear.
+fn zero_meta_fresh_tear(pool: &mut BufferPool) -> Result<bool> {
+    let meta = pool.fetch(PageId(0))?;
+    pool.unpin(PageId(0));
+    if !page::is_zero_page(&meta) {
+        return Ok(false);
+    }
+    for pid in 1..pool.page_count() {
+        let img = match pool.fetch(PageId(pid)) {
+            Ok(img) => img,
+            Err(_) => return Ok(false),
+        };
+        pool.unpin(PageId(pid));
+        if !page::is_zero_page(&img) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 impl Database {
@@ -464,6 +547,20 @@ impl Database {
             );
             pool.write(PageId(0), meta)?;
             pool.flush_all()?;
+        } else if zero_meta_fresh_tear(&mut pool)? {
+            let mut meta = page::new_page(PageId(0), PageType::Meta);
+            write_meta(
+                &mut meta,
+                next_record_id,
+                next_txn_id,
+                checkpoint_lsn,
+                generation,
+            );
+            pool.write(PageId(0), meta)?;
+            pool.flush_all()?;
+            for pid in 1..pool.page_count() {
+                free_pages.push(PageId(pid));
+            }
         } else {
             let meta = pool.fetch(PageId(0))?;
             pool.unpin(PageId(0));
@@ -553,12 +650,19 @@ impl Database {
         next_record_id = next_record_id.max(replayed.max_record_id + 1);
         next_txn_id = next_txn_id.max(replayed.max_txn + 1);
 
-        let wal = WalWriter::open_with_key(
+        let cold_key = key.clone();
+        let mut wal = WalWriter::open_with_key(
             &wal_path,
             replayed.max_lsn.max(checkpoint_lsn),
             replayed.valid_len,
             key,
         )?;
+        wal.set_compression_enabled(config.wal_compression);
+        let cold = ColdStore::open(dir, cold_key)?;
+        // Record ids must never be reused, including cold-only ids.
+        for rid in cold.record_ids() {
+            next_record_id = next_record_id.max(rid.0 + 1);
+        }
 
         let free_page_set: HashSet<PageId> = free_pages.iter().copied().collect();
         let mut db = Self {
@@ -579,6 +683,11 @@ impl Database {
             next_txn_id,
             txns: HashMap::new(),
             checkpoint_lsn,
+            cold,
+            cold_deferred: true, // until WAL replay reconciliation below
+            promote_on_access: true,
+            access: AccessTracker::default(),
+            pending_apply: Vec::new(),
         };
 
         // Validate overflow chains now that the pool is usable. A stub
@@ -619,6 +728,21 @@ impl Database {
                 _ => {}
             }
         }
+        // Cold-tier reconciliation: a cold entry that is also in the
+        // heap (crash mid-demotion/promotion) or was rewritten by WAL
+        // replay (crash after a committed update/delete of a cold
+        // record, before its manifest removal landed) is stale — the
+        // heap/WAL state wins. Dropping it here is what prevents a
+        // deleted cold record from resurrecting after restart.
+        let stale_cold: Vec<RecordId> = db
+            .cold
+            .record_ids()
+            .into_iter()
+            .filter(|rid| db.index.contains_key(rid) || wal_rewrites.contains(rid))
+            .collect();
+        db.cold.remove_many(&stale_cold, false)?;
+        db.cold.flush_manifest()?;
+        db.cold_deferred = false;
         Ok(db)
     }
 
@@ -626,7 +750,37 @@ impl Database {
         &self.dir
     }
     pub fn record_count(&self) -> usize {
-        self.index.len()
+        self.index.len() + self.cold.len()
+    }
+    /// WAL write-reduction counters for this handle (see
+    /// `vazi_wal::WalStats`): frames, compressed frames, bytes
+    /// written/saved, fsyncs.
+    pub fn wal_stats(&self) -> WalStats {
+        self.wal.stats()
+    }
+    /// Cold-tier state (see `tiered`).
+    pub fn tier_stats(&self) -> TierStats {
+        self.cold.stats()
+    }
+    pub fn is_cold(&self, record_id: RecordId) -> bool {
+        self.cold.contains(record_id)
+    }
+    pub fn cold_record_ids(&self) -> Vec<RecordId> {
+        self.cold.record_ids()
+    }
+    pub fn set_promote_on_access(&mut self, enabled: bool) {
+        self.promote_on_access = enabled;
+    }
+    /// Record an access to a heap/cold record for tier
+    /// classification (caller-supplied clock, seconds).
+    pub fn record_access(&mut self, record_id: RecordId, now_secs: u64) {
+        self.access.record(record_id.0, now_secs);
+    }
+    pub fn record_tier(&self, record_id: RecordId, policy: &TierPolicy, now_secs: u64) -> Tier {
+        if self.cold.contains(record_id) {
+            return Tier::Cold;
+        }
+        policy.classify(self.access.last_access(record_id.0), now_secs)
     }
     /// Configured record-size write cap in bytes.
     pub fn max_record_bytes(&self) -> usize {
@@ -634,6 +788,18 @@ impl Database {
     }
     pub fn checkpoint_lsn(&self) -> u64 {
         self.checkpoint_lsn
+    }
+    /// Torn trailing partial-page bytes truncated during open
+    /// recovery (0 = clean data file). Nonzero means a previous
+    /// write tore (disk full / kill mid-write), every complete page
+    /// CRC-verified, and WAL replay restored the committed work.
+    pub fn recovered_torn_bytes(&self) -> u64 {
+        self.pool.recovered_torn_bytes()
+    }
+    /// Committed ops still waiting for heap apply after a disk-full
+    /// failure (see `pending_apply`); 0 in normal operation.
+    pub fn pending_apply_count(&self) -> usize {
+        self.pending_apply.len()
     }
     /// Offline conversion: encrypt an existing plaintext database in
     /// place (Phase B). Checkpoints first (so the WAL is empty), then
@@ -649,6 +815,10 @@ impl Database {
         }
         {
             let mut db = Database::open(dir)?;
+            // Cold segments must not stay plaintext under an
+            // encrypted database: promote everything to the heap
+            // (which the conversion then seals) first.
+            db.promote_all_cold()?;
             db.checkpoint()?;
         }
         let (key, header) = fresh_key_and_header(encryption)?;
@@ -674,6 +844,7 @@ impl Database {
         };
         {
             let mut db = Database::open_with_config(dir, config)?;
+            db.promote_all_cold()?;
             db.checkpoint()?;
         }
         let pages = convert_data_file(dir, Some(key), None, None)?;
@@ -720,6 +891,10 @@ impl Database {
                 ..DatabaseConfig::default()
             };
             let mut db = Database::open_with_config(dir, config)?;
+            // Cold segments are sealed under the old key; promote to
+            // the heap so the conversion re-seals everything under
+            // the new key (demotion can re-tier afterwards).
+            db.promote_all_cold()?;
             db.checkpoint()?;
             db.record_count()
         };
@@ -866,27 +1041,138 @@ impl Database {
                 }
             }
         }
-        self.index.contains_key(&record_id)
+        self.index.contains_key(&record_id) || self.cold.contains(record_id)
     }
 
-    pub fn commit(&mut self, txn: TxnId) -> Result<()> {
-        let ops = self.txns.remove(&txn).ok_or_else(|| {
-            VaziError::new(
-                ErrorCode::TxnNotFound,
-                format!("transaction {} not active", txn.0),
-            )
-        })?;
-        self.wal.append(txn, &WalOp::Commit)?;
-        self.wal.sync()?;
-        for op in ops {
-            match op {
-                StagedOp::Put { record_id, encoded } => {
-                    self.apply_put_encoded(record_id, &encoded)?
-                }
-                StagedOp::Delete { record_id } => self.apply_delete(record_id)?,
+    /// Apply committed ops in order. On failure (disk full while
+    /// allocating/writing heap pages) the failed op and everything
+    /// after it are stashed in `pending_apply` for retry — the WAL
+    /// Commit frame is already durable, so the transaction is
+    /// whole-or-absent exactly as replay would make it, and a
+    /// reopen applies it in full. Apply is idempotent per op
+    /// (put replaces, delete removes), so retrying a partially
+    /// applied op is safe; overflow pages allocated by a failed
+    /// attempt leak until vacuum, never corrupt.
+    fn apply_committed(&mut self, ops: Vec<StagedOp>) -> Result<()> {
+        let mut iter = ops.into_iter();
+        while let Some(op) = iter.next() {
+            let result = match &op {
+                StagedOp::Put { record_id, encoded } => self.apply_put_encoded(*record_id, encoded),
+                StagedOp::Delete { record_id } => self.apply_delete(*record_id),
+            };
+            if let Err(e) = result {
+                let mut pending = vec![op];
+                pending.extend(iter);
+                // Older pending ops (from an earlier failed commit)
+                // must apply first to preserve commit order.
+                pending.splice(0..0, std::mem::take(&mut self.pending_apply));
+                self.pending_apply = pending;
+                return Err(VaziError::new(
+                    e.code,
+                    format!(
+                        "{} (the commit is durable in the WAL and will be applied                          in full after space is freed or the database is reopened;                          prior commits are intact)",
+                        e.message
+                    ),
+                ));
             }
         }
         Ok(())
+    }
+
+    /// Retry any committed-but-unapplied ops (disk-full deferral).
+    /// Called before commit/checkpoint/flush so ordering and WAL
+    /// truncation stay safe; propagates the error while the disk
+    /// is still full.
+    fn drain_pending_apply(&mut self) -> Result<()> {
+        if self.pending_apply.is_empty() {
+            return Ok(());
+        }
+        let ops = std::mem::take(&mut self.pending_apply);
+        self.apply_committed(ops)
+    }
+
+    pub fn commit(&mut self, txn: TxnId) -> Result<()> {
+        if !self.txns.contains_key(&txn) {
+            return Err(VaziError::new(
+                ErrorCode::TxnNotFound,
+                format!("transaction {} not active", txn.0),
+            ));
+        }
+        // Earlier committed ops apply first (commit order). While
+        // the disk is still full this fails cleanly and the
+        // transaction stays active for retry/abort.
+        self.drain_pending_apply()?;
+        let ops = self.txns.remove(&txn).unwrap();
+        // WAL-first: Commit frame appended and fsynced before any
+        // heap apply. If the append/sync fails (disk full), the
+        // partial frame was rolled back by the WAL writer and the
+        // transaction is restored as active so the caller can
+        // retry the commit or abort it — nothing was acknowledged.
+        // (If sync failed after the frame bytes landed, a reopen
+        // may still replay the commit whole; absent-or-whole.)
+        if let Err(e) = self
+            .wal
+            .append(txn, &WalOp::Commit)
+            .and_then(|_| self.wal.sync())
+        {
+            self.txns.insert(txn, ops);
+            return Err(e);
+        }
+        self.apply_committed(ops)
+    }
+
+    /// Group commit: commit several storage transactions with ONE
+    /// WAL fsync. All Commit frames are appended, the WAL is synced
+    /// once, then every transaction's ops are applied in argument
+    /// order. Durability is identical to committing each separately
+    /// (no transaction is acknowledged before the sync that covers
+    /// its Commit frame); the saving is fsyncs: N committers, 1 sync
+    /// (observable via `wal_stats().syncs`). An empty batch is a
+    /// no-op with no sync. All transactions must be active and
+    /// distinct, validated before anything is appended.
+    ///
+    /// Honest limit: the MVCC engine above this layer serialises
+    /// commits under its lock and materialises one storage
+    /// transaction per MVCC commit, so SQL-level concurrent
+    /// committers do not yet coalesce into one batch automatically;
+    /// this API is the batching primitive for callers that hold
+    /// several storage transactions (and SQL commits still benefit
+    /// from WAL frame compression).
+    pub fn commit_batch(&mut self, txns: &[TxnId]) -> Result<()> {
+        if txns.is_empty() {
+            return Ok(());
+        }
+        let mut seen = HashSet::new();
+        for txn in txns {
+            if !seen.insert(*txn) || !self.txns.contains_key(txn) {
+                return Err(VaziError::new(
+                    ErrorCode::TxnNotFound,
+                    format!("transaction {} not active (or duplicated in batch)", txn.0),
+                ));
+            }
+        }
+        self.drain_pending_apply()?;
+        let mut batches: Vec<(TxnId, Vec<StagedOp>)> = Vec::with_capacity(txns.len());
+        for txn in txns {
+            batches.push((*txn, self.txns.remove(txn).unwrap()));
+        }
+        // Append every Commit frame, then one sync. A disk-full
+        // failure rolls the partial frame back in the WAL writer;
+        // restore all transactions as active for retry/abort.
+        let append_result = (|| -> Result<()> {
+            for (txn, _) in &batches {
+                self.wal.append(*txn, &WalOp::Commit)?;
+            }
+            self.wal.sync()
+        })();
+        if let Err(e) = append_result {
+            for (txn, ops) in batches {
+                self.txns.insert(txn, ops);
+            }
+            return Err(e);
+        }
+        let ops: Vec<StagedOp> = batches.into_iter().flat_map(|(_, ops)| ops).collect();
+        self.apply_committed(ops)
     }
 
     pub fn abort(&mut self, txn: TxnId) -> Result<()> {
@@ -896,27 +1182,47 @@ impl Database {
                 format!("transaction {} not active", txn.0),
             ));
         }
+        // The transaction is already gone in memory; if the Abort
+        // frame cannot be appended (disk full) the error surfaces
+        // but replay still discards the uncommitted ops.
         self.wal.append(txn, &WalOp::Abort)?;
         Ok(())
     }
 
     pub fn insert(&mut self, record: Record) -> Result<RecordId> {
         let txn = self.begin()?;
-        let id = self.put(txn, record)?;
-        self.commit(txn)?;
-        Ok(id)
+        match self.put(txn, record) {
+            Ok(id) => {
+                self.commit(txn)?;
+                Ok(id)
+            }
+            Err(e) => {
+                let _ = self.abort(txn);
+                Err(e)
+            }
+        }
     }
 
     pub fn update_record(&mut self, record_id: RecordId, record: Record) -> Result<()> {
         let txn = self.begin()?;
-        self.update(txn, record_id, record)?;
-        self.commit(txn)
+        match self.update(txn, record_id, record) {
+            Ok(()) => self.commit(txn),
+            Err(e) => {
+                let _ = self.abort(txn);
+                Err(e)
+            }
+        }
     }
 
     pub fn delete_record(&mut self, record_id: RecordId) -> Result<()> {
         let txn = self.begin()?;
-        self.delete(txn, record_id)?;
-        self.commit(txn)
+        match self.delete(txn, record_id) {
+            Ok(()) => self.commit(txn),
+            Err(e) => {
+                let _ = self.abort(txn);
+                Err(e)
+            }
+        }
     }
 
     fn decode_payload(&mut self, payload: &[u8], record_id: RecordId) -> Result<Record> {
@@ -944,6 +1250,33 @@ impl Database {
     }
 
     pub fn get(&mut self, record_id: RecordId) -> Result<Option<Record>> {
+        // Best-effort: land any disk-full-deferred committed ops
+        // now that space may have been freed. While still full,
+        // prior committed data stays readable.
+        let _ = self.drain_pending_apply();
+        if self.cold.contains(record_id) {
+            // Transparent cold read: decompress (and decrypt) the
+            // segment payload. With promotion enabled the record
+            // moves back to the heap: heap write + page flush BEFORE
+            // the manifest entry is dropped, so a crash cannot lose
+            // it (both-copies state reconciles at open).
+            let encoded = self
+                .cold
+                .fetch(record_id)?
+                .ok_or_else(|| VaziError::corrupt("cold index without segment entry"))?;
+            let record = decode_record(&encoded)?;
+            if self.promote_on_access {
+                let was_deferred = self.cold_deferred;
+                self.cold_deferred = true;
+                let result = self.apply_put_encoded(record_id, &encoded);
+                self.cold_deferred = was_deferred;
+                result?;
+                self.pool.flush_all()?;
+                self.cold.flush_manifest()?;
+                self.cold.note_promotion();
+            }
+            return Ok(Some(record));
+        }
         let (page_id, slot) = match self.index.get(&record_id) {
             Some(loc) => *loc,
             None => return Ok(None),
@@ -962,6 +1295,7 @@ impl Database {
 
     /// All committed records, ordered by RecordId.
     pub fn scan(&mut self) -> Result<Vec<(RecordId, Record)>> {
+        let _ = self.drain_pending_apply();
         let mut by_page: std::collections::BTreeMap<PageId, Vec<(u16, RecordId)>> =
             std::collections::BTreeMap::new();
         for (rid, (page_id, slot)) in &self.index {
@@ -983,8 +1317,120 @@ impl Database {
         for (rid, payload) in payloads {
             out.push((rid, self.decode_payload(&payload, rid)?));
         }
+        // Merge cold-tier records (transparent decompression; bulk
+        // scan does not promote — it is the engine load path, and
+        // promoting everything on load would defeat the tier).
+        for rid in self.cold.record_ids() {
+            if let Some(encoded) = self.cold.fetch(rid)? {
+                out.push((rid, decode_record(&encoded)?));
+            }
+        }
         out.sort_by_key(|(rid, _)| rid.0);
         Ok(out)
+    }
+
+    // ------------------------------------------------------------------
+    // Tiered storage: demote / promote
+    // ------------------------------------------------------------------
+
+    /// Demote heap records to the cold tier: write them compressed
+    /// into a cold segment (durable), remove their heap slots, then
+    /// checkpoint so the heap state and WAL truncation are durable.
+    /// Requires no active storage transactions (like vacuum).
+    /// Records not in the heap (missing or already cold) are skipped.
+    /// Returns how many records were demoted.
+    pub fn demote_records(&mut self, record_ids: &[RecordId]) -> Result<usize> {
+        if !self.txns.is_empty() {
+            return Err(VaziError::invalid(
+                "tier demotion requires no active storage transactions",
+            ));
+        }
+        let mut batch: Vec<(RecordId, Vec<u8>)> = Vec::new();
+        for rid in record_ids {
+            if !self.index.contains_key(rid) {
+                continue;
+            }
+            if let Some(record) = self.get(*rid)? {
+                batch.push((*rid, encode_record(&record)));
+            }
+        }
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        let demoted = self.cold.demote_batch(&batch)?;
+        for (rid, _) in &batch {
+            self.apply_delete_heap(*rid)?;
+        }
+        // Flush heap-slot removals and truncate the WAL: after this,
+        // recovery sees heap-without-record + cold manifest, never a
+        // WAL Put that would resurrect the heap copy as authoritative
+        // (reconciliation would still handle it, at the cost of the
+        // demotion).
+        self.checkpoint()?;
+        Ok(demoted)
+    }
+
+    /// Demote every heap record whose tracked access recency
+    /// classifies Cold under `policy` at `now_secs`. Records with no
+    /// tracked access are NOT demoted here (no evidence); the SQL
+    /// layer seeds table access and demotes by table instead.
+    pub fn demote_cold_candidates(&mut self, policy: &TierPolicy, now_secs: u64) -> Result<usize> {
+        let candidates: Vec<RecordId> = self
+            .index
+            .keys()
+            .copied()
+            .filter(|rid| {
+                self.access
+                    .last_access(rid.0)
+                    .map(|last| policy.classify(Some(last), now_secs) == Tier::Cold)
+                    .unwrap_or(false)
+            })
+            .collect();
+        self.demote_records(&candidates)
+    }
+
+    /// Promote cold records back to the heap (durable ordering:
+    /// heap writes, page flush, then manifest removal). Returns how
+    /// many were promoted.
+    pub fn promote_records(&mut self, record_ids: &[RecordId]) -> Result<usize> {
+        let mut promoted = 0usize;
+        let was_deferred = self.cold_deferred;
+        self.cold_deferred = true;
+        let mut result: Result<()> = Ok(());
+        for rid in record_ids {
+            if !self.cold.contains(*rid) {
+                continue;
+            }
+            match self.cold.fetch(*rid) {
+                Ok(Some(encoded)) => {
+                    if let Err(e) = self.apply_put_encoded(*rid, &encoded) {
+                        result = Err(e);
+                        break;
+                    }
+                    promoted += 1;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        self.cold_deferred = was_deferred;
+        result?;
+        if promoted > 0 {
+            self.pool.flush_all()?;
+            self.cold.flush_manifest()?;
+            for _ in 0..promoted {
+                self.cold.note_promotion();
+            }
+        }
+        Ok(promoted)
+    }
+
+    pub fn promote_all_cold(&mut self) -> Result<usize> {
+        let ids = self.cold.record_ids();
+        self.promote_records(&ids)
     }
 
     // ------------------------------------------------------------------
@@ -992,19 +1438,28 @@ impl Database {
     // ------------------------------------------------------------------
 
     pub fn checkpoint(&mut self) -> Result<()> {
-        self.checkpoint_lsn = self.wal.current_lsn();
+        // Never truncate the WAL over committed-but-unapplied ops
+        // (disk-full deferral): apply them first, or fail cleanly
+        // with the WAL intact for reopen/retry.
+        self.drain_pending_apply()?;
+        let checkpoint_lsn = self.wal.current_lsn();
         let mut meta = self.pool.fetch(PageId(0))?;
         write_meta(
             &mut meta,
             self.next_record_id,
             self.next_txn_id,
-            self.checkpoint_lsn,
+            checkpoint_lsn,
             self.generation,
         );
-        page::set_page_lsn(&mut meta, self.checkpoint_lsn);
-        self.pool.write(PageId(0), meta)?;
+        page::set_page_lsn(&mut meta, checkpoint_lsn);
+        let write_result = self.pool.write(PageId(0), meta);
         self.pool.unpin(PageId(0));
+        write_result?;
+        // Disk full here: dirty pages stay dirty, the WAL is not
+        // truncated, and checkpoint_lsn does not advance — retry
+        // after freeing space, or reopen and replay the WAL.
         self.pool.flush_all()?;
+        self.checkpoint_lsn = checkpoint_lsn;
         // Crash here: pages flushed, WAL not yet truncated — recovery
         // must replay the WAL idempotently over the checkpointed pages.
         vazi_core::fault_point("checkpoint_after_flush");
@@ -1015,6 +1470,7 @@ impl Database {
     /// Flush dirty pages + fsync without truncating the WAL (index-page
     /// persistence point).
     pub fn flush(&mut self) -> Result<()> {
+        self.drain_pending_apply()?;
         self.pool.flush_all()
     }
 
@@ -1039,9 +1495,22 @@ impl Database {
         self.checkpoint()?;
         let records = self.scan()?;
         let n_records = records.len();
+        // Vacuum rewrites every live record (cold included, via scan)
+        // into the new heap generation: it promotes the cold tier.
+        // Manifest removal must wait until the generation swap is
+        // durable, so defer it across the passes.
+        let was_deferred = self.cold_deferred;
+        self.cold_deferred = true;
+        let mut pass_result: Result<()> = Ok(());
         for _ in 0..2 {
-            self.vacuum_pass(&records)?;
+            if let Err(e) = self.vacuum_pass(&records) {
+                pass_result = Err(e);
+                break;
+            }
         }
+        self.cold_deferred = was_deferred;
+        pass_result?;
+        self.cold.flush_manifest()?;
         self.checkpoint()?;
         Ok(VacuumStats {
             pages_before,
@@ -1318,14 +1787,22 @@ impl Database {
     }
 
     fn apply_put_encoded(&mut self, record_id: RecordId, encoded: &[u8]) -> Result<()> {
+        // A write to a cold record promotes it: drop the cold entry
+        // (persisted unless deferred; crash before the manifest
+        // lands is reconciled at open via WAL replay).
+        if self.cold.contains(record_id) {
+            self.cold.remove_many(&[record_id], !self.cold_deferred)?;
+        }
         // Remove previous version first (update / idempotent replay),
         // freeing its overflow chain for reuse.
-        if let Some((old_page, old_slot)) = self.index.remove(&record_id) {
+        if let Some((old_page, old_slot)) = self.index.get(&record_id).copied() {
             let mut img = self.pool.fetch(old_page)?;
             let old_payload = page::get_record(&img, old_slot).map(|p| p.to_vec());
             page::delete_record(&mut img, old_slot);
-            self.pool.write(old_page, img)?;
+            let write_result = self.pool.write(old_page, img);
             self.pool.unpin(old_page);
+            write_result?;
+            self.index.remove(&record_id);
             if let Some(payload) = old_payload {
                 if is_overflow_stub(&payload) {
                     if let Ok((_, first, _)) = parse_stub(&payload) {
@@ -1362,8 +1839,9 @@ impl Database {
             }
             if let Some(slot) = page::insert_record(&mut img, &payload) {
                 page::set_page_lsn(&mut img, self.wal.current_lsn());
-                self.pool.write(page_id, img)?;
+                let write_result = self.pool.write(page_id, img);
                 self.pool.unpin(page_id);
+                write_result?;
                 self.index.insert(record_id, (page_id, slot));
                 return Ok(());
             }
@@ -1387,13 +1865,22 @@ impl Database {
     }
 
     fn apply_delete(&mut self, record_id: RecordId) -> Result<()> {
-        if let Some((page_id, slot)) = self.index.remove(&record_id) {
+        if self.cold.contains(record_id) {
+            self.cold.remove_many(&[record_id], !self.cold_deferred)?;
+        }
+        self.apply_delete_heap(record_id)
+    }
+
+    fn apply_delete_heap(&mut self, record_id: RecordId) -> Result<()> {
+        if let Some((page_id, slot)) = self.index.get(&record_id).copied() {
             let mut img = self.pool.fetch(page_id)?;
             let old_payload = page::get_record(&img, slot).map(|p| p.to_vec());
             page::delete_record(&mut img, slot);
             page::set_page_lsn(&mut img, self.wal.current_lsn());
-            self.pool.write(page_id, img)?;
+            let write_result = self.pool.write(page_id, img);
             self.pool.unpin(page_id);
+            write_result?;
+            self.index.remove(&record_id);
             if let Some(payload) = old_payload {
                 if is_overflow_stub(&payload) {
                     if let Ok((_, first, _)) = parse_stub(&payload) {

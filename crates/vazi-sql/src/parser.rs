@@ -3920,7 +3920,12 @@ impl Parser {
         // Set-returning functions in FROM.
         let func_args = if matches!(
             name.as_str(),
-            "generate_series" | "unnest" | "graph_traverse" | "vector_search" | "time_buckets"
+            "generate_series"
+                | "unnest"
+                | "graph_traverse"
+                | "vector_search"
+                | "vector_search_ann"
+                | "time_buckets"
         ) && matches!(self.peek(), Token::Symbol("("))
         {
             self.expect_symbol("(")?;

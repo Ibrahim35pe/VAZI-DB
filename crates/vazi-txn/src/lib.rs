@@ -489,6 +489,56 @@ impl MvccEngine {
     pub fn current_lsn(&self) -> u64 {
         self.inner.lock().unwrap().db.current_lsn()
     }
+    /// WAL write-reduction counters (frames, compression, fsyncs).
+    pub fn wal_stats(&self) -> vazi_storage::WalStats {
+        self.inner.lock().unwrap().db.wal_stats()
+    }
+    /// Cold-tier state of the storage kernel.
+    pub fn tier_stats(&self) -> vazi_storage::TierStats {
+        self.inner.lock().unwrap().db.tier_stats()
+    }
+    /// Live row count of a table (latest committed versions).
+    pub fn table_row_count(&self, table_id: u64) -> u64 {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .chains
+            .iter()
+            .filter(|((t, _), chain)| {
+                *t == table_id && chain.last().map(|v| v.xmax_seq.is_none()).unwrap_or(false)
+            })
+            .count() as u64
+    }
+    /// Heap record ids backing a table's version chains.
+    fn heap_ids_for_table(inner: &Inner, table_id: u64) -> Vec<vazi_core::RecordId> {
+        inner
+            .chains
+            .iter()
+            .filter(|((t, _), _)| *t == table_id)
+            .flat_map(|(_, chain)| chain.iter().map(|v| v.heap_id))
+            .collect()
+    }
+    /// Demote a table's version records to the compressed cold tier
+    /// (see `vazi_storage::tiered`). In-memory chains are untouched,
+    /// so reads stay transparent; restart reloads from cold.
+    pub fn demote_table(&self, table_id: u64) -> Result<usize> {
+        let mut inner = self.inner.lock().unwrap();
+        let ids = Self::heap_ids_for_table(&inner, table_id);
+        inner.db.demote_records(&ids)
+    }
+    /// Promote a table's cold version records back to the heap.
+    pub fn promote_table(&self, table_id: u64) -> Result<usize> {
+        let mut inner = self.inner.lock().unwrap();
+        let ids = Self::heap_ids_for_table(&inner, table_id);
+        inner.db.promote_records(&ids)
+    }
+    /// How many of a table's version records are currently cold.
+    pub fn cold_records_for_table(&self, table_id: u64) -> usize {
+        let inner = self.inner.lock().unwrap();
+        Self::heap_ids_for_table(&inner, table_id)
+            .iter()
+            .filter(|id| inner.db.is_cold(**id))
+            .count()
+    }
     pub fn load_catalog(&self) -> Option<String> {
         self.inner.lock().unwrap().catalog_text.clone()
     }

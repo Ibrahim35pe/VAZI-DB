@@ -14,6 +14,7 @@ use crate::value::{
 use crate::{QueryResult, VaziDb};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use vazi_catalog::{Catalog, ColumnDef, IndexDef as CatIndex, TableDef};
 use vazi_core::{ErrorCode, Result, RevisionId, TxnId, VaziError};
 use vazi_txn::{canonical_key, IndexBounds};
@@ -23,8 +24,10 @@ use vazi_types::{
 
 #[derive(Debug, Clone)]
 pub struct ColVal {
-    pub qualifier: String,
-    pub name: String,
+    /// Shared labels: materialising a row clones two `Arc`s per
+    /// column instead of allocating two Strings per column per row.
+    pub qualifier: Arc<str>,
+    pub name: Arc<str>,
     pub value: Value,
 }
 
@@ -86,6 +89,8 @@ pub struct ExecStats {
     pub parallel: Option<crate::parallel::ParallelStats>,
     /// Why an eligible query stayed serial (EXPLAIN ANALYZE).
     pub parallel_note: Option<String>,
+    /// Set when the vectorized aggregate path ran.
+    pub vectorized: Option<crate::vectorized::VectorizedStats>,
 }
 
 pub fn order_item_string(expr: &Expr, asc: bool, nulls_first: Option<bool>) -> String {
@@ -1492,21 +1497,23 @@ fn eval_func_opts(
             })?;
             // FILTER (WHERE ..) then aggregate ORDER BY then DISTINCT,
             // in Postgres order of application for the input rows.
-            let mut rows: Vec<CtxRow> = Vec::new();
+            // Borrow group rows instead of cloning every row for
+            // every aggregate evaluation.
+            let mut rows: Vec<&CtxRow> = Vec::new();
             for r in group {
                 if let Some(filter) = filter {
                     if truthy(&eval(filter, Some(r), None, params)?)? != Some(true) {
                         continue;
                     }
                 }
-                rows.push(r.clone());
+                rows.push(r);
             }
             if !agg_order.is_empty() {
-                let mut keyed: Vec<(Vec<Value>, CtxRow)> = Vec::with_capacity(rows.len());
+                let mut keyed: Vec<(Vec<Value>, &CtxRow)> = Vec::with_capacity(rows.len());
                 for r in rows {
                     let mut keys = Vec::with_capacity(agg_order.len());
                     for (e, _, _) in agg_order {
-                        keys.push(eval(e, Some(&r), None, params)?);
+                        keys.push(eval(e, Some(r), None, params)?);
                     }
                     keyed.push((keys, r));
                 }
@@ -1534,11 +1541,11 @@ fn eval_func_opts(
             }
             if distinct && !star {
                 let mut seen: Vec<Vec<Value>> = Vec::new();
-                let mut kept: Vec<CtxRow> = Vec::new();
+                let mut kept: Vec<&CtxRow> = Vec::new();
                 for r in rows {
                     let mut tuple = Vec::with_capacity(args.len());
                     for arg in args {
-                        tuple.push(eval(arg, Some(&r), None, params)?);
+                        tuple.push(eval(arg, Some(r), None, params)?);
                     }
                     let dup = seen.iter().any(|t| {
                         t.len() == tuple.len()
@@ -1571,9 +1578,9 @@ fn eval_func_opts(
             // (value, delimiter) pairs; delimiter only for string aggs.
             let mut pairs: Vec<(Value, Option<Value>)> = Vec::new();
             for r in &rows {
-                let v = eval(&args[0], Some(r), None, params)?;
+                let v = eval(&args[0], Some(*r), None, params)?;
                 let delim = if args.len() == 2 {
-                    Some(eval(&args[1], Some(r), None, params)?)
+                    Some(eval(&args[1], Some(*r), None, params)?)
                 } else {
                     None
                 };
@@ -1597,8 +1604,7 @@ fn eval_func_opts(
                         let replace = match best {
                             None => true,
                             Some((_, Some(best_key))) => {
-                                let ord = compare_values(key, best_key)?
-                                    .unwrap_or(Ordering::Equal);
+                                let ord = compare_values(key, best_key)?.unwrap_or(Ordering::Equal);
                                 if name == "first_by" {
                                     ord == Ordering::Less
                                 } else {
@@ -2076,11 +2082,10 @@ fn eval_func_opts(
                 c.borrow().clone().unwrap_or_else(|| "vazi".to_string())
             })))
         }
-        "generate_series" | "unnest" | "graph_traverse" | "vector_search" | "time_buckets" => {
-            Err(VaziError::invalid(format!(
-                "{name}() is a set-returning function: use it in FROM, e.g. SELECT * FROM {name}(...)"
-            )))
-        }
+        "generate_series" | "unnest" | "graph_traverse" | "vector_search" | "vector_search_ann"
+        | "time_buckets" => Err(VaziError::invalid(format!(
+            "{name}() is a set-returning function: use it in FROM, e.g. SELECT * FROM {name}(...)"
+        ))),
         "round" | "floor" | "ceil" | "ceiling" | "trunc" | "sign" | "sqrt" | "exp" | "ln"
         | "log" | "log10" | "power" | "pow" => {
             let vals: Vec<Value> = args
@@ -3000,6 +3005,41 @@ pub struct TablePlan {
     pub needed: Vec<ColumnDef>,
     pub pruned: Vec<String>,
     pub source: Option<Materialized>,
+    /// Cost-based estimate from ANALYZE statistics, when present.
+    /// `index` is already dropped when the estimate prefers seq scan.
+    pub estimate: Option<crate::optimizer::ScanEstimate>,
+    /// Pre-shared (qualifier, column) labels parallel to `needed`,
+    /// so `materialize` does not allocate strings per row.
+    pub col_labels: Vec<(Arc<str>, Arc<str>)>,
+}
+
+/// Shared labels for `materialize`, parallel to `needed`.
+pub fn col_labels(alias: &str, needed: &[ColumnDef]) -> Vec<(Arc<str>, Arc<str>)> {
+    let qualifier: Arc<str> = Arc::from(alias);
+    needed
+        .iter()
+        .map(|col| (qualifier.clone(), Arc::from(col.name.as_str())))
+        .collect()
+}
+
+impl TablePlan {
+    /// Plan over all active columns with no index/pushdown (write
+    /// paths, CHECK/RETURNING evaluation).
+    pub fn simple(table: TableDef, alias: String) -> TablePlan {
+        let needed: Vec<ColumnDef> = table.active_columns().into_iter().cloned().collect();
+        let labels = col_labels(&alias, &needed);
+        TablePlan {
+            table,
+            alias,
+            index: None,
+            pushed: Vec::new(),
+            needed,
+            pruned: Vec::new(),
+            source: None,
+            estimate: None,
+            col_labels: labels,
+        }
+    }
 }
 
 fn conjuncts(expr: &Expr, out: &mut Vec<Expr>) {
@@ -3071,7 +3111,10 @@ fn materialize_from_function(
     // planning; reaching here means EXPLAIN (or another plan-only
     // path), where the correct output columns with zero rows is the
     // honest plan-time answer.
-    if matches!(r.name.as_str(), "graph_traverse" | "vector_search") {
+    if matches!(
+        r.name.as_str(),
+        "graph_traverse" | "vector_search" | "vector_search_ann"
+    ) {
         if let Some(columns) = crate::advanced::srf_columns(catalog, r) {
             let columns = if r.column_aliases.is_empty() {
                 columns
@@ -3091,6 +3134,8 @@ fn materialize_from_function(
                 rows: Vec::new(),
                 label: if r.name == "graph_traverse" {
                     "Graph Traverse".into()
+                } else if r.name == "vector_search_ann" {
+                    "Vector ANN Search".into()
                 } else {
                     "Vector Exact Search".into()
                 },
@@ -3258,7 +3303,7 @@ fn materialize_from_function(
         }
         other => {
             return Err(VaziError::invalid(format!(
-                "function {other}() cannot be used in FROM (supported: generate_series, unnest, graph_traverse, vector_search, time_buckets)"
+                "function {other}() cannot be used in FROM (supported: generate_series, unnest, graph_traverse, vector_search, vector_search_ann, time_buckets)"
             )))
         }
     };
@@ -3601,8 +3646,11 @@ pub fn build_plans_with_sources(
             .cloned()
             .collect();
 
-        // Index selection: best scoring usable conjunct.
-        let mut best: Option<(i32, CatIndex, IndexBounds, String)> = None;
+        // Index selection: best scoring usable conjunct. The
+        // cost-based check below may still drop the winner for a
+        // sequential scan when ANALYZE statistics say the index
+        // predicate matches almost the whole table.
+        let mut best: Option<(i32, CatIndex, IndexBounds, String, vazi_core::FieldId)> = None;
         for conj in &pushed {
             if let Expr::Binary { op, left, right } = conj {
                 // Normalise to (column, op, const).
@@ -3726,14 +3774,82 @@ pub fn build_plans_with_sources(
                         ),
                         _ => continue,
                     };
-                    if best.as_ref().map(|(s, _, _, _)| score > *s).unwrap_or(true) {
-                        best = Some((score, idx.clone(), bounds, desc));
+                    if best
+                        .as_ref()
+                        .map(|(s, _, _, _, _)| score > *s)
+                        .unwrap_or(true)
+                    {
+                        best = Some((score, idx.clone(), bounds, desc, col.field_id));
                     }
                 }
             }
         }
-        // Combine a second range bound on the same column when present.
-        let index = best.map(|(_, idx, bounds, desc)| (idx, bounds, desc));
+        // Combine a second range bound on the same column when
+        // present (`id > 1000 AND id <= 2000` must not scan every
+        // row above 1000; pushed predicates still re-check exactly).
+        let mut index = best.map(|(_, idx, mut bounds, mut desc, field)| {
+            if let IndexBounds::Range { lo, hi } = &mut bounds {
+                for conj in &pushed {
+                    if let Expr::Binary { op, left, right } = conj {
+                        let (col_expr, const_expr, flipped) = match (&**left, &**right) {
+                            (Expr::Column { .. }, _) => (left, right, false),
+                            (_, Expr::Column { .. }) => (right, left, true),
+                            _ => continue,
+                        };
+                        let (qualifier, col_name) = match &**col_expr {
+                            Expr::Column { qualifier, name } => (qualifier, name),
+                            _ => unreachable!(),
+                        };
+                        let (_, col) = match resolve_ref(qualifier.as_deref(), col_name, &tables) {
+                            Some(x) => x,
+                            None => continue,
+                        };
+                        if col.field_id != field {
+                            continue;
+                        }
+                        let raw = match const_value(const_expr, params) {
+                            Some(v) if v != Value::Null => v,
+                            _ => continue,
+                        };
+                        let bound = match crate::value::coerce(raw, &col) {
+                            Ok(v) => v,
+                            Err(_) => continue,
+                        };
+                        let op = if flipped {
+                            match op {
+                                BinaryOp::Lt => BinaryOp::Gt,
+                                BinaryOp::Le => BinaryOp::Ge,
+                                BinaryOp::Gt => BinaryOp::Lt,
+                                BinaryOp::Ge => BinaryOp::Le,
+                                other => *other,
+                            }
+                        } else {
+                            *op
+                        };
+                        match op {
+                            BinaryOp::Lt | BinaryOp::Le if hi.is_none() => {
+                                desc.push_str(&format!(
+                                    " AND {} <= {}",
+                                    col.name,
+                                    format_value(&bound)
+                                ));
+                                *hi = Some(vec![bound]);
+                            }
+                            BinaryOp::Gt | BinaryOp::Ge if lo.is_none() => {
+                                desc.push_str(&format!(
+                                    " AND {} >= {}",
+                                    col.name,
+                                    format_value(&bound)
+                                ));
+                                *lo = Some(vec![bound]);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            (idx, bounds, desc)
+        });
 
         let active = table.active_columns();
         let need_all = star_all
@@ -3772,6 +3888,23 @@ pub fn build_plans_with_sources(
             .filter(|c| !needed.iter().any(|n| n.field_id == c.field_id))
             .map(|c| c.name.clone())
             .collect();
+        // Cost-based access-path choice (only with ANALYZE stats;
+        // materialised sources have no index to price).
+        let estimate = if plan_sources[plan_idx].is_none() {
+            let est =
+                crate::optimizer::estimate_scan(catalog, table, &pushed, params, index.is_some());
+            if est.prefer_seq {
+                index = None;
+            }
+            if est.table_rows.is_some() {
+                Some(est)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let labels = col_labels(alias, &needed);
         plans.push(TablePlan {
             table: table.clone(),
             alias: alias.clone(),
@@ -3780,6 +3913,8 @@ pub fn build_plans_with_sources(
             needed,
             pruned,
             source: plan_sources[plan_idx].clone(),
+            estimate,
+            col_labels: labels,
         });
     }
     Ok(plans)
@@ -3787,13 +3922,14 @@ pub fn build_plans_with_sources(
 
 /// Row context for evaluating expressions against a stored record.
 pub fn row_ctx(table: &vazi_catalog::TableDef, record: &Record) -> CtxRow {
+    let qualifier: Arc<str> = Arc::from(table.name.as_str());
     CtxRow {
         cols: table
             .active_columns()
             .iter()
             .map(|col| ColVal {
-                qualifier: table.name.clone(),
-                name: col.name.clone(),
+                qualifier: qualifier.clone(),
+                name: Arc::from(col.name.as_str()),
                 value: record.get(col.field_id).cloned().unwrap_or(Value::Null),
             })
             .collect(),
@@ -3804,9 +3940,10 @@ pub fn materialize(plan: &TablePlan, record: &Record) -> CtxRow {
     let cols = plan
         .needed
         .iter()
-        .map(|col| ColVal {
-            qualifier: plan.alias.clone(),
-            name: col.name.clone(),
+        .zip(plan.col_labels.iter())
+        .map(|(col, (qualifier, name))| ColVal {
+            qualifier: qualifier.clone(),
+            name: name.clone(),
             value: record
                 .get(col.field_id)
                 .cloned()
@@ -3815,6 +3952,21 @@ pub fn materialize(plan: &TablePlan, record: &Record) -> CtxRow {
         })
         .collect();
     CtxRow { cols }
+}
+
+/// Null-extended row for outer joins, reusing the plan's labels.
+fn null_row(plan: &TablePlan) -> CtxRow {
+    CtxRow {
+        cols: plan
+            .col_labels
+            .iter()
+            .map(|(qualifier, name)| ColVal {
+                qualifier: qualifier.clone(),
+                name: name.clone(),
+                value: Value::Null,
+            })
+            .collect(),
+    }
 }
 
 /// Parallel pushed-predicate filtering for large scans. Returns
@@ -3854,6 +4006,57 @@ fn parallel_filter_pushed(
         }
     }
     Some(Ok(out))
+}
+
+/// Apply pushed predicates to one record. The effective catalog is
+/// resolved once by the caller (only when a predicate actually
+/// contains a subquery) instead of being cloned per row.
+#[allow(clippy::too_many_arguments)]
+fn pushed_keep(
+    db: &VaziDb,
+    txn: TxnId,
+    catalog: Option<&Catalog>,
+    plan: &TablePlan,
+    record: &Record,
+    params: &[Value],
+    pinned_revision: Option<RevisionId>,
+) -> Result<bool> {
+    if plan.pushed.is_empty() {
+        return Ok(true);
+    }
+    let ctx = materialize(plan, record);
+    for pred in &plan.pushed {
+        let value = match catalog {
+            Some(catalog) => eval_resolved(
+                db,
+                txn,
+                catalog,
+                pred,
+                Some(&ctx),
+                None,
+                params,
+                pinned_revision,
+                &Sources::new(),
+            )?,
+            None => eval(pred, Some(&ctx), None, params)?,
+        };
+        if truthy(&value)? != Some(true) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn pushed_catalog(
+    db: &VaziDb,
+    plan: &TablePlan,
+    pinned_revision: Option<RevisionId>,
+) -> Option<Catalog> {
+    if plan.pushed.iter().any(expr_has_subquery) {
+        Some(db.effective_catalog(pinned_revision))
+    } else {
+        None
+    }
 }
 
 /// Scan one planned table: index scan when usable for this snapshot,
@@ -3913,36 +4116,23 @@ pub fn scan_plan(
             stat.returned = out.len();
             return Ok((out, stat));
         }
+        let catalog = pushed_catalog(db, plan, pinned_revision);
         let mut out = Vec::new();
         for (i, row) in source.rows.iter().enumerate() {
             let mut record = Record::new();
             for (col, value) in plan.table.columns.iter().zip(row.iter()) {
                 record.fields.insert(col.field_id, value.clone());
             }
-            if !plan.pushed.is_empty() {
-                let ctx = materialize(plan, &record);
-                let catalog = db.effective_catalog(pinned_revision);
-                let mut keep = true;
-                for pred in &plan.pushed {
-                    let resolved = resolve_subqueries(
-                        db,
-                        txn,
-                        &catalog,
-                        pred,
-                        Some(&ctx),
-                        params,
-                        pinned_revision,
-                        &Sources::new(),
-                        0,
-                    )?;
-                    if truthy(&eval(&resolved, Some(&ctx), None, params)?)? != Some(true) {
-                        keep = false;
-                        break;
-                    }
-                }
-                if !keep {
-                    continue;
-                }
+            if !pushed_keep(
+                db,
+                txn,
+                catalog.as_ref(),
+                plan,
+                &record,
+                params,
+                pinned_revision,
+            )? {
+                continue;
             }
             out.push((i as u64 + 1, record));
         }
@@ -3972,7 +4162,7 @@ pub fn scan_plan(
         pushed: plan.pushed.iter().map(expr_string).collect(),
         pruned: plan.pruned.clone(),
     };
-    let mut rows_map: BTreeMap<u64, Record> = BTreeMap::new();
+    let mut rows_vec: Vec<(u64, Record)>;
     // The B+Tree reflects latest committed state; it can only serve a
     // snapshot that is still current. Older snapshots fall back to a
     // sequential MVCC scan (correctness over speed, shown in EXPLAIN).
@@ -3998,20 +4188,27 @@ pub fn scan_plan(
             "Index Scan using {} on {} ({desc})",
             idx.name, plan.table.name
         );
-        for (row_id, record) in rows {
-            rows_map.insert(row_id, record);
-        }
+        // Index order is key order; result order without ORDER BY
+        // has always been row-id order, so sort (cheaper than
+        // re-inserting every row into a BTreeMap).
+        rows_vec = rows;
+        rows_vec.sort_by_key(|(row_id, _)| *row_id);
         // Union own uncommitted writes (not in the tree yet).
-        for (row_id, record) in engine.own_writes(txn, plan.table.id)? {
-            stat.examined += 1;
-            match record {
-                Some(r) => {
-                    rows_map.insert(row_id, r);
-                }
-                None => {
-                    rows_map.remove(&row_id);
+        let own = engine.own_writes(txn, plan.table.id)?;
+        if !own.is_empty() {
+            stat.examined += own.len();
+            let mut rows_map: BTreeMap<u64, Record> = rows_vec.into_iter().collect();
+            for (row_id, record) in own {
+                match record {
+                    Some(r) => {
+                        rows_map.insert(row_id, r);
+                    }
+                    None => {
+                        rows_map.remove(&row_id);
+                    }
                 }
             }
+            rows_vec = rows_map.into_iter().collect();
         }
     } else {
         if let Some((idx, _, _)) = &plan.index {
@@ -4036,18 +4233,17 @@ pub fn scan_plan(
             parallel_cfg.min_rows,
         )?;
         stat.examined = rows.len();
-        for (row_id, record) in rows {
-            rows_map.insert(row_id, record);
-        }
+        // Engine scan already returns row-id order.
+        rows_vec = rows;
     }
     // Phase 6 projection: canonical stored form -> pinned revision form.
     if needs_projection {
         let (session, canon) = (session_revision.unwrap(), canonical.unwrap());
         let cfg = crate::parallel::current();
-        if cfg.enabled() && rows_map.len() >= cfg.min_rows {
+        if cfg.enabled() && rows_vec.len() >= cfg.min_rows {
             // Parallel revision projection; order and first error
-            // match the serial loop (BTreeMap iteration order).
-            let items: Vec<(u64, Record)> = rows_map.into_iter().collect();
+            // match the serial loop (row-id order).
+            let items: Vec<(u64, Record)> = std::mem::take(&mut rows_vec);
             let results = crate::parallel::parallel_map(
                 items,
                 cfg.effective_workers(),
@@ -4063,28 +4259,22 @@ pub fn scan_plan(
                     .map(|projected| (row_id, projected))
                 },
             );
-            let mut projected = BTreeMap::new();
+            let mut projected = Vec::with_capacity(results.len());
             for result in results {
-                let (row_id, record) = result?;
-                projected.insert(row_id, record);
+                projected.push(result?);
             }
-            rows_map = projected;
+            rows_vec = projected;
         } else {
-            let mut projected = BTreeMap::new();
-            for (row_id, record) in rows_map {
-                projected.insert(
-                    row_id,
-                    crate::compat::project_row(
-                        &compat,
-                        plan.table.id,
-                        &record,
-                        canon,
-                        session,
-                        crate::compat::ProjectionMode::Read,
-                    )?,
-                );
+            for (_, record) in rows_vec.iter_mut() {
+                *record = crate::compat::project_row(
+                    &compat,
+                    plan.table.id,
+                    record,
+                    canon,
+                    session,
+                    crate::compat::ProjectionMode::Read,
+                )?;
             }
-            rows_map = projected;
         }
         stat.access = format!(
             "{} + revision projection rev {} -> rev {}",
@@ -4094,42 +4284,28 @@ pub fn scan_plan(
     // Apply pushed predicates (parallel for large pure scans).
     let cfg = crate::parallel::current();
     if cfg.enabled()
-        && rows_map.len() >= cfg.min_rows
+        && rows_vec.len() >= cfg.min_rows
         && !plan.pushed.is_empty()
         && plan.pushed.iter().all(crate::parallel::expr_is_pure)
     {
-        let items: Vec<(u64, Record)> = rows_map.into_iter().collect();
-        let out = parallel_filter_pushed(plan, items, params)
+        let out = parallel_filter_pushed(plan, rows_vec, params)
             .expect("parallel filter preconditions checked above")?;
         stat.returned = out.len();
         return Ok((out, stat));
     }
+    let catalog = pushed_catalog(db, plan, pinned_revision);
     let mut out = Vec::new();
-    for (row_id, record) in rows_map {
-        if !plan.pushed.is_empty() {
-            let ctx = materialize(plan, &record);
-            let catalog = db.effective_catalog(pinned_revision);
-            let mut keep = true;
-            for pred in &plan.pushed {
-                let resolved = resolve_subqueries(
-                    db,
-                    txn,
-                    &catalog,
-                    pred,
-                    Some(&ctx),
-                    params,
-                    pinned_revision,
-                    &Sources::new(),
-                    0,
-                )?;
-                if truthy(&eval(&resolved, Some(&ctx), None, params)?)? != Some(true) {
-                    keep = false;
-                    break;
-                }
-            }
-            if !keep {
-                continue;
-            }
+    for (row_id, record) in rows_vec {
+        if !pushed_keep(
+            db,
+            txn,
+            catalog.as_ref(),
+            plan,
+            &record,
+            params,
+            pinned_revision,
+        )? {
+            continue;
         }
         out.push((row_id, record));
     }
@@ -4307,6 +4483,12 @@ pub fn eval_resolved(
     pinned_revision: Option<RevisionId>,
     sources: &Sources,
 ) -> Result<Value> {
+    // Hot path: no subquery anywhere in the expression means no
+    // resolution work and, importantly, no per-row clone of the
+    // whole expression tree.
+    if !expr_has_subquery(expr) {
+        return eval(expr, row, group, params);
+    }
     let resolved = resolve_subqueries(
         db,
         txn,
@@ -6228,8 +6410,8 @@ pub fn execute_select_env(
                     .iter()
                     .zip(row.iter())
                     .map(|(name, value)| ColVal {
-                        qualifier: String::new(),
-                        name: name.clone(),
+                        qualifier: Arc::from(""),
+                        name: Arc::from(name.as_str()),
                         value: value.clone(),
                     })
                     .collect(),
@@ -6382,6 +6564,40 @@ fn dedup_columns(columns: &[String]) -> Vec<String> {
     out
 }
 
+/// Cost-based join order for the two-table INNER JOIN case: scan
+/// the smaller estimated input first. Only with ANALYZE statistics
+/// (or materialised sources) for both sides, never for NATURAL or
+/// outer joins, and never when `SELECT *` would change column
+/// order. Multi-table join order is left as written (hash build
+/// side selection still applies per join); see docs/QUERY_ENGINE.md.
+pub(crate) fn should_swap_join(select: &SelectStmt, plans: &[TablePlan]) -> bool {
+    if plans.len() != 2 || select.joins.len() != 1 {
+        return false;
+    }
+    let join = &select.joins[0];
+    if join.kind != JoinKind::Inner || join.natural || select.locking.is_some() {
+        return false;
+    }
+    if select
+        .projections
+        .iter()
+        .any(|p| matches!(p, Projection::Star(_)))
+    {
+        return false;
+    }
+    let est = |plan: &TablePlan| -> Option<f64> {
+        if let Some(est) = &plan.estimate {
+            Some(est.est_rows)
+        } else {
+            plan.source.as_ref().map(|src| src.rows.len() as f64)
+        }
+    };
+    match (est(&plans[0]), est(&plans[1])) {
+        (Some(left), Some(right)) => right < left,
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_select_core(
     db: &VaziDb,
@@ -6465,7 +6681,10 @@ fn execute_select_core_inner(
     // access and apply RLS to the tables they scan).
     for r in &refs {
         if r.func_args.is_some()
-            && matches!(r.name.as_str(), "graph_traverse" | "vector_search")
+            && matches!(
+                r.name.as_str(),
+                "graph_traverse" | "vector_search" | "vector_search_ann"
+            )
             && !sources.keys().any(|k| k.eq_ignore_ascii_case(&r.name))
         {
             if let Some(materialized) =
@@ -6475,8 +6694,11 @@ fn execute_select_core_inner(
             }
         }
     }
-    let plans = build_plans_with_sources(catalog, select, params, &sources)?;
+    let mut plans = build_plans_with_sources(catalog, select, params, &sources)?;
     let mut stats = ExecStats::default();
+    if should_swap_join(select, &plans) {
+        plans.swap(0, 1);
+    }
 
     // Base scan + joins.
     let (base_rows, stat) = scan_plan(db, txn, &plans[0], params, pinned_revision)?;
@@ -6516,6 +6738,20 @@ fn execute_select_core_inner(
             )
         });
     }
+    // Vectorized columnar-chunk aggregate path (single table,
+    // when the parallel executor above did not take the query;
+    // narrow shape, exact row-path semantics; see crate::vectorized).
+    if select.joins.is_empty() {
+        if let Some(outcome) = crate::vectorized::try_execute(select, &plans[0], &base_rows, params)
+        {
+            let (projected, columns, groups, vec_stats) = outcome?;
+            stats.groups = groups;
+            stats.vectorized = Some(vec_stats);
+            let result = finish_projected(select, projected, columns, params, &mut stats)?;
+            return Ok((result, stats));
+        }
+    }
+
     let mut rows: Vec<CtxRow> = base_rows
         .iter()
         .map(|(_, rec)| materialize(&plans[0], rec))
@@ -6628,27 +6864,11 @@ fn execute_select_core_inner(
             }
         }
 
-        let null_right = CtxRow {
-            cols: plan
-                .needed
-                .iter()
-                .map(|col| ColVal {
-                    qualifier: plan.alias.clone(),
-                    name: col.name.clone(),
-                    value: Value::Null,
-                })
-                .collect(),
-        };
+        let null_right = null_row(plan);
         let null_left = CtxRow {
             cols: plans[..=join_idx]
                 .iter()
-                .flat_map(|plan| {
-                    plan.needed.iter().map(|col| ColVal {
-                        qualifier: plan.alias.clone(),
-                        name: col.name.clone(),
-                        value: Value::Null,
-                    })
-                })
+                .flat_map(|plan| null_row(plan).cols)
                 .collect(),
         };
         let mut joined = Vec::new();
@@ -6656,68 +6876,130 @@ fn execute_select_core_inner(
         if let Some((left_key, right_key)) =
             hash_pair.filter(|_| matches!(join.kind, JoinKind::Inner | JoinKind::Left))
         {
-            stats.join_methods.push(format!(
-                "Hash Join ({:?}) on {}",
-                join.kind,
-                expr_string(&join.on)
-            ));
-            let mut hash: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
-            for (i, r) in right_ctx.iter().enumerate() {
-                let k = eval_resolved(
-                    db,
-                    txn,
-                    catalog,
-                    &right_key,
-                    Some(r),
-                    None,
-                    params,
-                    pinned_revision,
-                    &sources,
-                )?;
-                if k != Value::Null {
-                    hash.entry(canonical_key(&k)).or_default().push(i);
-                }
-            }
-            for l in &rows {
-                let k = eval_resolved(
-                    db,
-                    txn,
-                    catalog,
+            // Parallel partitioned hash join for large pure inputs,
+            // and build-side selection by actual cardinality for
+            // inner joins (build the much smaller left input, probe
+            // right, restore serial order by index tags). Plain
+            // column keys only for the swap, so error precedence is
+            // unchanged. Anything else keeps the serial hash join
+            // below (subqueries/volatile functions included).
+            let parallel_cfg = crate::parallel::current();
+            let pure = crate::parallel::expr_is_pure(&left_key)
+                && crate::parallel::expr_is_pure(&right_key)
+                && crate::parallel::expr_is_pure(&join.on);
+            let plain_keys =
+                matches!(left_key, Expr::Column { .. }) && matches!(right_key, Expr::Column { .. });
+            let build_left = pure
+                && plain_keys
+                && join.kind == JoinKind::Inner
+                && rows.len() >= 64
+                && right_ctx.len() >= rows.len().saturating_mul(4);
+            let parallel_join = pure
+                && parallel_cfg.enabled()
+                && rows.len() + right_ctx.len() >= parallel_cfg.min_rows;
+            if pure {
+                // Pure expressions take the fast hash-join path even
+                // serially (plain eval, no subquery resolution);
+                // workers=1 keeps it single-threaded. Non-pure
+                // expressions keep the serial resolving path below.
+                let workers = if parallel_join {
+                    parallel_cfg.effective_workers()
+                } else {
+                    1
+                };
+                stats.join_methods.push(format!(
+                    "Hash Join ({:?}) on {} [build={} probe_rows={} build_rows={} workers={}]",
+                    join.kind,
+                    expr_string(&join.on),
+                    if build_left { "left" } else { "right" },
+                    if build_left {
+                        right_ctx.len()
+                    } else {
+                        rows.len()
+                    },
+                    if build_left {
+                        rows.len()
+                    } else {
+                        right_ctx.len()
+                    },
+                    workers
+                ));
+                joined = crate::parallel::hash_join(
+                    &rows,
+                    &right_ctx,
                     &left_key,
-                    Some(l),
-                    None,
+                    &right_key,
+                    &join.on,
+                    join.kind == JoinKind::Left,
+                    &null_right,
                     params,
-                    pinned_revision,
-                    &sources,
+                    workers,
+                    build_left,
                 )?;
-                let mut matched = false;
-                if k != Value::Null {
-                    if let Some(idxs) = hash.get(&canonical_key(&k)) {
-                        for &i in idxs {
-                            let mut combined = l.clone();
-                            combined.cols.extend(right_ctx[i].cols.clone());
-                            if truthy(&eval_resolved(
-                                db,
-                                txn,
-                                catalog,
-                                &join.on,
-                                Some(&combined),
-                                None,
-                                params,
-                                pinned_revision,
-                                &sources,
-                            )?)? == Some(true)
-                            {
-                                matched = true;
-                                joined.push(combined);
+            } else {
+                stats.join_methods.push(format!(
+                    "Hash Join ({:?}) on {}",
+                    join.kind,
+                    expr_string(&join.on)
+                ));
+                let mut hash: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+                for (i, r) in right_ctx.iter().enumerate() {
+                    let k = eval_resolved(
+                        db,
+                        txn,
+                        catalog,
+                        &right_key,
+                        Some(r),
+                        None,
+                        params,
+                        pinned_revision,
+                        &sources,
+                    )?;
+                    if k != Value::Null {
+                        hash.entry(canonical_key(&k)).or_default().push(i);
+                    }
+                }
+                for l in &rows {
+                    let k = eval_resolved(
+                        db,
+                        txn,
+                        catalog,
+                        &left_key,
+                        Some(l),
+                        None,
+                        params,
+                        pinned_revision,
+                        &sources,
+                    )?;
+                    let mut matched = false;
+                    if k != Value::Null {
+                        if let Some(idxs) = hash.get(&canonical_key(&k)) {
+                            for &i in idxs {
+                                let mut combined = l.clone();
+                                combined.cols.extend(right_ctx[i].cols.clone());
+                                if truthy(&eval_resolved(
+                                    db,
+                                    txn,
+                                    catalog,
+                                    &join.on,
+                                    Some(&combined),
+                                    None,
+                                    params,
+                                    pinned_revision,
+                                    &sources,
+                                )?)? == Some(true)
+                                {
+                                    matched = true;
+                                    joined.push(combined);
+                                }
                             }
                         }
                     }
-                }
-                if !matched && join.kind == JoinKind::Left {
-                    let mut combined = l.clone();
-                    combined.cols.extend(null_right.cols.clone());
-                    joined.push(combined);
+                    if !matched && join.kind == JoinKind::Left {
+                        let mut combined = l.clone();
+                        combined.cols.extend(null_right.cols.clone());
+                        joined.push(combined);
+                    }
                 }
             }
         } else {
@@ -6997,13 +7279,21 @@ fn execute_select_core_inner(
             Some(sets) => sets.clone(),
             None => vec![select.group_by.clone()],
         };
-        for set in &sets {
+        let mut rows = rows;
+        for (set_idx, set) in sets.iter().enumerate() {
+            // Move rows into groups on the last grouping set instead
+            // of cloning every row; earlier sets clone (rare).
+            let set_rows: Vec<CtxRow> = if set_idx + 1 == sets.len() {
+                std::mem::take(&mut rows)
+            } else {
+                rows.clone()
+            };
             if set.is_empty() && select.grouping_sets.is_none() {
                 // Plain aggregate without GROUP BY: one unit even when
                 // the input is empty (COUNT(*) = 0).
                 stats.groups += 1;
-                let rep = rows.first().cloned().unwrap_or_default();
-                units.push((rep, Some(rows.clone())));
+                let rep = set_rows.first().cloned().unwrap_or_default();
+                units.push((rep, Some(set_rows)));
                 continue;
             }
             let mut order: Vec<Vec<u8>> = Vec::new();
@@ -7013,7 +7303,7 @@ fn execute_select_core_inner(
                 order.push(Vec::new());
                 groups.insert(Vec::new(), Vec::new());
             }
-            for row in &rows {
+            for row in set_rows {
                 let mut key = Vec::new();
                 for g in set {
                     let v = eval_resolved(
@@ -7021,7 +7311,7 @@ fn execute_select_core_inner(
                         txn,
                         catalog,
                         g,
-                        Some(row),
+                        Some(&row),
                         None,
                         params,
                         pinned_revision,
@@ -7033,7 +7323,7 @@ fn execute_select_core_inner(
                 if !groups.contains_key(&key) {
                     order.push(key.clone());
                 }
-                groups.entry(key).or_default().push(row.clone());
+                groups.entry(key).or_default().push(row);
             }
             stats.groups += order.len();
             // Columns not referenced by this grouping set read as NULL
@@ -7252,7 +7542,15 @@ pub fn explain_select(catalog: &Catalog, select: &SelectStmt, params: &[Value]) 
             }
         }
     }
-    let plans = build_plans_with_sources(catalog, select, params, &sources)?;
+    let mut plans = build_plans_with_sources(catalog, select, params, &sources)?;
+    let join_swapped = should_swap_join(select, &plans);
+    if join_swapped {
+        plans.swap(0, 1);
+    }
+    // Vectorized aggregate path takes precedence at execution.
+    let vectorized_planned = select.joins.is_empty()
+        && plans.len() == 1
+        && crate::vectorized::eligible(select, &plans[0], params);
     // Parallel plan: shown when the query is eligible and workers are
     // configured, unless ANALYZE statistics prove the table is below
     // the row threshold (then the serial plan below is the real one).
@@ -7342,6 +7640,33 @@ pub fn explain_select(catalog: &Catalog, select: &SelectStmt, params: &[Value]) 
             expr_string(&join.on)
         ));
     }
+    if plans.len() == 2 && select.joins.len() == 1 {
+        let est = |plan: &TablePlan| {
+            plan.estimate
+                .as_ref()
+                .map(|e| format!("{:.1}", e.est_rows))
+                .unwrap_or_else(|| "?".to_string())
+        };
+        lines.push(format!(
+            "Join order{}: {} (est rows {}) -> {} (est rows {})",
+            if join_swapped {
+                " (cost-based, smaller input first)"
+            } else {
+                ""
+            },
+            plans[0].alias,
+            est(&plans[0]),
+            plans[1].alias,
+            est(&plans[1])
+        ));
+    }
+    if vectorized_planned {
+        lines.push(format!(
+            "Vectorized Aggregate (columnar chunks of {}, serial below {} rows; parallel executor takes precedence at/above parallel_min_rows; row-path fallback otherwise)",
+            crate::vectorized::CHUNK_ROWS,
+            crate::vectorized::current().min_rows
+        ));
+    }
     if parallel_planned {
         lines.push(format!(
             "Gather Merge (deterministic chunk order, workers={})",
@@ -7410,36 +7735,22 @@ pub fn explain_select(catalog: &Catalog, select: &SelectStmt, params: &[Value]) 
             ));
         }
         // Cost estimate from ANALYZE statistics when available.
-        if let Some(stats) = catalog
-            .table_stats
-            .iter()
-            .find(|st| st.table_id == plan.table.id)
-        {
-            let mut est_rows = stats.row_count as f64;
-            for pred in &plan.pushed {
-                if let Expr::Binary {
-                    op: BinaryOp::Eq,
-                    left,
-                    ..
-                } = pred
-                {
-                    if let Expr::Column { name, .. } = &**left {
-                        if let Some(col) = plan.table.column(name) {
-                            if let Some((_, distinct, _)) =
-                                stats.columns.iter().find(|(f, _, _)| *f == col.field_id)
-                            {
-                                if *distinct > 0 {
-                                    est_rows /= *distinct as f64;
-                                }
-                            }
-                        }
-                    }
+        if let Some(est) = &plan.estimate {
+            let cost = match est.index_cost {
+                Some(index_cost) if plan.index.is_some() => {
+                    format!("cost seq={:.1} index={:.1}", est.seq_cost, index_cost)
                 }
-            }
+                Some(index_cost) => format!(
+                    "cost seq={:.1} index={:.1} (index rejected by cost)",
+                    est.seq_cost, index_cost
+                ),
+                None => format!("cost seq={:.1}", est.seq_cost),
+            };
             lines.push(format!(
-                "  Estimated rows: {:.1} (table rows {}, ANALYZE stats)",
-                est_rows.max(if stats.row_count > 0 { 1.0 } else { 0.0 }),
-                stats.row_count
+                "  Estimated rows: {:.1} (table rows {}, ANALYZE stats; {})",
+                est.est_rows,
+                est.table_rows.unwrap_or(0),
+                cost
             ));
         }
     }
