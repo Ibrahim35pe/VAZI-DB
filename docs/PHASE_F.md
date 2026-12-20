@@ -1,5 +1,10 @@
 # Vazi DB — Next wave (Phases F, G, H) + ecosystem/replication
 
+> **Superseded notes (2026-12-20):** Prisma runtime adapter and
+> parallel query, described below as not implemented at Phase F time,
+> were implemented and tested in later waves. See
+> `integrations/typescript/PRISMA.md` and `docs/PARALLEL_QUERY.md`.
+
 Ibrahim: "لس في حاجات كثيره ناقصه كمل" (2026-12-20). This wave closed
 everything else closable on this VM. Additions only; existing behaviour
 preserved; backups + git commits per phase; nothing published/pushed.

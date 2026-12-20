@@ -1,15 +1,301 @@
 //! Length-prefixed binary wire format for peer RPC and the client
-//! protocol (same listener). No authentication or encryption: run
-//! only on a trusted network (see `docs/CONSENSUS_HA.md`).
+//! protocol (same listener).
 //!
-//! Frame: `[len u32 BE][payload]`, payload starts with a tag byte.
-//! All integers are big-endian. Decoders bounds-check every field
-//! and reject oversized frames.
+//! Every RPC and response travels in an [`Envelope`]: sender id,
+//! per-sender boot id + monotonic sequence (replay window on the
+//! receiver), a random nonce echoed by the response, and the encoded
+//! RPC/response body. When a shared secret is configured the body is
+//! sealed with ChaCha20-Poly1305 AEAD (via `vazi-crypto`, key derived
+//! from the secret with Argon2id): unauthenticated, wrong-key or
+//! tampered frames fail to open and are rejected before dispatch, and
+//! responses are authenticated the same way (a forged AppendEntries
+//! ack cannot manufacture a majority). Without a secret the envelope
+//! is plaintext and anyone reaching the port can propose writes —
+//! that mode is explicitly insecure and logged as a warning at node
+//! startup. See `docs/CONSENSUS_HA.md`.
+//!
+//! Frame: `[len u32 BE][payload]`. All integers are big-endian.
+//! Decoders bounds-check every field and reject oversized frames.
 
 use crate::{Entry, NodeId};
 use std::io::{Read, Write};
 
-pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Frame cap: 320 MiB, so a replicated write statement carrying a
+/// 128 MiB media value (hex/base64 in SQL text) fits, and a snapshot
+/// up to ~320 MiB fits in one InstallSnapshot frame. A frame is
+/// materialised in RAM on every peer.
+pub const MAX_FRAME_BYTES: usize = 320 * 1024 * 1024;
+
+/// Sender id used by standalone clients (not a cluster member).
+pub const CLIENT_SENDER_ID: NodeId = 0;
+
+/// Shared-secret wire authentication key. Derived from the operator
+/// secret with Argon2id (fixed application salt: every node and
+/// client must derive the identical key from the identical secret),
+/// or supplied as raw key bytes by an embedder/KMS. Never logged;
+/// `Debug` is redacted.
+#[derive(Clone)]
+pub struct AuthKey(vazi_crypto::AeadKey);
+
+impl std::fmt::Debug for AuthKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AuthKey(<redacted>)")
+    }
+}
+
+const AUTH_KDF_SALT: &[u8] = b"vazi-consensus-wire-v1";
+
+impl AuthKey {
+    /// Derive the wire key from a shared secret (minimum 16
+    /// characters; use a long random secret in production).
+    pub fn from_secret(secret: &str) -> Result<Self, String> {
+        if secret.chars().count() < 16 {
+            return Err("consensus shared secret must be at least 16 characters".to_string());
+        }
+        let key =
+            vazi_crypto::derive_key(secret, AUTH_KDF_SALT, vazi_crypto::Argon2Params::default())
+                .map_err(|e| e.message.clone())?;
+        Ok(AuthKey(key))
+    }
+
+    /// Raw 32-byte key (embedders that manage key material
+    /// themselves, e.g. from a KMS).
+    pub fn from_key_bytes(bytes: [u8; 32]) -> Self {
+        AuthKey(vazi_crypto::AeadKey(bytes))
+    }
+
+    fn seal(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        vazi_crypto::seal(&self.0, aad, plaintext).map_err(|e| e.message.clone())
+    }
+
+    fn open(&self, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, String> {
+        vazi_crypto::open(&self.0, aad, sealed).map_err(|_| "authentication failed".to_string())
+    }
+}
+
+/// One authenticated (or explicitly plaintext) RPC/response frame
+/// body. `seq` is monotonic per `(sender_id, boot_id)`; receivers
+/// keep a sliding replay window per sender boot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Envelope {
+    pub sender_id: NodeId,
+    pub boot_id: u64,
+    pub seq: u64,
+    pub nonce: [u8; 16],
+    pub sealed: bool,
+    /// Encoded RPC/response, AEAD-sealed when `sealed` is true.
+    pub body: Vec<u8>,
+}
+
+impl Envelope {
+    fn aad(&self) -> Vec<u8> {
+        let mut aad = Vec::with_capacity(41);
+        aad.push(1u8); // envelope version
+        aad.extend_from_slice(&self.sender_id.to_be_bytes());
+        aad.extend_from_slice(&self.boot_id.to_be_bytes());
+        aad.extend_from_slice(&self.seq.to_be_bytes());
+        aad.extend_from_slice(&self.nonce);
+        aad.push(if self.sealed { 1 } else { 0 });
+        aad
+    }
+
+    /// Build a request envelope for `rpc`. Returns the envelope and
+    /// the nonce the response must echo.
+    pub fn request(
+        auth: Option<&AuthKey>,
+        sender_id: NodeId,
+        boot_id: u64,
+        seq: u64,
+        rpc: &Rpc,
+    ) -> Result<Self, String> {
+        let nonce_bytes = vazi_crypto::random_bytes(16).map_err(|e| e.message.clone())?;
+        let mut nonce = [0u8; 16];
+        nonce.copy_from_slice(&nonce_bytes);
+        let mut env = Envelope {
+            sender_id,
+            boot_id,
+            seq,
+            nonce,
+            sealed: auth.is_some(),
+            body: Vec::new(),
+        };
+        let plaintext = encode_rpc(rpc);
+        env.body = match auth {
+            Some(key) => key.seal(&env.aad(), &plaintext)?,
+            None => plaintext,
+        };
+        Ok(env)
+    }
+
+    /// Build the response envelope answering `request`: same nonce
+    /// (echoed inside the sealed body as well as the header), seq
+    /// echoed from the request.
+    pub fn response(
+        auth: Option<&AuthKey>,
+        sender_id: NodeId,
+        boot_id: u64,
+        request: &Envelope,
+        resp: &RpcResponse,
+    ) -> Result<Self, String> {
+        let mut env = Envelope {
+            sender_id,
+            boot_id,
+            seq: request.seq,
+            nonce: request.nonce,
+            sealed: auth.is_some(),
+            body: Vec::new(),
+        };
+        let mut plaintext = Vec::with_capacity(16 + 64);
+        plaintext.extend_from_slice(&request.nonce);
+        plaintext.extend_from_slice(&encode_response(resp));
+        env.body = match auth {
+            Some(key) => key.seal(&env.aad(), &plaintext)?,
+            None => plaintext,
+        };
+        Ok(env)
+    }
+
+    /// Verify and decode a request envelope. Fails closed: a sealed
+    /// envelope with no key configured, a plaintext envelope when a
+    /// key is configured, a wrong key and any tampering are all
+    /// rejected.
+    pub fn open_request(&self, auth: Option<&AuthKey>) -> Result<Rpc, String> {
+        let plaintext = self.open_body(auth)?;
+        decode_rpc(&plaintext)
+    }
+
+    /// Verify and decode a response envelope answering `request`:
+    /// nonce must echo the request nonce inside the authenticated
+    /// body, so a replayed response to a different request is
+    /// rejected.
+    pub fn open_response(
+        &self,
+        auth: Option<&AuthKey>,
+        request: &Envelope,
+    ) -> Result<RpcResponse, String> {
+        if self.nonce != request.nonce || self.seq != request.seq {
+            return Err("response does not match request nonce/sequence".to_string());
+        }
+        let plaintext = self.open_body(auth)?;
+        if plaintext.len() < 16 || plaintext[..16] != request.nonce {
+            return Err("response nonce echo mismatch".to_string());
+        }
+        decode_response(&plaintext[16..])
+    }
+
+    fn open_body(&self, auth: Option<&AuthKey>) -> Result<Vec<u8>, String> {
+        match (auth, self.sealed) {
+            (Some(key), true) => key.open(&self.aad(), &self.body),
+            (Some(_), false) => {
+                Err("authentication failed: plaintext frame, shared secret required".to_string())
+            }
+            (None, true) => Err(
+                "authentication failed: sealed frame but no shared secret configured".to_string(),
+            ),
+            (None, false) => Ok(self.body.clone()),
+        }
+    }
+}
+
+pub fn encode_envelope(env: &Envelope) -> Vec<u8> {
+    let mut w = Writer(Vec::new());
+    w.u8(1);
+    w.u64(env.sender_id);
+    w.u64(env.boot_id);
+    w.u64(env.seq);
+    w.0.extend_from_slice(&env.nonce);
+    w.bool(env.sealed);
+    w.bytes(&env.body);
+    w.0
+}
+
+pub fn decode_envelope(data: &[u8]) -> Result<Envelope, String> {
+    let mut r = Reader { data, pos: 0 };
+    let version = r.u8()?;
+    if version != 1 {
+        return Err(format!("unknown envelope version {version}"));
+    }
+    let sender_id = r.u64()?;
+    let boot_id = r.u64()?;
+    let seq = r.u64()?;
+    let nonce: [u8; 16] = r.take(16)?.try_into().unwrap();
+    let sealed = r.bool()?;
+    let body = r.bytes()?;
+    r.done()?;
+    Ok(Envelope {
+        sender_id,
+        boot_id,
+        seq,
+        nonce,
+        sealed,
+        body,
+    })
+}
+
+/// Sliding-window replay check (IPsec-style) for one
+/// `(sender_id, boot_id)` stream: sequence numbers must not repeat
+/// within a 1024-message window behind the highest seen.
+#[derive(Debug, Clone, Default)]
+pub struct ReplayWindow {
+    max_seq: u64,
+    /// Bit i (0 = max_seq) set when that sequence was seen.
+    bits: [u64; 16],
+    started: bool,
+}
+
+impl ReplayWindow {
+    /// Returns true and records `seq` if it is fresh; false if it is
+    /// a replay or too old to verify.
+    pub fn check_and_record(&mut self, seq: u64) -> bool {
+        if seq == 0 {
+            return false;
+        }
+        if !self.started {
+            self.started = true;
+            self.max_seq = seq;
+            self.bits = [0; 16];
+            self.bits[0] = 1;
+            return true;
+        }
+        if seq > self.max_seq {
+            let shift = seq - self.max_seq;
+            if shift >= 1024 {
+                self.bits = [0; 16];
+            } else {
+                // Shift bitmap up by `shift` bits (bit i tracks
+                // max_seq - i).
+                let word_shift = (shift / 64) as usize;
+                let bit_shift = (shift % 64) as u32;
+                let mut next = [0u64; 16];
+                for i in (0..16).rev() {
+                    let mut v = 0u64;
+                    if i >= word_shift {
+                        v = self.bits[i - word_shift] << bit_shift;
+                        if bit_shift > 0 && i > word_shift {
+                            v |= self.bits[i - word_shift - 1] >> (64 - bit_shift);
+                        }
+                    }
+                    next[i] = v;
+                }
+                self.bits = next;
+            }
+            self.max_seq = seq;
+            self.bits[0] |= 1;
+            return true;
+        }
+        let behind = self.max_seq - seq;
+        if behind >= 1024 {
+            return false;
+        }
+        let word = (behind / 64) as usize;
+        let bit = 1u64 << (behind % 64);
+        if self.bits[word] & bit != 0 {
+            return false;
+        }
+        self.bits[word] |= bit;
+        true
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rpc {
@@ -27,12 +313,32 @@ pub enum Rpc {
         leader_commit: u64,
         entries: Vec<Entry>,
     },
+    /// Leader → lagging follower: install this snapshot (state as of
+    /// `last_included_index`) instead of replaying compacted log
+    /// entries. `data` is the snapshot envelope (header + checksum +
+    /// state-machine payload; see `crate::snapshot`).
+    InstallSnapshot {
+        term: u64,
+        leader_id: NodeId,
+        last_included_index: u64,
+        last_included_term: u64,
+        data: Vec<u8>,
+    },
     ClientWrite {
         command: Vec<u8>,
         forwarded: bool,
     },
     ClientRead {
         command: Vec<u8>,
+        forwarded: bool,
+    },
+    /// Client request to add (`add=true`, with the new node's
+    /// address) or remove one voting member. Forwarded to the leader
+    /// like a write; single-server change, see docs.
+    ClientMembership {
+        add: bool,
+        node_id: NodeId,
+        addr: Option<String>,
         forwarded: bool,
     },
     Status,
@@ -50,8 +356,12 @@ pub enum RpcResponse {
         conflict_index: u64,
         conflict_term: u64,
     },
-    /// Client write/read result: `Ok(bytes)` or `Err(message)`, plus
-    /// the current leader hint when known (for not-leader errors).
+    Snapshot {
+        term: u64,
+        success: bool,
+    },
+    /// Client write/read/membership result: `Ok(bytes)` or
+    /// `Err(message)`, plus the current leader hint when known.
     Client {
         result: Result<Vec<u8>, String>,
         leader_hint: Option<NodeId>,
@@ -166,6 +476,38 @@ pub fn encode_rpc(rpc: &Rpc) -> Vec<u8> {
             w.bytes(command);
         }
         Rpc::Status => w.u8(5),
+        Rpc::InstallSnapshot {
+            term,
+            leader_id,
+            last_included_index,
+            last_included_term,
+            data,
+        } => {
+            w.u8(6);
+            w.u64(*term);
+            w.u64(*leader_id);
+            w.u64(*last_included_index);
+            w.u64(*last_included_term);
+            w.bytes(data);
+        }
+        Rpc::ClientMembership {
+            add,
+            node_id,
+            addr,
+            forwarded,
+        } => {
+            w.u8(7);
+            w.bool(*add);
+            w.u64(*node_id);
+            w.bool(*forwarded);
+            match addr {
+                Some(addr) => {
+                    w.bool(true);
+                    w.bytes(addr.as_bytes());
+                }
+                None => w.bool(false),
+            }
+        }
     }
     w.0
 }
@@ -215,6 +557,32 @@ pub fn decode_rpc(data: &[u8]) -> Result<Rpc, String> {
             command: r.bytes()?,
         },
         5 => Rpc::Status,
+        6 => Rpc::InstallSnapshot {
+            term: r.u64()?,
+            leader_id: r.u64()?,
+            last_included_index: r.u64()?,
+            last_included_term: r.u64()?,
+            data: r.bytes()?,
+        },
+        7 => {
+            let add = r.bool()?;
+            let node_id = r.u64()?;
+            let forwarded = r.bool()?;
+            let addr = if r.bool()? {
+                Some(
+                    String::from_utf8(r.bytes()?)
+                        .map_err(|_| "membership address is not UTF-8".to_string())?,
+                )
+            } else {
+                None
+            };
+            Rpc::ClientMembership {
+                add,
+                node_id,
+                addr,
+                forwarded,
+            }
+        }
         tag => return Err(format!("unknown rpc tag {tag}")),
     };
     r.done()?;
@@ -268,6 +636,11 @@ pub fn encode_response(resp: &RpcResponse) -> Vec<u8> {
             w.u8(4);
             w.bytes(text.as_bytes());
         }
+        RpcResponse::Snapshot { term, success } => {
+            w.u8(5);
+            w.u64(*term);
+            w.bool(*success);
+        }
     }
     w.0
 }
@@ -300,6 +673,10 @@ pub fn decode_response(data: &[u8]) -> Result<RpcResponse, String> {
             }
         }
         4 => RpcResponse::Status(String::from_utf8_lossy(&r.bytes()?).into_owned()),
+        5 => RpcResponse::Snapshot {
+            term: r.u64()?,
+            success: r.bool()?,
+        },
         tag => return Err(format!("unknown response tag {tag}")),
     };
     r.done()?;
@@ -369,6 +746,19 @@ mod tests {
                 forwarded: false,
             },
             Rpc::Status,
+            Rpc::InstallSnapshot {
+                term: 4,
+                leader_id: 1,
+                last_included_index: 42,
+                last_included_term: 3,
+                data: vec![1, 2, 3],
+            },
+            Rpc::ClientMembership {
+                add: true,
+                node_id: 4,
+                addr: Some("127.0.0.1:7704".to_string()),
+                forwarded: false,
+            },
         ];
         for rpc in rpcs {
             assert_eq!(decode_rpc(&encode_rpc(&rpc)).unwrap(), rpc);
@@ -393,11 +783,65 @@ mod tests {
                 leader_hint: None,
             },
             RpcResponse::Status("id=1 role=leader".to_string()),
+            RpcResponse::Snapshot {
+                term: 4,
+                success: true,
+            },
         ];
         for resp in resps {
             assert_eq!(decode_response(&encode_response(&resp)).unwrap(), resp);
         }
         assert!(decode_rpc(&[99]).is_err());
         assert!(decode_rpc(&[1, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn envelope_auth_wrong_key_tamper_and_plaintext_rejected() {
+        let key = AuthKey::from_key_bytes([7u8; 32]);
+        let wrong = AuthKey::from_key_bytes([8u8; 32]);
+        let rpc = Rpc::ClientWrite {
+            command: b"INSERT INTO t VALUES (1)".to_vec(),
+            forwarded: false,
+        };
+        let env = Envelope::request(Some(&key), 0, 99, 1, &rpc).unwrap();
+        let decoded = decode_envelope(&encode_envelope(&env)).unwrap();
+        assert_eq!(decoded.open_request(Some(&key)).unwrap(), rpc);
+        // Wrong key, no key, and tampered body/header all rejected.
+        assert!(decoded.open_request(Some(&wrong)).is_err());
+        assert!(decoded.open_request(None).is_err());
+        let mut tampered = decoded.clone();
+        tampered.body[0] ^= 1;
+        assert!(tampered.open_request(Some(&key)).is_err());
+        let mut tampered_header = decoded.clone();
+        tampered_header.sender_id = 2;
+        assert!(tampered_header.open_request(Some(&key)).is_err());
+        // Plaintext rejected when a key is configured.
+        let plain = Envelope::request(None, 0, 99, 2, &rpc).unwrap();
+        assert!(plain.open_request(Some(&key)).is_err());
+        assert_eq!(plain.open_request(None).unwrap(), rpc);
+        // Response must echo the request nonce; replaying a response
+        // against a different request fails.
+        let resp = RpcResponse::Client {
+            result: Ok(b"ok".to_vec()),
+            leader_hint: Some(1),
+        };
+        let resp_env = Envelope::response(Some(&key), 1, 5, &env, &resp).unwrap();
+        assert_eq!(resp_env.open_response(Some(&key), &env).unwrap(), resp);
+        let other_req = Envelope::request(Some(&key), 0, 99, 3, &rpc).unwrap();
+        assert!(resp_env.open_response(Some(&key), &other_req).is_err());
+        assert!(resp_env.open_response(Some(&wrong), &env).is_err());
+    }
+
+    #[test]
+    fn replay_window_rejects_duplicates_and_old() {
+        let mut w = ReplayWindow::default();
+        assert!(w.check_and_record(10));
+        assert!(w.check_and_record(12));
+        assert!(w.check_and_record(11)); // out of order within window
+        assert!(!w.check_and_record(11)); // replay
+        assert!(!w.check_and_record(10));
+        assert!(w.check_and_record(2000));
+        assert!(!w.check_and_record(12)); // too old
+        assert!(!w.check_and_record(0));
     }
 }

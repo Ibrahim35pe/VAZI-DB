@@ -13,15 +13,20 @@ external Rust crates.
 | `audit.log` | append-only audit events (0600) |
 
 ## Pages
-Fixed 8192 bytes. Header: page id, page type (meta/heap/free), format
-version (1), page LSN, CRC-32 (IEEE) checksum over the page. Heap pages
-are slotted: slot directory + variable-length records, dead-slot reuse.
-A record payload is `record_id u64 LE || encoded record`. Records must
-fit in one page (~8 KiB); larger records are rejected
-(`RecordTooLarge`), never truncated. Overflow pages are future work.
-The meta page stores next record/txn ids and the checkpoint LSN.
+Fixed 8192 bytes. Header: page id, page type (meta/heap/free/overflow/
+index), format version (1), page LSN, CRC-32 (IEEE) checksum over the
+page. Heap pages are slotted: slot directory + variable-length
+records, dead-slot reuse. A record payload is
+`record_id u64 LE || encoded record`. Records larger than one page
+store a 29-byte stub in the heap slot and their encoded bytes in a
+chain of overflow pages (8112 payload bytes each). The write cap is
+256 MiB by default, configurable to a 1 GiB hard cap (media storage,
+docs/MEDIA_STORAGE.md); larger records are rejected
+(`RecordTooLarge`), never truncated. The meta page stores next
+record/txn ids, the checkpoint LSN and the vacuum generation.
 Corruption is detected by checksum on open and aborts with
-`PageCorrupt` (2003) — never silently accepted.
+`PageCorrupt` (2003) — never silently accepted (derived index pages
+are quarantined and rebuilt instead).
 
 ## Records & values
 Versioned binary encoding (encoding version byte first). Records are
@@ -50,9 +55,12 @@ VAZI storage itself, WAL-committed atomically. Schema revision
 fingerprints (FNV-1a) are verified on load.
 
 ## Indexes
-B+Tree (own implementation) in memory, rebuilt from the heap on open;
-index definitions persist in the catalog. On-disk index pages are
-future work.
+B+Tree (own implementation) in memory; index definitions persist in
+the catalog. Index pages also persist on disk (bulk-loaded,
+checksummed, validated on open; corrupt pages are quarantined and
+the index rebuilt from the heap). Index keys larger than ~one page
+are not persisted (index stays in-memory, rebuilt on open) — do not
+index a media column.
 
 ## Backup format (`vazi-backup-v1`)
 Directory: checkpointed `data.vazi`, post-checkpoint `wal.log`,

@@ -6,10 +6,12 @@ Tested against a live server (shared conformance scenario,
 `sdk/conformance/SCENARIO.md`): Rust `sdk/rust`, TypeScript
 `sdk/typescript`, Python `sdk/python`.
 
-Source-complete but **UNTESTED-NO-TOOLCHAIN** (no Go/Java/Kotlin/PHP/
-.NET/Swift/Dart toolchain on the build machine — never compiled or
-run; each README says so): `sdk/go`, `sdk/java`, `sdk/kotlin`,
-`sdk/php`, `sdk/dotnet`, `sdk/swift`, `sdk/dart`. Each mirrors the
+First GitHub CI run (2026-12-20): Go, Java and .NET SDKs compiled
+and passed in CI; Kotlin and JDBC were compile-verified locally
+after fixes (CI rerun pending); PHP, Swift and Dart fixes were
+applied after first-run failures (CI rerun pending — not yet
+green). Local build machine still lacks most of these toolchains,
+so local proof differs per SDK; README status is the summary. Each mirrors the
 tested SDKs' conceptual API over VZP/1: framing + CRC-32, HELLO/AUTH
 with schema-revision pin, typed query params/results (money, decimal,
 uuid, null, …), prepared statements, transactions, ping/heartbeat,
@@ -101,11 +103,11 @@ vazi import execute <db-dir> <file> [--table name] [--format csv|json|sql]
   grammar, snippets, commands shelling to the CLI). **UNTESTED**
   (no VS Code here); JSON validated, `extension.js` passes
   `node --check` only.
-- `Dockerfile` + `docker-compose.yml` — **UNBUILT** (Docker daemon
-  unavailable on the build machine). `.devcontainer/devcontainer.json`
-  likewise untested.
-- `.github/workflows/ci.yml` + `.gitlab-ci.yml` — rust (fmt/clippy/
-  test), TypeScript and Python SDK jobs mirroring the local commands.
-  Not run yet (no remote connected from the build machine). The
-  seven untested SDKs get CI jobs only when their toolchains are
-  added — adding them is also what would let their labels change.
+- `Dockerfile` + `docker-compose.yml` — first CI build failed
+  (missing C toolchain for `ring`); fix applied, successful
+  build/smoke pending CI rerun. No Docker daemon locally.
+  `.devcontainer/devcontainer.json` likewise untested.
+- `.github/workflows/ci.yml` — full matrix: Rust, all ten SDKs,
+  JDBC/ODBC compile checks, Docker build+smoke, release workflow.
+  First run 2026-12-20 on Ibrahim's repo: most jobs green;
+  PHP/Swift/Dart/Docker fixes await rerun (see docs/CI.md).

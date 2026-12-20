@@ -13,6 +13,19 @@
 //!   (the Rust SDK takes a CA/cert PEM path); there is **no** silent
 //!   insecure mode anywhere.
 //! - `tls_require = true`: refuse to start without TLS configured.
+//! - `tls_client_ca` (PEM bundle) + `tls_require_client_cert`:
+//!   mTLS client-certificate authentication (rustls
+//!   `WebPkiClientVerifier`) on every TLS listener (VZP, HTTP/WS,
+//!   PG-wire SSLRequest upgrade — all share this config through
+//!   `ConnStream`). With a client CA configured but
+//!   `tls_require_client_cert = false`, clients may connect with or
+//!   without a certificate; a presented certificate must still
+//!   chain to the CA, and its presence/subject/fingerprint are
+//!   recorded (log + metrics). With `true`, connections without a
+//!   valid client certificate fail the handshake. Client
+//!   certificates authenticate the *connection*; user/token auth
+//!   still applies on top — mTLS does not replace it. There is no
+//!   CRL/OCSP checking (documented limit).
 //!
 //! Client verification modes (Rust SDK): system roots are *not*
 //! bundled; the SDK verifies against an operator-supplied CA bundle
@@ -44,17 +57,55 @@ impl ConnStream {
     pub fn accept_tls(stream: TcpStream, config: Arc<rustls::ServerConfig>) -> Result<Self> {
         let conn = rustls::ServerConnection::new(config)
             .map_err(|e| VaziError::new(ErrorCode::Io, format!("TLS setup failed: {e}")))?;
+        let peer = stream
+            .peer_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| "?".into());
         let mut tls = rustls::StreamOwned::new(conn, stream);
         // Drive the handshake now so failures surface as connection
-        // errors, not mid-protocol surprises.
+        // errors, not mid-protocol surprises. With
+        // tls_require_client_cert, a missing/invalid client
+        // certificate fails here, before any protocol code runs —
+        // on every listener, PG-wire included.
         tls.conn
             .complete_io(&mut tls.sock)
             .map_err(|e| VaziError::new(ErrorCode::Io, format!("TLS handshake failed: {e}")))?;
-        Ok(ConnStream::Tls(Box::new(tls)))
+        let conn = ConnStream::Tls(Box::new(tls));
+        if let Some(info) = conn.client_cert_info() {
+            crate::log(
+                "info",
+                "mtls_client_authenticated",
+                &format!(
+                    "peer={peer} subject_cn={} cert_sha256={}",
+                    info.subject_cn.as_deref().unwrap_or("-"),
+                    info.fingerprint_sha256
+                ),
+            );
+        }
+        Ok(conn)
     }
 
     pub fn is_tls(&self) -> bool {
         matches!(self, ConnStream::Tls(_))
+    }
+
+    /// The verified client certificate presented on this connection
+    /// (mTLS), if any. Plaintext and no-client-cert TLS connections
+    /// return `None`.
+    pub fn client_cert_info(&self) -> Option<ClientCertInfo> {
+        match self {
+            ConnStream::Plain(_) => None,
+            ConnStream::Tls(t) => t
+                .conn
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .map(|der| ClientCertInfo {
+                    subject_cn: cert_subject_cn(der.as_ref()),
+                    fingerprint_sha256: vazi_protocol::crypto::hex(&vazi_protocol::crypto::sha256(
+                        der.as_ref(),
+                    )),
+                }),
+        }
     }
 
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
@@ -117,6 +168,109 @@ impl Write for ConnStream {
     }
 }
 
+/// Identity of a verified mTLS client certificate, for logging and
+/// metrics. `subject_cn` is best-effort (first CN in the subject);
+/// the SHA-256 fingerprint of the leaf DER is the stable identifier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientCertInfo {
+    pub subject_cn: Option<String>,
+    pub fingerprint_sha256: String,
+}
+
+/// Read one DER TLV at `pos`: returns (tag, content range, next pos).
+fn der_tlv(data: &[u8], pos: usize) -> Option<(u8, std::ops::Range<usize>, usize)> {
+    let tag = *data.get(pos)?;
+    let first_len = *data.get(pos + 1)?;
+    let (len, header_len) = if first_len & 0x80 == 0 {
+        (first_len as usize, 2)
+    } else {
+        let n = (first_len & 0x7f) as usize;
+        if n == 0 || n > 4 {
+            return None;
+        }
+        let mut len = 0usize;
+        for i in 0..n {
+            len = (len << 8) | *data.get(pos + 2 + i)? as usize;
+        }
+        (len, 2 + n)
+    };
+    let start = pos + header_len;
+    let end = start.checked_add(len)?;
+    if end > data.len() {
+        return None;
+    }
+    Some((tag, start..end, end))
+}
+
+/// Best-effort subject CommonName from a DER X.509 certificate.
+/// Minimal DER walk (Certificate -> TBSCertificate -> subject
+/// RDNSequence); returns `None` on anything unexpected rather than
+/// failing the connection — the certificate was already verified
+/// by rustls/webpki, this is only for recording who connected.
+pub fn cert_subject_cn(der: &[u8]) -> Option<String> {
+    let (tag, cert, _) = der_tlv(der, 0)?;
+    if tag != 0x30 {
+        return None; // Certificate SEQUENCE
+    }
+    let (tag, tbs, _) = der_tlv(der, cert.start)?;
+    if tag != 0x30 {
+        return None; // TBSCertificate SEQUENCE
+    }
+    let mut pos = tbs.start;
+    // [0] EXPLICIT version, present in v3 certificates.
+    let (tag, _, next) = der_tlv(der, pos)?;
+    if tag == 0xa0 {
+        pos = next;
+    }
+    // serialNumber, signature, issuer, validity — then subject.
+    for _ in 0..4 {
+        let (_, _, next) = der_tlv(der, pos)?;
+        pos = next;
+    }
+    let (tag, subject, _) = der_tlv(der, pos)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let mut pos = subject.start;
+    while pos < subject.end {
+        let (tag, rdn, next) = der_tlv(der, pos)?; // SET OF AttributeTypeAndValue
+        pos = next;
+        if tag != 0x31 {
+            continue;
+        }
+        let mut inner = rdn.start;
+        while inner < rdn.end {
+            let (tag, attr, next) = der_tlv(der, inner)?;
+            inner = next;
+            if tag != 0x30 {
+                continue;
+            }
+            let (oid_tag, oid, after_oid) = der_tlv(der, attr.start)?;
+            if oid_tag != 0x06 || der[oid] != [0x55, 0x04, 0x03] {
+                continue; // not id-at-commonName (2.5.4.3)
+            }
+            let (value_tag, value, _) = der_tlv(der, after_oid)?;
+            let bytes = &der[value];
+            return match value_tag {
+                0x0c | 0x13 | 0x16 => String::from_utf8(bytes.to_vec()).ok(), // UTF8/Printable/IA5
+                0x14 => Some(bytes.iter().map(|b| *b as char).collect()),     // Teletex ~ Latin-1
+                0x1e => {
+                    // BMPString: UTF-16BE
+                    let units: Vec<u16> = bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_be_bytes(*c))
+                        .collect();
+                    String::from_utf16(&units).ok()
+                }
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
 /// Extract DER blocks of one PEM label type.
 fn pem_blocks(pem: &str, label: &str) -> Vec<Vec<u8>> {
     let begin = format!("-----BEGIN {label}-----");
@@ -140,6 +294,23 @@ fn pem_blocks(pem: &str, label: &str) -> Vec<Vec<u8>> {
 
 /// Load a rustls server config from PEM cert chain + private key files.
 pub fn load_server_config(cert_path: &Path, key_path: &Path) -> Result<Arc<rustls::ServerConfig>> {
+    load_server_config_with_client_auth(cert_path, key_path, None, false)
+}
+
+/// Like [`load_server_config`], with optional mTLS client
+/// authentication: `client_ca_path` is a PEM bundle of CA
+/// certificates client certificates must chain to;
+/// `require_client_cert` rejects connections presenting no (or an
+/// invalid) client certificate at handshake time, while `false`
+/// lets certificate-less clients connect too (a presented
+/// certificate is still verified). `require_client_cert` without a
+/// client CA is a configuration error.
+pub fn load_server_config_with_client_auth(
+    cert_path: &Path,
+    key_path: &Path,
+    client_ca_path: Option<&Path>,
+    require_client_cert: bool,
+) -> Result<Arc<rustls::ServerConfig>> {
     let cert_pem = std::fs::read_to_string(cert_path).map_err(|e| {
         VaziError::new(
             ErrorCode::Io,
@@ -179,10 +350,55 @@ pub fn load_server_config(cert_path: &Path, key_path: &Path) -> Result<Arc<rustl
     })?;
     #[allow(deprecated)] // ring provider: no PQ key exchange (documented)
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ServerConfig::builder_with_provider(provider)
+    let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
-        .map_err(|e| VaziError::internal(format!("TLS config failed: {e}")))?
-        .with_no_client_auth()
+        .map_err(|e| VaziError::internal(format!("TLS config failed: {e}")))?;
+    let builder = match client_ca_path {
+        None => {
+            if require_client_cert {
+                return Err(VaziError::invalid(
+                    "tls_require_client_cert is on but no tls_client_ca is configured",
+                ));
+            }
+            builder.with_no_client_auth()
+        }
+        Some(ca_path) => {
+            let ca_pem = std::fs::read_to_string(ca_path).map_err(|e| {
+                VaziError::new(
+                    ErrorCode::Io,
+                    format!("cannot read TLS client CA {}: {e}", ca_path.display()),
+                )
+            })?;
+            let ca_certs = pem_blocks(&ca_pem, "CERTIFICATE");
+            if ca_certs.is_empty() {
+                return Err(VaziError::invalid(format!(
+                    "no CERTIFICATE block in TLS client CA {}",
+                    ca_path.display()
+                )));
+            }
+            let mut roots = rustls::RootCertStore::empty();
+            for der in ca_certs {
+                roots.add(CertificateDer::from(der)).map_err(|e| {
+                    VaziError::invalid(format!(
+                        "invalid CA certificate in {}: {e}",
+                        ca_path.display()
+                    ))
+                })?;
+            }
+            let mut verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider,
+            );
+            if !require_client_cert {
+                verifier = verifier.allow_unauthenticated();
+            }
+            let verifier = verifier.build().map_err(|e| {
+                VaziError::invalid(format!("TLS client CA {} rejected: {e}", ca_path.display()))
+            })?;
+            builder.with_client_cert_verifier(verifier)
+        }
+    };
+    let config = builder
         .with_single_cert(certs, key)
         .map_err(|e| VaziError::invalid(format!("TLS certificate/key rejected: {e}")))?;
     Ok(Arc::new(config))
@@ -224,4 +440,30 @@ pub fn ensure_self_signed(data_dir: &Path, extra_sans: &[String]) -> Result<(Pat
         ),
     );
     Ok((cert_path, key_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cert_subject_cn_extracts_common_name() {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "alice-client");
+        params
+            .distinguished_name
+            .push(rcgen::DnType::OrganizationName, "example-org");
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        assert_eq!(
+            cert_subject_cn(cert.der().as_ref()).as_deref(),
+            Some("alice-client")
+        );
+        // Garbage in, None out (never a panic on the accept path).
+        assert_eq!(cert_subject_cn(&[]), None);
+        assert_eq!(cert_subject_cn(&[0x30, 0x03, 0x02, 0x01, 0x05]), None);
+        assert_eq!(cert_subject_cn(&[0xff; 64]), None);
+    }
 }

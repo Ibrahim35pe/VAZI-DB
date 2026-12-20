@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Vazi DB infographic images: 5 topics x EN/AR = 10 images (1280x720 JPG).
-Reuses themes/content from make_media_pack; adds a 5th architecture topic."""
+Reuses themes from make_media_pack; each topic carries its own concrete
+example (leaderboard / shop+name-split+synthetic customers / orders API /
+Arabic search+units / architecture layers) so nothing repeats one example."""
 import os
 from PIL import ImageDraw
 import make_media_pack as mp
@@ -11,26 +13,56 @@ ARCH = dict(slug="5-architecture",
  theme=dict(bg=(16, 20, 30), ink=(235, 240, 248), sub=(155, 168, 188),
       accent=(96, 165, 250), accent2=(52, 211, 153),
       card=(24, 31, 46), line=(42, 54, 76), dark=True),
- en=dict(title="Architecture", subtitle="Every layer is Vazi's own code",
-  rows=[("Storage", "8 KiB pages, WAL, B+Tree, buffer pool"),
-        ("Transactions", "MVCC, three isolation levels"),
-        ("Compatibility", "Pinned revisions, verified transforms"),
-        ("Access", "SQL, REST, GraphQL, VZP protocol")]),
- ar=dict(title="المعمارية", subtitle="كل طبقة من كود فازي نفسه",
-  rows=[("التخزين", "صفحات وسجل كتابة وفهارس شجرية"),
-        ("المعاملات", "عزل متعدد المستويات وآمن"),
-        ("التوافق", "إصدارات مثبتة وتحويلات موثّقة"),
-        ("الوصول", "استعلامات وواجهات وبروتوكول خاص")]))
+ en=dict(title="Architecture", subtitle="Every layer is Vazi's own code"),
+ ar=dict(title="المعمارية", subtitle="كل طبقة من كود فازي نفسه"))
 
-def rows_for(topic, lang):
-    if "rows" in topic[lang]:
-        return topic[lang]["rows"]
-    # first bullet of each scene as the summary line
-    out = []
-    for heading, rows in topic[lang]["scenes"]:
-        sub = next((s for k, s in rows if k == "b"), "")
-        out.append((heading, sub))
-    return out
+ROWS = {
+ "1-intro": dict(
+  en=[("The problem", "score = 8450, but V2 wants a league"),
+      ("The idea", "Stable FieldId across revisions"),
+      ("See it live", "V1 sees 8450, V2 sees 84.50 + gold"),
+      ("Engine", "Native Rust, WAL, MVCC, full SQL")],
+  ar=[("المشكلة", "نقاط صحيحة، والجديد يريد دوريًا"),
+      ("الفكرة", "هوية حقل ثابتة عبر الإصدارات"),
+      ("شاهدها تعمل", "القديم والجديد على نفس الصفوف"),
+      ("المحرك", "راست أصلي وتخزين ومعاملات")]),
+ "2-features": dict(
+  en=[("Compatibility Fabric", "Shop V1 + mobile V2 + web V3"),
+      ("Evolution Gate", "Split full_name? Prove it first"),
+      ("Privacy Twin", "Synthetic customers, no real phones"),
+      ("Coordinator", "Approvals tracked, Raft HA")],
+  ar=[("نسيج التوافق", "متجر وموبايل وويب معًا"),
+      ("بوابة التطور", "تقسيم الاسم؟ أثبته أولًا"),
+      ("التوأم الحافظ", "عملاء اصطناعيون بلا بيانات حقيقية"),
+      ("المنسق", "اعتمادات متتبعة وتوفر عالٍ")]),
+ "3-connect": dict(
+  en=[("SDKs", "Rust, TypeScript, Python + 7 more"),
+      ("GraphQL", "{ orders { id total status } }"),
+      ("REST", "POST /v1/query, revision pinned"),
+      ("Run it", "Docker compose, Prisma, frameworks")],
+  ar=[("مكتبات", "راست وتايب سكريبت وبايثون وغيرها"),
+      ("واجهة رسومية", "من الكتالوج الحي مباشرة"),
+      ("واجهة رست", "تثبيت إصدار المخطط لكل عميل"),
+      ("التشغيل", "دوكر وبريزما وأطر عمل جاهزة")]),
+ "4-demo": dict(
+  en=[("Arabic search", "Loose spelling still finds المدرسة"),
+      ("Time travel", "SELECT ... AS OF REVISION 3"),
+      ("Semantic types", "25 °C = 77 °F, 5 km = 5000 m"),
+      ("Resilience", "Change feed + replica failover")],
+  ar=[("بحث عربي", "ابحث بلا همزة أو تشكيل"),
+      ("سفر زمني", "استعلم كما كانت قبل التعديل"),
+      ("أنواع دلالية", "حرارة وطول ووزن بتحويل دقيق"),
+      ("صمود", "تغذية تغييرات ونسخة احتياطية")]),
+ "5-architecture": dict(
+  en=[("Storage", "8 KiB CRC pages, WAL, B+Tree"),
+      ("Transactions", "MVCC, three isolation levels"),
+      ("Compatibility", "Pinned revisions, verified transforms"),
+      ("Access", "SQL, REST, GraphQL, VZP, change feed")],
+  ar=[("التخزين", "صفحات وسجل كتابة وفهارس شجرية"),
+      ("المعاملات", "عزل متعدد المستويات وآمن"),
+      ("التوافق", "إصدارات مثبتة وتحويلات موثّقة"),
+      ("الوصول", "استعلامات وواجهات وتغذية تغييرات")]),
+}
 
 def image(topic, lang):
     th, c = topic["theme"], topic[lang]
@@ -43,7 +75,7 @@ def image(topic, lang):
     mp.txt(d, (mp.W/2, 152), c["subtitle"],
            mp.font(mp.KUFI_B if rtl else mp.DEJA_R, 32), th["sub"], rtl)
     y = 205
-    for head, sub in rows_for(topic, lang):
+    for head, sub in ROWS[topic["slug"]][lang]:
         mp.card(d, [170, y, 1110, y + 104], th, 1.0, 20)
         dotx = 1040 if rtl else 240
         d.ellipse([dotx - 14, y + 38, dotx + 14, y + 66], fill=th["accent2"] + (255,))

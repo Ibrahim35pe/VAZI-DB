@@ -73,10 +73,13 @@ const F_BLOB_DATA: FieldId = FieldId(900_022);
 const KIND_VERSION: i64 = 1;
 const KIND_CATALOG: i64 = 2;
 const KIND_BLOB: i64 = 3;
-/// Blob chunk size in chars: safely inside one 8192-byte page even for
-/// multi-byte UTF-8 (worst case 4 bytes/char would exceed, so chunk by
-/// bytes on char boundaries at 3000 bytes).
-const BLOB_CHUNK_BYTES: usize = 3000;
+/// Blob chunk size in bytes (chunked on char boundaries). Was 3000
+/// bytes from before overflow pages existed; with overflow chains a
+/// chunk record may span pages, so 512 KiB keeps catalog/change-log
+/// blobs at a sane record count (a 256 MiB blob is 512 records, not
+/// ~89k). Old blobs with small chunks load unchanged — chunk size is
+/// a write-side choice, sequence order is the format.
+const BLOB_CHUNK_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Isolation {

@@ -456,6 +456,7 @@ name = "vazi-consensus"
 version = "0.1.0"
 dependencies = [
  "vazi-core",
+ "vazi-crypto",
  "vazi-sql",
  "vazi-types",
 ]
@@ -528,7 +529,9 @@ dependencies = [
  "vazi-evolution",
  "vazi-protocol",
  "vazi-sql",
+ "vazi-storage",
  "vazi-types",
+ "vazi-wal",
 ]
 
 [[package]]

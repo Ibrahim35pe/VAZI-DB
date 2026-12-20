@@ -1,5 +1,11 @@
 # Vazi DB — Feature status (honest)
 
+> **CURRENT-STATUS BANNER (2026-12-20):** sections are chronological.
+> Later sections supersede earlier partial/stub labels (TLS, Argon2id,
+> vacuum, replication tooling, Prisma adapter, parallel query,
+> consensus, media storage, CI first run). `README.md` status is the
+> short current summary; this file is the detailed history.
+
 > **Rename note (2026-12-20):** the project was renamed EVORA DB →
 > **Vazi DB** (فازي) before any registry publication, after a
 > preliminary check found EVORA crowded in software. Official
@@ -46,9 +52,15 @@ Updated 2026-12-19, after Phases 0–13 + Phase A engine-depth + Phase B securit
   are quarantined and the index rebuilt from the heap — heap corruption
   still aborts open. Index keys larger than ~one page are not persisted
   (index stays in-memory, `persisted=false`, rebuilt on open)
-- ✅ Overflow pages (Phase A): records up to 64 MiB via chained overflow
-  pages (100 KiB text + 1 MiB binary round-trip/update/delete/WAL-replay
-  tested); larger rejected with RecordTooLarge, never truncated
+- ✅ Overflow pages (Phase A) + media storage (2026-12-20): records
+  up to 256 MiB by default (1 GiB hard cap, `max_record_bytes` /
+  `VAZI_MAX_RECORD_BYTES`) via chained overflow pages — a single
+  128 MiB `BINARY` value (image/audio/video) round-trips and
+  survives WAL-replay reopen, proven by an explicit ignored test
+  (32 MiB variant in the regular suite); larger rejected with
+  RecordTooLarge, never truncated. Values are materialised in RAM
+  (no streaming blob API) and MVCC versions are RAM-resident —
+  honest limits in docs/MEDIA_STORAGE.md
 - ✅ Vacuum/compaction (Phase A): generation-based two-pass compaction,
   free-page reuse (lowest free page first), trailing truncation; SQL
   `VACUUM`, `VaziDb::vacuum()`, CLI `vazi vacuum <dir>`
@@ -339,7 +351,7 @@ Updated 2026-12-19, after Phases 0–13 + Phase A engine-depth + Phase B securit
 ## Phase 8 — VZP/1 protocol, server, SDKs ✅
 - ✅ VZP/1 native protocol (docs/VZP_PROTOCOL.md): length-framed binary
   messages (magic `EVP1`, version, type, flags, u32-BE length, CRC-32
-  over header+payload; max frame 16 MiB default / 64 MiB hard cap;
+  over header+payload; max frame 160 MiB default / 1 GiB+16 MiB hard cap (media storage);
   strict validation — bad magic/version/reserved/oversize/CRC/trailing
   bytes are fatal protocol errors, code 1012). HELLO handshake with
   protocol-version negotiation, database name, schema-revision pin,
@@ -407,7 +419,10 @@ Updated 2026-12-19, after Phases 0–13 + Phase A engine-depth + Phase B securit
   (log written immediately after commit, before success returns — a
   crash in that window can lose a committed txn's events); DDL and
   migration-backfill writes emit no per-row events; retention
-  unbounded, append rewrites the blob (compaction planned)
+  unbounded, append rewrites the blob (compaction planned).
+  Media values >1 MiB are redacted to a length+CRC placeholder in
+  events (no hex copy of a 128 MiB video; fetch by PK) —
+  docs/MEDIA_STORAGE.md
 - ✅ HTTP REST API (own HTTP/1.1, std only; docs/HTTP_API.md +
   docs/openapi.yaml, route-coverage test): POST /v1/query (params,
   revision pin), POST /v1/transactions + /{id}/query|commit|rollback
@@ -625,7 +640,8 @@ Updated 2026-12-19, after Phases 0–13 + Phase A engine-depth + Phase B securit
 ## Phase A — engine-depth gap closure (2026-12-19) ✅/🟡
 
 Closed and tested (146 Rust tests workspace-wide, clippy clean, fmt):
-overflow pages (≤64 MiB records), VACUUM (MVCC version GC + storage
+overflow pages (≤64 MiB records then; 256 MiB default / 1 GiB hard
+since media storage 2026-12-20), VACUUM (MVCC version GC + storage
 compaction + free-page reuse; SQL/API/CLI), persistent on-disk B+Tree
 indexes with checksum validation + corruption quarantine, composite
 PK/indexes, FOREIGN KEY (RESTRICT/CASCADE/SET NULL, insert/update/delete)
@@ -924,3 +940,25 @@ now fixed.
 - 🟡 Prisma runtime adapter tested vs real server (7/7); real-Prisma
   verification in CI — integrations/typescript/PRISMA.md
 - 🟡 VAZI trademark preliminary web check only — docs/TRADEMARK_PRELIMINARY.md
+
+## Feature sweep (2026-12-20) ✅/🟡
+- ✅ PostgreSQL wire: extended protocol, COPY, LISTEN/NOTIFY, cancel,
+  catalog subset — docs/PG_COMPATIBILITY.md (subset, honest errors)
+- ✅ ODBC driver real over VZP/1 (143-check harness); 🟡 unixODBC
+  driver-manager load pending CI — drivers/odbc/README.md
+- 🟡 ADO.NET provider implemented; compile/test pending CI (no local
+  dotnet) — sdk/dotnet/README.md
+- ✅ GraphQL relations/subscriptions/persisted queries/BigInt-exact
+- ✅ SQL: window frames, statement triggers, SET DEFAULT, OBJECT/
+  LOCALDATE, joins/set-ops/TRUNCATE/CTAS/TEMP/UPDATE FROM, aggregate
+  FILTER/DISTINCT + grouping sets, scalar pack, FOR UPDATE/SHARE,
+  no silently-ignored options — docs/SQL_REFERENCE.md
+- ✅ mTLS, key rotation, continuous WAL archiving, data-dir flock,
+  lease persistence — docs/OPERATIONS.md, docs/SECURITY_GUIDE.md
+- ✅ Raft snapshots/compaction, AEAD wire auth, membership changes,
+  atomic batches; 🟡 still not wired into vazi-server writes —
+  docs/CONSENSUS_HA.md
+- Tests: 309 Rust + 16 TS SDK + 14 Python SDK + 21 TS integrations +
+  7 Prisma adapter + 143 ODBC checks, all green locally 2026-12-20.
+  Python integrations need packages not installed locally (CI green
+  in first run); PHP/Swift/Dart/Docker/Kotlin/JDBC/ADO.NET await CI.

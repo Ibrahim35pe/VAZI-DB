@@ -17,7 +17,7 @@ public struct ConnectOptions {
     public var clientName: String = "vazi-swift"
     public var clientVersion: String = "0.1.0"
     public var allowRetired: Bool = false
-    public var maxFrame: Int = 16 * 1024 * 1024
+    public var maxFrame: Int = 160 * 1024 * 1024
     public var timeoutSeconds: Int = 10
 
     public init() {}
@@ -290,7 +290,7 @@ public final class VaziClient {
             hello.string(options.clientName)
             hello.string(options.clientVersion)
             hello.bool(options.allowRetired)
-            var reader = Reader(try client.request(helloMsgType, hello.buf, helloOk))
+            var reader = Reader(buf: try client.request(helloMsgType, hello.buf, helloOk))
             client.negotiatedVersion = Int(try reader.u16())
             client.serverName = try reader.string()
             client.serverVersion = try reader.string()
@@ -311,7 +311,7 @@ public final class VaziClient {
                 var auth = Writer()
                 auth.string(username)
                 auth.string(options.password ?? "")
-                var authReader = Reader(try client.request(Self.auth, auth.buf, authOk))
+                var authReader = Reader(buf: try client.request(Self.auth, auth.buf, authOk))
                 client.username = try authReader.string()
                 client.role = roleName(try authReader.u8())
                 client.pinnedRevision = try authReader.optU64()

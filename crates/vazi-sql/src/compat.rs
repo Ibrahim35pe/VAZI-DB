@@ -286,9 +286,12 @@ pub fn sqltype_to_ttype(ty: &SqlType) -> TType {
         | SqlType::Temperature(u)
         | SqlType::Duration(u) => TType::Quantity(u.clone()),
         SqlType::Enum(labels) => TType::Enum(labels.clone()),
-        SqlType::Text | SqlType::Varchar(_) | SqlType::Email | SqlType::Phone | SqlType::Json => {
-            TType::Text
-        }
+        SqlType::Text
+        | SqlType::Varchar(_)
+        | SqlType::Email
+        | SqlType::Phone
+        | SqlType::Json
+        | SqlType::Object => TType::Text,
         _ => TType::Unknown,
     }
 }
@@ -395,7 +398,14 @@ fn value_matches_type(v: &Value, ty: &SqlType) -> bool {
         (Value::Binary(_), SqlType::Binary) => true,
         (Value::Uuid(_), SqlType::Uuid) => true,
         (Value::Json(_), SqlType::Json) => true,
+        (Value::Json(s), SqlType::Object) => {
+            matches!(
+                crate::value::parse_json(s),
+                Ok(crate::value::JsonVal::Obj(_))
+            )
+        }
         (Value::Date(_), SqlType::Date) => true,
+        (Value::Date(_), SqlType::LocalDate) => true,
         (Value::Time(_), SqlType::Time) => true,
         (Value::Timestamp(_), SqlType::Timestamp) => true,
         (Value::Money(m), SqlType::Money { currency }) => m.currency_str() == *currency,

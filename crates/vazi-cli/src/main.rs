@@ -69,7 +69,7 @@ fn run(args: &[String]) -> Result<(), String> {
         [flag] if flag == "--help" || flag == "-h" => {
             println!(
                 "vazi-cli (Vazi DB Phases 0-13, v0.1.0)\n\
-                 vazi server start|status|restart|stop [--data-dir D] [--host H] [--port P] [--http-port P|off] [--pg-port P|off] [--database NAME] [--config file] [--pidfile P] [--detach] [--allow-anonymous] [--tls-cert F --tls-key F | --tls-self-signed] [--tls-require]\n  \
+                 vazi server start|status|restart|stop [--data-dir D] [--host H] [--port P] [--http-port P|off] [--pg-port P|off] [--database NAME] [--config file] [--pidfile P] [--detach] [--allow-anonymous] [--tls-cert F --tls-key F | --tls-self-signed] [--tls-require] [--tls-client-ca F [--tls-require-client-cert]] [--wal-archive-dir D [--wal-archive-interval-secs N]]\n  \
                  vazi query [--host H] [--port P] [--database NAME] [--user U] [--revision N] [--tls-ca cert.pem] \"<sql>\"   (password: VAZI_PASSWORD)\n  \
                  vazi connect [same flags]   (interactive SQL lines, .quit to exit)\n  \
                  vazi user create <data-dir> <username> <admin|readwrite|readonly>   (password: VAZI_USER_PASSWORD)\n  \
@@ -568,6 +568,20 @@ fn server_config_from_flags(
     if flags.contains_key("--tls-require") {
         config.tls_require = true;
     }
+    if let Some(v) = flags.get("--tls-client-ca") {
+        config.tls_client_ca = Some(PathBuf::from(v));
+    }
+    if flags.contains_key("--tls-require-client-cert") {
+        config.tls_require_client_cert = true;
+    }
+    if let Some(v) = flags.get("--wal-archive-dir") {
+        config.wal_archive_dir = Some(PathBuf::from(v));
+    }
+    if let Some(v) = flags.get("--wal-archive-interval-secs") {
+        config.wal_archive_interval_secs = v
+            .parse()
+            .map_err(|_| "invalid --wal-archive-interval-secs")?;
+    }
     Ok(config)
 }
 
@@ -689,12 +703,16 @@ fn server_command(args: &[String]) -> Result<(), String> {
             "--pidfile",
             "--tls-cert",
             "--tls-key",
+            "--tls-client-ca",
+            "--wal-archive-dir",
+            "--wal-archive-interval-secs",
         ],
         &[
             "--detach",
             "--allow-anonymous",
             "--tls-self-signed",
             "--tls-require",
+            "--tls-require-client-cert",
         ],
     )?;
     if !positional.is_empty() {
@@ -723,6 +741,7 @@ fn server_command(args: &[String]) -> Result<(), String> {
             server_command(&start_args)
         }
         "start" => {
+            config.validate().map_err(|e| e.to_string())?;
             if let Ok(existing) = read_pidfile(&pidfile) {
                 if let Some(pid) = existing.get("pid") {
                     if pid_alive(pid) {
@@ -742,7 +761,10 @@ fn server_command(args: &[String]) -> Result<(), String> {
                     }
                     if matches!(
                         key.as_str(),
-                        "--allow-anonymous" | "--tls-self-signed" | "--tls-require"
+                        "--allow-anonymous"
+                            | "--tls-self-signed"
+                            | "--tls-require"
+                            | "--tls-require-client-cert"
                     ) {
                         child_args.push(key.clone());
                     } else {

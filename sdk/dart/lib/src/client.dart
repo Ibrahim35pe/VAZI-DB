@@ -41,7 +41,7 @@ class ConnectOptions {
     this.clientName = 'vazi-dart',
     this.clientVersion = '0.1.0',
     this.allowRetired = false,
-    this.maxFrame = 16 * 1024 * 1024,
+    this.maxFrame = 160 * 1024 * 1024,
     this.timeout = const Duration(seconds: 10),
   });
 }
@@ -202,7 +202,7 @@ class VaziClient {
   static const int _rowBatch = 104;
   static const int _resultEnd = 105;
   static const int _prepared = 106;
-  static const int _ok = 107;
+  static const int _okMsg = 107;
   static const int _pong = 108;
   static const int _error = 109;
 
@@ -445,7 +445,7 @@ class VaziClient {
   }
 
   Future<void> _ok(int msgType, Uint8List payload) async {
-    final reader = _Reader(await _request(msgType, payload, _ok));
+    final reader = _Reader(await _request(msgType, payload, _okMsg));
     reader.string();
     reader.u64();
     final pinned = reader.optU64();

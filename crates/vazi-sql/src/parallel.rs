@@ -167,6 +167,13 @@ const VOLATILE_FUNCS: &[&str] = &[
     "pg_try_advisory_lock",
     "pg_advisory_lock",
     "pg_advisory_unlock",
+    "current_date",
+    "current_time",
+    "localtime",
+    "localtimestamp",
+    "current_user",
+    "session_user",
+    "user",
 ];
 
 /// Pure = safe to evaluate on a worker thread with the same result as
@@ -175,19 +182,49 @@ const VOLATILE_FUNCS: &[&str] = &[
 pub fn expr_is_pure(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) | Expr::Param(_) | Expr::Column { .. } => true,
+        Expr::Default => false,
         Expr::Unary { expr, .. }
         | Expr::IsNull { expr, .. }
+        | Expr::IsBool { expr, .. }
         | Expr::Cast { expr, .. }
         | Expr::Collate { expr, .. }
         | Expr::AtTimeZone { expr, .. } => expr_is_pure(expr),
-        Expr::Binary { left, right, .. } => expr_is_pure(left) && expr_is_pure(right),
+        Expr::Binary { left, right, .. }
+        | Expr::IsDistinct {
+            expr: left,
+            other: right,
+            ..
+        }
+        | Expr::AnyAll {
+            expr: left,
+            array: right,
+            ..
+        }
+        | Expr::Subscript {
+            expr: left,
+            index: right,
+        } => expr_is_pure(left) && expr_is_pure(right),
         Expr::In { expr, list, .. } => expr_is_pure(expr) && list.iter().all(expr_is_pure),
         Expr::Like { expr, pattern, .. } => expr_is_pure(expr) && expr_is_pure(pattern),
         Expr::Between { expr, lo, hi, .. } => {
             expr_is_pure(expr) && expr_is_pure(lo) && expr_is_pure(hi)
         }
-        Expr::Func { name, args, .. } => {
-            !VOLATILE_FUNCS.contains(&name.as_str()) && args.iter().all(expr_is_pure)
+        Expr::Func {
+            name,
+            args,
+            distinct,
+            filter,
+            agg_order,
+            ..
+        } => {
+            // New aggregates and aggregate options are not partialized;
+            // only the original five without DISTINCT/FILTER/ORDER BY.
+            let agg_ok = !crate::parser::is_aggregate_name(name)
+                || (matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max")
+                    && !distinct
+                    && filter.is_none()
+                    && agg_order.is_empty());
+            agg_ok && !VOLATILE_FUNCS.contains(&name.as_str()) && args.iter().all(expr_is_pure)
         }
         Expr::JsonOp { expr, path, .. } => expr_is_pure(expr) && expr_is_pure(path),
         Expr::ArrayLiteral(items) => items.iter().all(expr_is_pure),
@@ -214,7 +251,12 @@ pub(crate) fn eligible(select: &SelectStmt) -> bool {
     if !select.joins.is_empty() || !select.ctes.is_empty() || !select.unions.is_empty() {
         return false;
     }
-    if select.from.name.is_empty() {
+    if select.from.name.is_empty()
+        || select.from.func_args.is_some()
+        || select.grouping_sets.is_some()
+        || select.locking.is_some()
+        || crate::query::strict_group_by()
+    {
         return false;
     }
     let projections_pure = select.projections.iter().all(|p| match p {
@@ -225,7 +267,7 @@ pub(crate) fn eligible(select: &SelectStmt) -> bool {
         && select.where_.as_ref().map(expr_is_pure).unwrap_or(true)
         && select.group_by.iter().all(expr_is_pure)
         && select.having.as_ref().map(expr_is_pure).unwrap_or(true)
-        && select.order_by.iter().all(|(e, _)| expr_is_pure(e))
+        && select.order_by.iter().all(|(e, _, _)| expr_is_pure(e))
 }
 
 // ---------------------------------------------------------------------------
@@ -269,6 +311,9 @@ impl ErrInfo {
                 self.message
             )))],
             star: false,
+            distinct: false,
+            filter: None,
+            agg_order: Vec::new(),
         }
     }
 }
@@ -404,7 +449,19 @@ struct AggSpec {
 /// "aggregate used outside aggregation" error).
 fn collect_aggregates(expr: &Expr, out: &mut Vec<AggSpec>) {
     match expr {
-        Expr::Func { name, args, star } if crate::parser::is_aggregate_name(name) => {
+        Expr::Func {
+            name,
+            args,
+            star,
+            distinct,
+            filter,
+            agg_order,
+        } if crate::parser::is_aggregate_name(name)
+            && matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max")
+            && !distinct
+            && filter.is_none()
+            && agg_order.is_empty() =>
+        {
             let key = format!("{expr:?}");
             if out.iter().any(|s| s.key == key) {
                 return;
@@ -505,7 +562,7 @@ fn aggregate_specs(select: &SelectStmt) -> Vec<AggSpec> {
     if let Some(h) = &select.having {
         collect_aggregates(h, &mut specs);
     }
-    for (e, _) in &select.order_by {
+    for (e, _, _) in &select.order_by {
         collect_aggregates(e, &mut specs);
     }
     specs
@@ -869,10 +926,12 @@ fn substitute_aggregates(expr: &Expr, finals: &HashMap<String, Expr>) -> Expr {
             expr,
             pattern,
             negated,
+            ilike,
         } => Expr::Like {
             expr: Box::new(substitute_aggregates(expr, finals)),
             pattern: Box::new(substitute_aggregates(pattern, finals)),
             negated: *negated,
+            ilike: *ilike,
         },
         Expr::Between {
             expr,
@@ -885,13 +944,23 @@ fn substitute_aggregates(expr: &Expr, finals: &HashMap<String, Expr>) -> Expr {
             hi: Box::new(substitute_aggregates(hi, finals)),
             negated: *negated,
         },
-        Expr::Func { name, args, star } => Expr::Func {
+        Expr::Func {
+            name,
+            args,
+            star,
+            distinct,
+            filter,
+            agg_order,
+        } => Expr::Func {
             name: name.clone(),
             args: args
                 .iter()
                 .map(|e| substitute_aggregates(e, finals))
                 .collect(),
             star: *star,
+            distinct: *distinct,
+            filter: filter.clone(),
+            agg_order: agg_order.clone(),
         },
         Expr::JsonOp {
             expr,

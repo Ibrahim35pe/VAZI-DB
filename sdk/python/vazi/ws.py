@@ -179,7 +179,7 @@ class ChangeFeedClient:
                 if raw is None:
                     return None
                 length = struct.unpack(">Q", raw)[0]
-            if length > 16 * 1024 * 1024:
+            if length > 160 * 1024 * 1024:
                 raise VaziError(1012, "websocket frame too large")
             mask = self._read_exact(4, deadline) if masked else None
             payload = self._read_exact(length, deadline) if length else b""

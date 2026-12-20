@@ -1,10 +1,10 @@
 //! Transports: in-process (tests, embedded clusters) and TCP
-//! (multi-process clusters). Both are synchronous request/response.
+//! (multi-process clusters). Both are synchronous request/response
+//! and carry authenticated [`Envelope`]s (see `wire`); the node
+//! seals/opens envelopes, the transport only moves them.
 
-use crate::wire::{
-    decode_response, decode_rpc, encode_response, encode_rpc, read_frame, write_frame,
-};
-use crate::{Node, NodeId, Rpc, RpcResponse};
+use crate::wire::{decode_envelope, encode_envelope, read_frame, write_frame, Envelope};
+use crate::{Node, NodeId};
 use std::collections::{HashMap, HashSet};
 use std::io::BufReader;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -12,7 +12,12 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 pub trait Transport: Send + Sync {
-    fn send(&self, to: NodeId, rpc: Rpc) -> Result<RpcResponse, String>;
+    fn send(&self, to: NodeId, request: Envelope) -> Result<Envelope, String>;
+
+    /// Learn (or update) a peer's transport address, e.g. when a
+    /// membership change adds a node. In-process transports ignore
+    /// addresses; TCP transports insert into their peer table.
+    fn add_peer(&self, _id: NodeId, _addr: Option<&str>) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -92,7 +97,7 @@ impl InProcessTransport {
 }
 
 impl Transport for InProcessTransport {
-    fn send(&self, to: NodeId, rpc: Rpc) -> Result<RpcResponse, String> {
+    fn send(&self, to: NodeId, request: Envelope) -> Result<Envelope, String> {
         let target = {
             let inner = self.state().lock().unwrap();
             if let Some(sender) = self.sender {
@@ -109,7 +114,7 @@ impl Transport for InProcessTransport {
         if !target.running.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(format!("node {to} is shut down"));
         }
-        Ok(target.handle_rpc(rpc))
+        target.handle_envelope(request)
     }
 }
 
@@ -118,7 +123,7 @@ impl Transport for InProcessTransport {
 // ---------------------------------------------------------------------------
 
 pub struct TcpTransport {
-    peers: HashMap<NodeId, SocketAddr>,
+    peers: Mutex<HashMap<NodeId, SocketAddr>>,
     connect_timeout: Duration,
     io_timeout: Duration,
 }
@@ -126,31 +131,44 @@ pub struct TcpTransport {
 impl TcpTransport {
     pub fn new(peers: HashMap<NodeId, SocketAddr>) -> Arc<Self> {
         Arc::new(TcpTransport {
-            peers,
+            peers: Mutex::new(peers),
             connect_timeout: Duration::from_millis(300),
             io_timeout: Duration::from_secs(5),
         })
     }
-}
 
-impl Transport for TcpTransport {
-    fn send(&self, to: NodeId, rpc: Rpc) -> Result<RpcResponse, String> {
-        let addr = self
-            .peers
-            .get(&to)
-            .ok_or_else(|| format!("no address configured for node {to}"))?;
-        send_tcp(*addr, &rpc, self.connect_timeout, self.io_timeout)
+    pub fn peer_addr(&self, id: NodeId) -> Option<SocketAddr> {
+        self.peers.lock().unwrap().get(&id).copied()
     }
 }
 
-/// One synchronous RPC over a fresh TCP connection. Also used by the
-/// node binary's client mode.
+impl Transport for TcpTransport {
+    fn send(&self, to: NodeId, request: Envelope) -> Result<Envelope, String> {
+        let addr = self
+            .peer_addr(to)
+            .ok_or_else(|| format!("no address configured for node {to}"))?;
+        send_tcp(addr, &request, self.connect_timeout, self.io_timeout)
+    }
+
+    fn add_peer(&self, id: NodeId, addr: Option<&str>) {
+        if let Some(addr) = addr {
+            if let Ok(parsed) = addr.parse::<SocketAddr>() {
+                self.peers.lock().unwrap().insert(id, parsed);
+            } else {
+                eprintln!("level=warn event=consensus_bad_peer_addr node={id} addr=\"{addr}\"");
+            }
+        }
+    }
+}
+
+/// One synchronous envelope RPC over a fresh TCP connection. Also
+/// used by the node binary's client mode.
 pub fn send_tcp(
     addr: SocketAddr,
-    rpc: &Rpc,
+    request: &Envelope,
     connect_timeout: Duration,
     io_timeout: Duration,
-) -> Result<RpcResponse, String> {
+) -> Result<Envelope, String> {
     let mut stream = TcpStream::connect_timeout(&addr, connect_timeout)
         .map_err(|e| format!("connect {addr}: {e}"))?;
     stream
@@ -160,15 +178,18 @@ pub fn send_tcp(
         .set_write_timeout(Some(io_timeout))
         .map_err(|e| e.to_string())?;
     let _ = stream.set_nodelay(true);
-    write_frame(&mut stream, &encode_rpc(rpc)).map_err(|e| format!("write {addr}: {e}"))?;
+    write_frame(&mut stream, &encode_envelope(request))
+        .map_err(|e| format!("write {addr}: {e}"))?;
     let mut reader = BufReader::new(stream);
     let payload = read_frame(&mut reader)?;
-    decode_response(&payload)
+    decode_envelope(&payload)
 }
 
 /// Serve peer RPC + client requests on `listener` for `node`, one
 /// thread per connection. Runs until the listener errors; spawn it
-/// on a background thread. No authentication/TLS (trusted network).
+/// on a background thread. Authentication is enforced inside
+/// `Node::handle_envelope` when a shared secret is configured;
+/// without one this is plaintext on a trusted network only.
 pub fn serve_tcp(listener: TcpListener, node: Node) {
     for stream in listener.incoming() {
         match stream {
@@ -181,15 +202,39 @@ pub fn serve_tcp(listener: TcpListener, node: Node) {
                         Ok(payload) => payload,
                         Err(_) => return,
                     };
-                    let response = match decode_rpc(&payload) {
-                        Ok(rpc) => node.handle_rpc(rpc),
-                        Err(e) => RpcResponse::Client {
-                            result: Err(format!("bad frame: {e}")),
-                            leader_hint: None,
-                        },
+                    let (request_meta, response) = match decode_envelope(&payload) {
+                        Ok(envelope) => {
+                            let meta = (envelope.seq, envelope.nonce);
+                            (meta, node.handle_envelope(envelope))
+                        }
+                        Err(e) => ((0, [0u8; 16]), Err(format!("bad frame: {e}"))),
                     };
+                    // On authentication failure there is no trusted
+                    // channel to answer on: send a plaintext error
+                    // envelope echoing nothing sensitive. A keyed
+                    // sender rejects it as unauthenticated, which is
+                    // the correct surface; an unkeyed client can read
+                    // the "authentication failed" message.
+                    let response = response.unwrap_or_else(|message| {
+                        let mut body = Vec::new();
+                        body.extend_from_slice(&request_meta.1);
+                        body.extend_from_slice(&crate::wire::encode_response(
+                            &crate::RpcResponse::Client {
+                                result: Err(message),
+                                leader_hint: None,
+                            },
+                        ));
+                        Envelope {
+                            sender_id: node.id(),
+                            boot_id: 0,
+                            seq: request_meta.0,
+                            nonce: request_meta.1,
+                            sealed: false,
+                            body,
+                        }
+                    });
                     let mut stream = reader.into_inner();
-                    let _ = write_frame(&mut stream, &encode_response(&response));
+                    let _ = write_frame(&mut stream, &encode_envelope(&response));
                 });
             }
             Err(e) => {

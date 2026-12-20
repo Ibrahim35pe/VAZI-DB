@@ -15,10 +15,10 @@
 <tr><td>Python DB-API 2.0</td><td>✅ tested</td><td>Cursor/execute/fetch vs real server</td></tr>
 <tr><td>PostgreSQL-wire frontend</td><td>🟡 partial</td><td>Simple-query subset, raw-socket tested; no extended protocol/COPY/pg_catalog; psql binary unavailable here</td></tr>
 <tr><td>Express-style middleware</td><td>🟡 partial</td><td>Tested on plain Node http; Express itself not installed</td></tr>
-<tr><td>Go/Java/Kotlin/PHP/.NET/Swift/Dart SDKs</td><td>⛔ UNTESTED-NO-TOOLCHAIN</td><td>Source-complete, never compiled here</td></tr>
-<tr><td>JDBC driver · ODBC skeleton</td><td>⛔ UNTESTED</td><td>No javac/ODBC headers; ODBC connect/exec are explicit stubs</td></tr>
-<tr><td>SQLAlchemy / FastAPI / Django / Express examples</td><td>⛔ UNTESTED-NO-DEPENDENCY</td><td>Dependencies not installed here</td></tr>
-<tr><td>VS Code extension · Dockerfile/compose · CI configs</td><td>⛔ UNTESTED/UNBUILT</td><td>JSON/syntax checked only; Docker daemon unavailable</td></tr>
+<tr><td>Go/Java/.NET SDKs</td><td>✅ CI TESTED</td><td>Passed first GitHub CI run (2026-12-20)</td></tr><tr><td>Kotlin SDK</td><td>🟡 COMPILE-VERIFIED</td><td>Local compile+tests after fixes; CI rerun pending</td></tr><tr><td>PHP/Swift/Dart SDKs</td><td>🟡 FIXED, CI PENDING</td><td>Fixes after first CI failures; not yet green</td></tr>
+<tr><td>JDBC driver</td><td>🟡 COMPILE-VERIFIED</td><td>Maven verify locally after fixes; CI rerun pending</td></tr><tr><td>ODBC driver</td><td>🟡 IMPLEMENTED</td><td>Real VZP/1 C driver; see drivers/odbc/README.md for proof level</td></tr>
+<tr><td>SQLAlchemy / FastAPI / Django / Flask / Express / Fastify / Drizzle / GraphQL / Prisma adapter</td><td>✅ TESTED</td><td>Against a real vazi-server; Prisma Client itself pending CI</td></tr>
+<tr><td>VS Code extension</td><td>🟡 VALIDATED</td><td>JSON + node --check; not loaded in a real VS Code host</td></tr><tr><td>Dockerfile/compose</td><td>🟡 FIXED, CI PENDING</td><td>First CI build failed (C toolchain); fix applied</td></tr><tr><td>CI configs</td><td>✅ RAN</td><td>First run 2026-12-20; rerun pending for fixes</td></tr>
 <tr><td>TLS · replication · backup tooling · encryption at rest</td><td>⛔ not implemented</td><td>Planned; plain transport, loopback/trusted networks only</td></tr>
 <tr><td>Old/new schema revision serving</td><td>✅ tested</td><td>Pinned sessions + transforms; retire blocked by leases; lossy needs policy</td></tr>
 </tbody></table><p class="lang-en">Toolchains on the build machine: Rust, Node 24, Python 3.12. Anything needing another toolchain is labelled, never claimed. Full detail: <code>docs/FEATURE_STATUS.md</code> and <code>docs/INTEGRATIONS.md</code> in the repo.</p><p class="lang-ar" lang="ar">أدوات البناء المتاحة: Rust وNode وPython. ما يحتاج غيرها موسوم ولا يُدّعى.</p></main>

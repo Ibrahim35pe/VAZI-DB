@@ -251,7 +251,7 @@ impl ChangeFeedClient {
                 self.reader.read_exact(&mut buf)?;
                 len = u64::from_be_bytes(buf);
             }
-            if len > 16 * 1024 * 1024 {
+            if len > 160 * 1024 * 1024 {
                 return Err(VaziError::new(
                     ErrorCode::ProtocolError,
                     "websocket frame too large",

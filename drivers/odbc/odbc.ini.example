@@ -1,0 +1,11 @@
+# unixODBC data-source example. Merge into /etc/odbc.ini or
+# ~/.odbc.ini, then connect with DSN=VAZI (plus UID/PWD, or put
+# them here for local development only -- never commit a real
+# password). Test with: isql -v VAZI <user> <password>
+[VAZI]
+Description = VAZI DB (local)
+Driver = VAZI
+SERVER = 127.0.0.1
+PORT = 7654
+# DATABASE = vazi
+# UID = admin

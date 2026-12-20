@@ -23,7 +23,10 @@ pub enum SqlType {
     Int64,
     UInt64,
     Float64,
-    Decimal { precision: u8, scale: u8 },
+    Decimal {
+        precision: u8,
+        scale: u8,
+    },
     Text,
     Binary,
     Uuid,
@@ -31,7 +34,9 @@ pub enum SqlType {
     Date,
     Time,
     Timestamp,
-    Money { currency: String },
+    Money {
+        currency: String,
+    },
     Percentage,
     Email,
     Phone,
@@ -46,6 +51,15 @@ pub enum SqlType {
     Weight(String),
     Temperature(String),
     Duration(String),
+    /// OBJECT: a JSON object only (arrays/scalars rejected on write).
+    /// Stored with the existing JSON value tag; the catalog type name
+    /// OBJECT is unknown to older binaries, which fail loudly on load
+    /// rather than misreading the column as plain JSON.
+    Object,
+    /// LOCALDATE: date-only value with no time zone (java.time.LocalDate
+    /// semantics). Stored with the existing DATE value tag; catalog name
+    /// LOCALDATE is unknown to older binaries (loud failure, no misread).
+    LocalDate,
 }
 
 impl SqlType {
@@ -87,6 +101,8 @@ impl SqlType {
             SqlType::Weight(u) => format!("WEIGHT({u})"),
             SqlType::Temperature(u) => format!("TEMPERATURE({u})"),
             SqlType::Duration(u) => format!("DURATION({u})"),
+            SqlType::Object => "OBJECT".into(),
+            SqlType::LocalDate => "LOCALDATE".into(),
         }
     }
     pub fn encode(&self) -> String {
@@ -132,6 +148,8 @@ impl SqlType {
             "REAL" => SqlType::Float32,
             "INTERVAL" => SqlType::Interval,
             "TIMESTAMPTZ" => SqlType::Timestamptz,
+            "OBJECT" => SqlType::Object,
+            "LOCALDATE" | "LOCAL_DATE" => SqlType::LocalDate,
             other => {
                 if let Some(rest) = other.strip_prefix("DECIMAL:") {
                     let (p, sc) = rest
@@ -217,6 +235,7 @@ pub enum FkAction {
     Restrict,
     Cascade,
     SetNull,
+    SetDefault,
 }
 impl FkAction {
     pub fn as_str(&self) -> &'static str {
@@ -224,6 +243,7 @@ impl FkAction {
             Self::Restrict => "RESTRICT",
             Self::Cascade => "CASCADE",
             Self::SetNull => "SET_NULL",
+            Self::SetDefault => "SET_DEFAULT",
         }
     }
     pub fn parse(s: &str) -> Result<Self> {
@@ -231,6 +251,7 @@ impl FkAction {
             "RESTRICT" | "NO_ACTION" => Self::Restrict,
             "CASCADE" => Self::Cascade,
             "SET_NULL" => Self::SetNull,
+            "SET_DEFAULT" => Self::SetDefault,
             other => return Err(VaziError::encoding(format!("bad FK action {other}"))),
         })
     }
@@ -327,6 +348,12 @@ pub struct TriggerDef {
     pub event: String,
     pub when_sql: Option<String>,
     pub body_sql: String,
+    /// Statement-level trigger (FOR EACH STATEMENT): fires once per
+    /// statement, even when it affects zero rows. Default false keeps
+    /// old catalog records (no triggerx line) row-level.
+    pub for_each_statement: bool,
+    /// UPDATE OF column list (empty = any column / non-UPDATE event).
+    pub update_columns: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1248,6 +1275,27 @@ impl Catalog {
                     .unwrap_or_else(|| "-".into()),
                 escape(&t.body_sql)
             ));
+            // Extension line only for non-default triggers, so plain row
+            // triggers serialise byte-identically to before and old
+            // catalogs load unchanged. Older binaries reject the unknown
+            // triggerx line loudly instead of silently downgrading a
+            // statement-level / UPDATE OF trigger to a row trigger.
+            if t.for_each_statement || !t.update_columns.is_empty() {
+                out.push_str(&format!(
+                    "triggerx {} {} {}\n",
+                    escape(&t.name),
+                    u8::from(t.for_each_statement),
+                    if t.update_columns.is_empty() {
+                        "-".to_string()
+                    } else {
+                        t.update_columns
+                            .iter()
+                            .map(|c| escape(c))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    }
+                ));
+            }
         }
         for i in &self.indexes {
             out.push_str(&format!(
@@ -1499,7 +1547,26 @@ impl Catalog {
                             Some(unescape(parts[5]))
                         },
                         body_sql: unescape(parts[6]),
+                        for_each_statement: false,
+                        update_columns: Vec::new(),
                     });
+                }
+                Some("triggerx") if parts.len() == 4 => {
+                    let name = unescape(parts[1]);
+                    let trig = catalog
+                        .triggers
+                        .iter_mut()
+                        .rev()
+                        .find(|t| t.name.eq_ignore_ascii_case(&name))
+                        .ok_or_else(|| {
+                            VaziError::encoding("catalog triggerx for unknown trigger")
+                        })?;
+                    trig.for_each_statement = parts[2] == "1";
+                    trig.update_columns = if parts[3] == "-" {
+                        Vec::new()
+                    } else {
+                        parts[3].split(',').map(unescape).collect()
+                    };
                 }
                 Some("index") if parts.len() == 6 => {
                     let field_ids: Vec<FieldId> = parts[4]

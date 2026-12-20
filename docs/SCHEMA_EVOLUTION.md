@@ -45,3 +45,42 @@ Declarative manifests with a persisted lifecycle
 DRAFT→VALIDATED→STAGED→SERVING→DRAINING→RETIRED (+ FAILED/BLOCKED/
 ROLLING_BACK/ROLLED_BACK). See docs/MIGRATION_EXAMPLES.md. Rollback
 only with a verified inverse; otherwise BLOCKED with the reason.
+
+## Walkthrough: rename without breaking the old client
+
+Verified against the shipped binary:
+
+```bash
+vazi sql <dir> "CREATE TABLE products (id BIGINT PRIMARY KEY, name TEXT NOT NULL, price MONEY(USD))"
+vazi sql <dir> "INSERT INTO products VALUES (1, 'قلم', 12.75)"
+vazi sql <dir> "ALTER TABLE products RENAME COLUMN name TO title"
+vazi schema list <dir>
+# revision 1 [retired] … create table products
+# revision 2 [active]  … rename column products.name to title
+vazi sql <dir> "SELECT title, price FROM products"                       # new shape
+vazi sql <dir> "SELECT name, price FROM products" --revision 1 --allow-retired
+# name | price  →  قلم | 12.75 USD   (same row, old shape)
+```
+
+Nothing was rewritten: `name` and `title` are one `FieldId`. In a
+running server, a v1 session pinned to revision 1 keeps reading and
+writing `name` while v2 sessions use `title`, and revision 1 cannot
+retire until the v1 leases drain. For type changes (cents → money,
+unit changes, split/merge columns) declare a migration manifest with
+forward/inverse transforms — see [MIGRATION_EXAMPLES.md](MIGRATION_EXAMPLES.md) —
+and, for dangerous changes, prove it first through the Verified
+Evolution Gate ([EVOLUTION_FABRIC.md](EVOLUTION_FABRIC.md)).
+
+## Choosing your evolution tool
+
+| Situation | Tool |
+|---|---|
+| Rename / add column with default | Plain DDL — new revision, old clients unaffected |
+| Type or representation change | Migration manifest with classified transforms |
+| Several app generations in production | Compatibility Fabric registration + retirement guard |
+| Dangerous structural change | Verified Evolution Gate evidence + approval |
+| "What breaks if I ship this?" | `vazi compat check <dir> <revision\|migration:id> [--lang ar]` |
+| Test data without personal records | Privacy Data Twin |
+
+Terms are defined in [GLOSSARY.md](GLOSSARY.md); the full design is in
+[ARCHITECTURE.md](ARCHITECTURE.md).

@@ -58,6 +58,7 @@ def collect():
     for rel in [
         "sdk/typescript/package.json",
         "integrations/typescript/package.json",
+        "integrations/typescript/prisma-adapter/package.json",
         "examples/demo-game/package.json",
         "examples/typescript/package.json",
         "tools/vscode-vazi/package.json",

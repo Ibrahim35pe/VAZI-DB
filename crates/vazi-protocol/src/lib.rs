@@ -15,17 +15,22 @@
 pub mod crypto;
 
 use std::io::{Read, Write};
-use vazi_core::{crc32, ErrorCode, Result, VaziError};
+use vazi_core::{crc32, Crc32, ErrorCode, Result, VaziError};
 use vazi_types::Value;
 
 pub const MAGIC: [u8; 4] = *b"EVP1";
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const MIN_SUPPORTED_VERSION: u16 = 1;
 pub const MAX_SUPPORTED_VERSION: u16 = 1;
-/// Default maximum payload size (16 MiB); configurable per server/client.
-pub const DEFAULT_MAX_FRAME: usize = 16 * 1024 * 1024;
-/// Hard cap no configuration may exceed (64 MiB).
-pub const HARD_MAX_FRAME: usize = 64 * 1024 * 1024;
+/// Default maximum payload size (160 MiB): a 128 MiB `BINARY` media
+/// value as a parameter or in a result row fits out of the box, with
+/// headroom for the statement/row framing. Configurable per
+/// server/client (`max_frame` / `VAZI_MAX_FRAME`); lower it on
+/// untrusted networks — a frame is materialised in RAM.
+pub const DEFAULT_MAX_FRAME: usize = 160 * 1024 * 1024;
+/// Hard cap no configuration may exceed: a hard-cap 1 GiB record
+/// plus framing headroom.
+pub const HARD_MAX_FRAME: usize = 1024 * 1024 * 1024 + 16 * 1024 * 1024;
 const HEADER_LEN: usize = 12;
 const CRC_LEN: usize = 4;
 
@@ -81,7 +86,19 @@ pub fn encode_frame(msg_type: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 pub fn write_frame<W: Write>(w: &mut W, msg_type: u8, payload: &[u8]) -> Result<()> {
-    w.write_all(&encode_frame(msg_type, payload))?;
+    // Header, payload and CRC written in parts: sending a 128 MiB
+    // media row must not first copy it into a whole-frame buffer.
+    let mut header = [0u8; HEADER_LEN];
+    header[0..4].copy_from_slice(&MAGIC);
+    header[4] = PROTOCOL_VERSION as u8;
+    header[5] = msg_type;
+    header[8..12].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    let mut crc = Crc32::new();
+    crc.update(&header);
+    crc.update(payload);
+    w.write_all(&header)?;
+    w.write_all(payload)?;
+    w.write_all(&crc.finish().to_be_bytes())?;
     w.flush()?;
     Ok(())
 }
@@ -124,9 +141,10 @@ pub fn read_frame<R: Read>(r: &mut R, max_frame: usize) -> Result<Option<Frame>>
     let mut crc_bytes = [0u8; CRC_LEN];
     r.read_exact(&mut crc_bytes)
         .map_err(|e| protocol_error(format!("truncated frame checksum: {e}")))?;
-    let mut checked = header.to_vec();
-    checked.extend_from_slice(&payload);
-    if crc32(&checked) != u32::from_be_bytes(crc_bytes) {
+    let mut crc = Crc32::new();
+    crc.update(&header);
+    crc.update(&payload);
+    if crc.finish() != u32::from_be_bytes(crc_bytes) {
         return Err(protocol_error("frame CRC32 mismatch"));
     }
     Ok(Some(Frame {
@@ -566,6 +584,22 @@ mod tests {
         bad[13] ^= 0xFF;
         let err = read_frame(&mut std::io::Cursor::new(bad), DEFAULT_MAX_FRAME).unwrap_err();
         assert_eq!(err.code, ErrorCode::ProtocolError);
+    }
+
+    #[test]
+    fn media_frame_above_old_64mib_cap_roundtrips_at_default() {
+        // Media storage: defaults must carry a 128 MiB BINARY value.
+        assert_eq!(DEFAULT_MAX_FRAME, 160 * 1024 * 1024);
+        const { assert!(HARD_MAX_FRAME >= 1024 * 1024 * 1024) };
+        // 65 MiB payload: above the old 64 MiB hard cap.
+        let payload = vec![0xA5u8; 65 * 1024 * 1024];
+        let mut wire = Vec::new();
+        write_frame(&mut wire, msg::QUERY, &payload).unwrap();
+        let frame = read_frame(&mut std::io::Cursor::new(wire), DEFAULT_MAX_FRAME)
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.payload.len(), payload.len());
+        assert_eq!(crc32(&frame.payload), crc32(&payload));
     }
 
     #[test]

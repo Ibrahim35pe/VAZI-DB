@@ -256,10 +256,10 @@ def scene_title(d, t):
 
 def demo_values(t):
     """Returns (v1_str, v2_str, write_phase 0..1)."""
-    p = ease_io(seg(t, 14.1, 15.3))          # the write: 10.50 -> 12.75
-    cents = int(round(lerp(1050, 1275, p)))
-    dollars = lerp(10.50, 12.75, p)
-    return f"{cents}", f"{dollars:.2f}", p
+    p = ease_io(seg(t, 14.1, 15.3))          # the write: 84.50 -> 91.25 points
+    score = int(round(lerp(8450, 9125, p)))
+    points = lerp(84.50, 91.25, p)
+    return f"{score}", f"{points:.2f}", p
 
 def scene_demo(d, t):
     a = fade(t, 9.75, 10.45, 17.05, 17.55)
@@ -274,10 +274,10 @@ def scene_demo(d, t):
     writing = ease(seg(t, 13.7, 14.1)) * (1 - ease(seg(t, 15.6, 16.2)))
 
     app_card(d, v1x, card_y, card_w, card_h, a, "V1", VIOLET,
-             "Old app", "price_cents", v1_val, "cents",
+             "Old app", "score", v1_val, "points",
              highlight=writing * 0.0 + ease(seg(t, 15.0, 15.6)) * (1 - ease(seg(t, 16.4, 17.0))))
     app_card(d, v2x, card_y, card_w, card_h, a, "V2", TEAL,
-             "New app", "price", v2_val, "USD", highlight=writing)
+             "New app", "points + league", v2_val, "gold", highlight=writing)
 
     # centre database
     db_cylinder(d, W/2, card_y, 230, 300, a, glow=0.5 + 0.5 * math.sin(t * 2.2))
@@ -300,13 +300,13 @@ def scene_demo(d, t):
     # equivalence / caption
     cap1 = fade(t, 10.7, 11.3, 13.45, 13.95)
     if cap1 > 0:
-        draw_text(d, W/2, 852, "1050 cents  =  10.50 USD", fmono(52), fade_c(WHITE, cap1))
+        draw_text(d, W/2, 852, "score 8450  =  84.50 points, gold league", fmono(52), fade_c(WHITE, cap1))
         draw_text(d, W/2, 932, "Same data. Same database. No migration break.",
                   fr(40), fade_c(MUTED, cap1))
     cap2 = fade(t, 14.0, 14.6, 17.05, 17.55)
     if cap2 > 0:
-        draw_text(d, W/2, 852, "New app writes 12.75 USD", fb(54), fade_c(TEAL, cap2))
-        draw_text(d, W/2, 932, "Old app reads it back as 1275 cents.",
+        draw_text(d, W/2, 852, "New app writes 91.25 points", fb(54), fade_c(TEAL, cap2))
+        draw_text(d, W/2, 932, "Old app reads it back as score 9125.",
                   fr(40), fade_c(MUTED, cap2))
 
 def scene_arch(d, t):
@@ -318,7 +318,7 @@ def scene_arch(d, t):
     a2 = fade(t, 18.35, 19.0, 21.05, 21.55)
     draw_text(d, W/2, 400, "No SQLite. No Postgres underneath.", fm(52), fade_c(MUTED, a2))
 
-    chips = ["Own storage", "WAL", "MVCC", "SQL", "Rust", "Zero external crates"]
+    chips = ["Own storage", "WAL", "MVCC", "SQL", "GraphQL", "Arabic search"]
     cf = fb(40)
     widths = [text_w(d, c, cf) + 72 for c in chips]
     gap = 26
@@ -390,9 +390,9 @@ def render_poster():
     card_y, card_w, card_h = 745, 500, 340
     # scale card internals are fixed offsets; card_h 340 still fits (value at +238)
     app_card(d, 430, card_y, card_w, card_h, 1.0, "V1", VIOLET,
-             "Old app", "price_cents", "1050", "cents")
+             "Old app", "score", "8450", "points")
     app_card(d, W - 430, card_y, card_w, card_h, 1.0, "V2", TEAL,
-             "New app", "price", "10.50", "USD")
+             "New app", "points + league", "84.50", "gold")
     db_cylinder(d, W/2, card_y, 210, 270, 1.0, glow=0.6)
     flow_dots(d, 430 + card_w/2 + 24, W/2 - 140, card_y - 55, 0.35, 1.0, VIOLET, direction=1)
     flow_dots(d, 430 + card_w/2 + 24, W/2 - 140, card_y + 55, 0.7, 1.0, VIOLET, direction=-1)
@@ -461,7 +461,7 @@ def main():
         "-i", "-",
         "-i", audio_path,
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-profile:v", "high",
-        "-crf", "18", "-preset", "medium",
+        "-crf", "22", "-preset", "medium",
         "-c:a", "aac", "-b:a", "128k",
         "-t", str(DUR), "-movflags", "+faststart",
         "-metadata", "title=Vazi DB — The self-evolving database",

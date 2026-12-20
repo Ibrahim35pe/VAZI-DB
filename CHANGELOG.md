@@ -2,6 +2,46 @@
 
 ## Unreleased (NOT PUBLISHED to any registry)
 
+Feature sweep (2026-12-20): missing database features implemented and
+tested — PostgreSQL wire extended protocol (Parse/Bind/Describe/
+Execute/Close, binary params/results, portal suspension), COPY
+STDIN/STDOUT, LISTEN/UNLISTEN/NOTIFY, CancelRequest, catalog subset
+(information_schema + pg_catalog); real ODBC driver over VZP/1
+(143-check harness vs live server; unixODBC manager load pending CI);
+ADO.NET provider (compile proof pending CI); GraphQL relation fields,
+subscriptions, persisted queries, exact BigInt strings; SQL window
+frames + NTH_VALUE, statement/UPDATE-OF triggers, RETURN NULL,
+FK SET DEFAULT, CREATE OR REPLACE TRIGGER/SEQUENCE, OBJECT and
+LOCALDATE types, CTE column lists, RIGHT/FULL/CROSS/USING/NATURAL
+joins, INTERSECT/EXCEPT, TRUNCATE, CTAS, INSERT DEFAULT VALUES,
+UPDATE FROM / DELETE USING, TEMP tables, ALTER constraint/null/
+default, aggregate FILTER/DISTINCT/string_agg/array_agg/bool_and/
+stddev + GROUPING SETS/ROLLUP/CUBE, scalar function pack, ILIKE /
+IS DISTINCT FROM / ANY / array subscript / bitwise, SELECT FOR
+UPDATE/SHARE with NOWAIT/SKIP LOCKED, strict_group_by option, and
+explicit errors instead of silently ignored SQL options; mTLS client
+certificates, `vazi database rotate-key`, continuous WAL archiving
+with multi-archive PITR restore, multi-process data-dir flock,
+lease persistence across restart; Raft snapshots/log compaction,
+AEAD-authenticated consensus wire, single-server membership changes,
+atomic batches; SDK default max frame raised to 160 MiB for media;
+Prisma generator emits literal @default. Tests: 309 Rust, 16 TS SDK,
+14 Python SDK, 21 TS integrations, 7 Prisma adapter, 143 ODBC checks.
+Still external/pending: registry publishing accounts, CI rerun for
+PHP/Swift/Dart/Docker/Kotlin/JDBC/ADO.NET/unixODBC, real Prisma
+Client, official Vazi trademark check, consensus wired into
+vazi-server write path, schemas/namespaces, stored procedures, RLS.
+
+Documentation completeness pass (2026-12-20): new professional guides —
+docs/ARCHITECTURE.md (deep dive), docs/SQL_REFERENCE.md,
+docs/SECURITY_GUIDE.md (practical hardening), docs/OBSERVABILITY.md,
+docs/TROUBLESHOOTING.md (incl. FAQ), docs/GLOSSARY.md (EN+AR),
+docs/EXAMPLES.md (index); schema-evolution walkthrough expanded;
+OPERATIONS.md stale backup/audit/replication statements corrected;
+CONTRIBUTING.md rewritten (crypto/TLS-only dependency rule, honesty
+rules); README gained a "who is it for" section and a complete
+documentation index. All README links and media references verified.
+
 Rename (2026-12-20): **EVORA DB → Vazi DB** (فازي), Ibrahim's chosen
 name after a preliminary check found EVORA crowded in software
 (docs/TRADEMARK_PRELIMINARY.md; official trademark clearance for

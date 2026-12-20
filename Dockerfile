@@ -23,6 +23,14 @@
 
 # ---- build stage (pinned major versions; bump deliberately) ----
 FROM rust:1-slim-bookworm AS build
+# The slim Rust image ships no C toolchain, but linking the binaries
+# and building the `ring` crate (rustls crypto) both need cc; the
+# first CI docker build failed on exactly that. perl is ring's
+# build-script requirement on some targets.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential pkg-config perl \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
 # Cache mounts keep rebuilds fast; binaries are copied out in the same

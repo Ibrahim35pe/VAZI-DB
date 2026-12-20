@@ -1,28 +1,28 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="900" height="544" viewBox="0 0 900 544" role="img" aria-labelledby="t d">
-<title id="t">VAZI schema evolution</title><desc id="d">A V1 client pinned to revision 1 sees price_cents BIGINT 1050 while a V2 client pinned to revision 2 sees price MONEY USD 10.50, both on one VAZI dataset with the same stable FieldId and lossless transforms both directions. Retiring revision 1 is blocked while a V1 lease is active.</desc>
+<title id="t">VAZI schema evolution</title><desc id="d">A V1 client pinned to revision 1 sees score BIGINT 8450 while a V2 client pinned to revision 2 sees points DECIMAL 84.50 plus a gold league, both on one VAZI dataset with the same stable FieldId and lossless transforms both directions. Retiring revision 1 is blocked while a V1 lease is active.</desc>
 <defs><marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7d8590"/></marker><marker id="arrT" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2dd4bf"/></marker><marker id="arrC" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#58a6ff"/></marker><marker id="arrA" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#e3b341"/></marker><marker id="arrR" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#f85149"/></marker><marker id="arrG" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3fb950"/></marker><marker id="arrP" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#bc8cff"/></marker><marker id="arrK" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#f778ba"/></marker></defs>
 <rect width="900" height="544" fill="#0d1117"/>
 <text x="450.0" y="40" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="27" font-weight="700" fill="#e6edf3" text-anchor="middle" >One dataset, two schema versions — both live</text>
-<text x="450.0" y="64" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#9aa7b4" text-anchor="middle" >Old and new clients read and write the same rows at the same time (§27 demo)</text>
+<text x="450.0" y="64" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#9aa7b4" text-anchor="middle" >Old and new clients read and write the same rows at the same time (game leaderboard)</text>
 <rect x="36" y="96" width="252" height="248" rx="14" fill="#161b22" stroke="#58a6ff" stroke-width="1.6"/>
 <text x="162" y="126" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="17" font-weight="700" fill="#58a6ff" text-anchor="middle" >V1 CLIENT</text>
 <text x="162" y="148" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11.5" font-weight="400" fill="#9aa7b4" text-anchor="middle" >pinned to schema revision 1</text>
 <rect x="54" y="162" width="216" height="64" rx="8" fill="#0d1117" stroke="#30363d" stroke-width="1.2"/>
-<text x="66" y="184" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="12.5" font-weight="500" fill="#e6edf3" text-anchor="start" >products</text>
-<text x="66" y="204" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="12.5" font-weight="500" fill="#e6edf3" text-anchor="start" >  price_cents  BIGINT</text>
+<text x="66" y="184" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="12.5" font-weight="500" fill="#e6edf3" text-anchor="start" >players</text>
+<text x="66" y="204" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="12.5" font-weight="500" fill="#e6edf3" text-anchor="start" >  score  BIGINT</text>
 <text x="162" y="252" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="600" fill="#7d8590" text-anchor="middle" letter-spacing="1.2" >reads</text>
-<text x="162" y="276" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="19" font-weight="700" fill="#e6edf3" text-anchor="middle" >1050</text>
-<text x="162" y="302" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="500" fill="#9aa7b4" text-anchor="middle" >writes 999  ›  V2 sees 9.99</text>
+<text x="162" y="276" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="19" font-weight="700" fill="#e6edf3" text-anchor="middle" >8450</text>
+<text x="162" y="302" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="500" fill="#9aa7b4" text-anchor="middle" >writes 7300  ›  V2 sees 73.00</text>
 <text x="162" y="326" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="400" fill="#7d8590" text-anchor="middle" >lease held while connected</text>
 <rect x="612" y="96" width="252" height="248" rx="14" fill="#161b22" stroke="#2dd4bf" stroke-width="1.6"/>
 <text x="738" y="126" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="17" font-weight="700" fill="#2dd4bf" text-anchor="middle" >V2 CLIENT</text>
 <text x="738" y="148" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11.5" font-weight="400" fill="#9aa7b4" text-anchor="middle" >pinned to schema revision 2</text>
 <rect x="630" y="162" width="216" height="64" rx="8" fill="#0d1117" stroke="#30363d" stroke-width="1.2"/>
-<text x="642" y="184" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="12.5" font-weight="500" fill="#e6edf3" text-anchor="start" >products</text>
-<text x="642" y="204" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="12.5" font-weight="500" fill="#e6edf3" text-anchor="start" >  price  MONEY(USD)</text>
+<text x="642" y="184" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="12.5" font-weight="500" fill="#e6edf3" text-anchor="start" >players</text>
+<text x="642" y="204" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="12.5" font-weight="500" fill="#e6edf3" text-anchor="start" >  points  DECIMAL + league</text>
 <text x="738" y="252" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="600" fill="#7d8590" text-anchor="middle" letter-spacing="1.2" >reads</text>
-<text x="738" y="276" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="19" font-weight="700" fill="#e6edf3" text-anchor="middle" >10.50 USD</text>
-<text x="738" y="302" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="500" fill="#9aa7b4" text-anchor="middle" >writes 12.75 › V1 sees 1275</text>
+<text x="738" y="276" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="19" font-weight="700" fill="#e6edf3" text-anchor="middle" >84.50 + gold</text>
+<text x="738" y="302" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="500" fill="#9aa7b4" text-anchor="middle" >writes 91.25 › V1 sees 9125</text>
 <text x="738" y="326" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="400" fill="#7d8590" text-anchor="middle" >lease held while connected</text>
 <rect x="324" y="96" width="252" height="248" rx="14" fill="#161b22" stroke="#3fb950" stroke-width="1.6"/>
 <text x="450" y="126" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="17" font-weight="700" fill="#3fb950" text-anchor="middle" >VAZI ENGINE</text>
@@ -30,40 +30,40 @@
 <rect x="342" y="162" width="216" height="64" rx="8" fill="#0d1117" stroke="#30363d" stroke-width="1.2"/>
 <text x="450" y="186" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11.5" font-weight="600" fill="#e6edf3" text-anchor="middle" >same FieldId in both revisions</text>
 <text x="450" y="208" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10" font-weight="400" fill="#9aa7b4" text-anchor="middle" >identity survives rename + type change</text>
-<text x="450" y="250" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="11" font-weight="500" fill="#e6edf3" text-anchor="middle" >forward   decimal(price_cents) / 100</text>
-<text x="450" y="272" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="11" font-weight="500" fill="#e6edf3" text-anchor="middle" >inverse   to_int_exact(price × 100)</text>
+<text x="450" y="250" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="11" font-weight="500" fill="#e6edf3" text-anchor="middle" >forward   decimal(score) / 100</text>
+<text x="450" y="272" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="11" font-weight="500" fill="#e6edf3" text-anchor="middle" >inverse   to_int_exact(points × 100)</text>
 <rect x="368" y="288" width="164" height="30" rx="15" fill="#12261a" stroke="#3fb950" stroke-width="1.2"/>
 <text x="450" y="308" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="700" fill="#3fb950" text-anchor="middle" >classified: LOSSLESS ✓</text>
 <line x1="292" y1="190" x2="320" y2="190" stroke="#58a6ff" stroke-width="2.2" marker-end="url(#arrC)"/>
 <line x1="320" y1="222" x2="292" y2="222" stroke="#58a6ff" stroke-width="2.2" marker-end="url(#arrC)"/>
-<text x="306" y="178" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" font-weight="600" fill="#58a6ff" text-anchor="middle" >1050</text>
+<text x="306" y="178" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" font-weight="600" fill="#58a6ff" text-anchor="middle" >8450</text>
 <line x1="580" y1="190" x2="608" y2="190" stroke="#2dd4bf" stroke-width="2.2" marker-end="url(#arrT)"/>
 <line x1="608" y1="222" x2="580" y2="222" stroke="#2dd4bf" stroke-width="2.2" marker-end="url(#arrT)"/>
-<text x="594" y="178" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" font-weight="600" fill="#2dd4bf" text-anchor="middle" >10.50</text>
+<text x="594" y="178" font-family="'SF Mono',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" font-weight="600" fill="#2dd4bf" text-anchor="middle" >84.50</text>
 <rect x="36" y="372" width="828" height="118" rx="14" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
 <text x="58" y="398" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="700" fill="#e3b341" text-anchor="start" letter-spacing="1.6" >WHAT HAPPENS, STEP BY STEP</text>
 <circle cx="71" cy="428" r="13" fill="#1c2128" stroke="#e3b341" stroke-width="1.4"/>
 <text x="71" y="433" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#e3b341" text-anchor="middle" >1</text>
-<text x="92" y="424" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="650" fill="#e6edf3" text-anchor="start" >V1 writes 1050</text>
+<text x="92" y="424" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="650" fill="#e6edf3" text-anchor="start" >V1 writes score 8450</text>
 <text x="92" y="443" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="start" >stored once, as the</text>
 <text x="92" y="459" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="start" >canonical value</text>
 <line x1="240" y1="428" x2="256" y2="428" stroke="#7d8590" stroke-width="1.8" marker-end="url(#arr)"/>
 <circle cx="275" cy="428" r="13" fill="#1c2128" stroke="#e3b341" stroke-width="1.4"/>
 <text x="275" y="433" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#e3b341" text-anchor="middle" >2</text>
-<text x="296" y="424" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="650" fill="#e6edf3" text-anchor="start" >V2 reads 10.50 USD</text>
+<text x="296" y="424" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="650" fill="#e6edf3" text-anchor="start" >V2 reads 84.50 + gold</text>
 <text x="296" y="443" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="start" >projected through the</text>
 <text x="296" y="459" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="start" >forward transform</text>
 <line x1="444" y1="428" x2="460" y2="428" stroke="#7d8590" stroke-width="1.8" marker-end="url(#arr)"/>
 <circle cx="479" cy="428" r="13" fill="#1c2128" stroke="#e3b341" stroke-width="1.4"/>
 <text x="479" y="433" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#e3b341" text-anchor="middle" >3</text>
-<text x="500" y="424" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="650" fill="#e6edf3" text-anchor="start" >V2 writes 12.75 USD</text>
+<text x="500" y="424" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="650" fill="#e6edf3" text-anchor="start" >V2 writes 91.25 points</text>
 <text x="500" y="443" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="start" >V1 immediately</text>
-<text x="500" y="459" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="start" >reads 1275</text>
+<text x="500" y="459" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="start" >reads score 9125</text>
 <line x1="648" y1="428" x2="664" y2="428" stroke="#7d8590" stroke-width="1.8" marker-end="url(#arr)"/>
 <circle cx="683" cy="428" r="13" fill="#1c2128" stroke="#e3b341" stroke-width="1.4"/>
 <text x="683" y="433" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#e3b341" text-anchor="middle" >4</text>
 <text x="704" y="424" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="650" fill="#e6edf3" text-anchor="start" >Retire rev 1?  Blocked</text>
 <text x="704" y="443" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="start" >while a V1 lease is active;</text>
 <text x="704" y="459" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#9aa7b4" text-anchor="start" >allowed after disconnect</text>
-<text x="450" y="522" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" font-weight="400" fill="#9aa7b4" text-anchor="middle" >Exact arithmetic only — a fractional cent is an error, never a silent rounding.  Lossy transforms need an explicit policy.</text>
+<text x="450" y="522" font-family="Inter,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" font-weight="400" fill="#9aa7b4" text-anchor="middle" >Exact arithmetic only — a fractional score is an error, never a silent rounding.  Lossy transforms need an explicit policy.</text>
 </svg>

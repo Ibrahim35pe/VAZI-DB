@@ -33,8 +33,9 @@ offset  size  field
 12+n    4     CRC-32 (IEEE) of header+payload, u32 big-endian
 ```
 
-Max payload: 16 MiB by default (`max_frame` config / `VAZI_MAX_FRAME`),
-hard cap 64 MiB. Bad magic, unknown frame version, nonzero reserved
+Max payload: 160 MiB by default (`max_frame` config / `VAZI_MAX_FRAME`;
+sized so a 128 MiB `BINARY` media value fits — docs/MEDIA_STORAGE.md),
+hard cap 1 GiB + 16 MiB. Bad magic, unknown frame version, nonzero reserved
 byte, oversized length, truncated frame or CRC mismatch → `ERROR`
 code 1012 (or 1004 for version), `fatal=true`, connection closed.
 
@@ -193,10 +194,10 @@ prepared, transaction, ping/heartbeat, close, errors with codes.
 - Rust: `sdk/rust` (`vazi-rs`) ✅ tested vs live server
 - TypeScript: `sdk/typescript` (`@vazi/database`, Node `net`, `.d.ts`) ✅ tested
 - Python: `sdk/python` (`vazi-python`, stdlib socket) ✅ tested
-- Go/Java/Kotlin/PHP/.NET/Swift/Dart: source-complete since Phase 10
-  but **UNTESTED-NO-TOOLCHAIN** (no toolchains on this machine — see
-  docs/TOOLCHAINS.md and docs/DEVELOPER_TOOLS.md); never compiled or
-  run, and not claimed as working until their tests pass.
+- Go/Java/.NET: compiled and passed in first GitHub CI run
+  (2026-12-20). Kotlin: compile-verified locally after fixes, CI
+  rerun pending. PHP/Swift/Dart: fixes applied after first CI
+  failures, rerun pending — not yet claimed green.
 
 Conformance scenario shared by the three tested SDKs:
 `sdk/conformance/SCENARIO.md`; runner `sdk/conformance/run.sh`.

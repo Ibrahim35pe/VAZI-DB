@@ -12,6 +12,7 @@ use Vazi\Money;
 use Vazi\Percentage;
 use Vazi\Uuid;
 use Vazi\Values;
+use Vazi\VaziError;
 use PHPUnit\Framework\TestCase;
 
 final class ClientTest extends TestCase
@@ -38,6 +39,16 @@ final class ClientTest extends TestCase
         // i128 beyond PHP int range, via decimal strings.
         $big = new Money('-1267650600228229401496703205376', 'EGP'); // -(2^100)
         self::assertSame($big->minor, Values::decode(Values::encode($big))->minor);
+    }
+
+    public function testVaziErrorCode(): void
+    {
+        // Regression: VaziError must not redeclare Exception::$code with a
+        // type (fatal at class load); $code and getCode() must agree.
+        $e = new VaziError(1012, 'boom');
+        self::assertSame(1012, $e->code);
+        self::assertSame(1012, $e->getCode());
+        self::assertSame('[VAZI-1012] boom', $e->getMessage());
     }
 
     public function testFrameHeader(): void

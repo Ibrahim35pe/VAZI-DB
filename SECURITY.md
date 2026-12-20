@@ -20,8 +20,12 @@ fails closed rather than silently downgrading.
   self-signed dev certificate, pass its exact `cert.pem` as the CA
   (pinning). **There is no insecure/skip-verify mode.** Without TLS
   configured, passwords and tokens cross the wire in cleartext —
-  loopback or trusted network only. No mTLS/client certificates,
-  no OCSP/CRL checking; self-signed certificates are for
+  loopback or trusted network only. Optional mTLS client
+  certificates (`tls_client_ca`, `VAZI_TLS_CLIENT_CA`;
+  `tls_require_client_cert` to require them) are verified with
+  rustls `WebPkiClientVerifier` on every TLS listener and recorded
+  by subject/fingerprint; user/token auth still applies on top.
+  No OCSP/CRL checking; self-signed certificates are for
   development, not production identity.
 - **Passwords**: Argon2id, PHC string storage, OWASP parameters
   (m=19 MiB, t=2, p=1; configurable via `VAZI_ARGON2_*`). Legacy
@@ -47,8 +51,13 @@ fails closed rather than silently downgrading.
   never stored in the config file. Wrong key or tampered
   page/frame fails closed; an encrypted database without the key
   (or a plaintext one with a key) refuses to open. Convert offline
-  with `vazi database encrypt|decrypt` (server stopped); that is
-  also the current key-rotation path. `users.txt`/`tokens.txt`/
+  with `vazi database encrypt|decrypt` (server stopped), and
+  rotate offline with `vazi database rotate-key` (old key from
+  `VAZI_ENCRYPTION_*`, new key from `VAZI_NEW_ENCRYPTION_*`;
+  crash-safe temp-file + verify + atomic rename, old key rejected
+  afterwards). One process per data directory is enforced by an
+  advisory `flock` on `<data-dir>/vazi.lock`, so a second server
+  or CLI opener fails naming the holder pid. `users.txt`/`tokens.txt`/
   `audit.log` are not encrypted (0600; hashes only). Backups can be
   sealed with `backup create|incremental --encrypt`
   (`VAZI_BACKUP_PASSPHRASE`); hot backups encrypt with the

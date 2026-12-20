@@ -8,9 +8,19 @@ namespace Vazi;
 /** Error with the stable VAZI numeric code. */
 final class VaziError extends \RuntimeException
 {
-    public function __construct(public int $code, string $message)
+    // Exception::$code is untyped (protected, no type), and PHP property
+    // types are invariant: redeclaring it as `public int $code` (e.g. via
+    // constructor promotion) is a fatal error at class-load time
+    // ("Type of VaziError::$code must not be defined"). Keep the property
+    // untyped, widen it to public to preserve the documented $code API,
+    // and type only the constructor parameter.
+    /** @var int */
+    public $code;
+
+    public function __construct(int $code, string $message)
     {
-        parent::__construct("[VAZI-$code] $message");
+        $this->code = $code;
+        parent::__construct("[VAZI-$code] $message", $code);
     }
 }
 
@@ -26,7 +36,7 @@ final class ConnectOptions
         public string $clientName = 'vazi-php',
         public string $clientVersion = '0.1.0',
         public bool $allowRetired = false,
-        public int $maxFrame = 16 * 1024 * 1024,
+        public int $maxFrame = 160 * 1024 * 1024,
         public float $timeoutSeconds = 10.0,
     ) {
     }

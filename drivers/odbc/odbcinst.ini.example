@@ -1,0 +1,9 @@
+# unixODBC driver registration example.
+# Install the built library somewhere stable, then merge this into
+# /etc/odbcinst.ini (system) or ~/.odbcinst.ini (per user), adjusting
+# the Driver path. Check with: odbcinst -q -d
+[VAZI]
+Description = VAZI DB ODBC driver (VZP/1)
+Driver = /usr/local/lib/libvazi_odbc.so
+Setup = /usr/local/lib/libvazi_odbc.so
+UsageCount = 1

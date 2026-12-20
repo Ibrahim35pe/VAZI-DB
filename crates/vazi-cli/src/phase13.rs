@@ -32,12 +32,21 @@
 //! PITR: the manifest records `base_lsn` (the checkpoint LSN captured in
 //! the data file). Writes after the backup land in `wal.log` with LSNs
 //! above `base_lsn`; `backup archive-wal` copies that WAL segment out
-//! with checksums. `backup restore --wal-archive <file> --target-lsn N`
-//! restores the base files and installs only WAL frames with
-//! `lsn <= N`; on open, recovery replays committed transactions whose
-//! Commit frame is within the target and discards the rest. Targets
-//! below `base_lsn` are rejected: the base already contains that state
-//! and VAZI has no undo log to go further back.
+//! with checksums, and a server configured with `wal_archive_dir`
+//! does so continuously (whole-segment snapshots, complete frames
+//! only). `backup restore --wal-archive <file> [--wal-archive
+//! <file>...] --target-lsn N` restores the base files and installs
+//! only WAL frames with `lsn <= N` (multiple plaintext archives are
+//! merged and deduplicated by LSN; encrypted archives are
+//! offset-bound, so only snapshots of one segment can be combined —
+//! see `install_wal_archives`); on open, recovery replays committed
+//! transactions whose Commit frame is within the target and
+//! discards the rest. Targets below `base_lsn` are rejected: the
+//! base already contains that state and VAZI has no undo log to go
+//! further back. An archive whose first frame is past
+//! `base_lsn + 1` (a checkpoint truncated the intervening frames)
+//! is rejected instead of silently restoring a state with missing
+//! transactions.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -48,11 +57,11 @@ pub const HELP: &str = "vazi backup create <data-dir> <backup-dir> [--encrypt]\n
     vazi backup incremental <data-dir> <backup-dir> --base <previous-backup-dir> [--encrypt]\n  \
     vazi backup list <backups-root>\n  \
     vazi backup verify <backup-dir>\n  \
-    vazi backup restore <backup-dir> <dest-data-dir> [--incremental <dir>]... [--wal-archive <file>] [--target-lsn N] [--force]\n  \
+    vazi backup restore <backup-dir> <dest-data-dir> [--incremental <dir>]... [--wal-archive <file>]... [--target-lsn N] [--force]\n  \
     vazi backup archive-wal <data-dir> <archive-dir>\n  \
     vazi backup export <data-dir> <out.sql> [--schema-only]\n  \
     vazi audit list <data-dir> [--limit N] [--category auth|permission|schema|migration|backup|restore|admin]\n  \
-    vazi database create <root> <name> | list <root> | encrypt <data-dir> | decrypt <data-dir>\n  \
+    vazi database create <root> <name> | list <root> | encrypt <data-dir> | decrypt <data-dir> | rotate-key <data-dir>\n  \
     vazi diagnostics <data-dir>";
 
 type CmdResult = Result<(), String>;
@@ -827,23 +836,170 @@ fn backup_verify(backup_dir: &Path) -> CmdResult {
     Ok(())
 }
 
-/// Parse WAL frames, returning (first_lsn, last_lsn, frame byte ranges).
-fn wal_frames(data: &[u8]) -> Result<Vec<(u64, usize, usize)>, String> {
-    let mut frames = Vec::new();
-    let mut pos = 0usize;
-    while pos < data.len() {
-        if data.len() - pos < 8 {
-            break; // torn tail: stop, like recovery
+/// Install archived WAL frames into `<dest>/wal.log` for PITR:
+/// frames with `lsn <= target_lsn` (all frames when no target),
+/// returning the highest LSN installed.
+///
+/// - Plaintext archives: several `--wal-archive` files are merged
+///   and deduplicated by LSN (continuous-archiving snapshots of one
+///   segment overlap; segments from before/after a checkpoint
+///   chain in LSN order). The same LSN with different bytes in two
+///   archives is corruption and fails.
+/// - Encrypted archives: frames are AEAD-bound to their byte
+///   offset, so archives can only be combined when they are
+///   snapshots of the same segment (one a byte-prefix of another;
+///   the longest wins). Different segments cannot be chained into
+///   one WAL — restore from a base backup taken after the
+///   checkpoint instead. Filtering to a target LSN needs the key
+///   (`VAZI_ENCRYPTION_PASSPHRASE`/`VAZI_ENCRYPTION_KEY_HEX`, as for
+///   opening the restored database); without a target and without
+///   a key the archive is installed verbatim and recovery discards
+///   any torn tail.
+/// - A gap between `chain_through` (base/incremental state) and the
+///   first archived frame that would be applied means a checkpoint
+///   truncated the intervening frames: refuse rather than restore
+///   a state silently missing transactions.
+fn install_wal_archives(
+    dest: &Path,
+    archives: &[PathBuf],
+    target_lsn: Option<u64>,
+    chain_through: u64,
+) -> Result<u64, String> {
+    let target = target_lsn.unwrap_or(u64::MAX);
+    let mut blobs: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    for archive in archives {
+        let data = std::fs::read(archive)
+            .map_err(|e| format!("cannot read WAL archive {}: {e}", archive.display()))?;
+        // Verify sidecar checksum when present.
+        let sidecar = PathBuf::from(format!("{}.sha256", archive.display()));
+        if let Ok(text) = std::fs::read_to_string(&sidecar) {
+            if let Some((expected, _)) = text.trim().split_once("  ") {
+                if sha256_hex(&data) != expected {
+                    return Err(format!(
+                        "WAL archive {} checksum mismatch (corrupt archive)",
+                        archive.display()
+                    ));
+                }
+            }
         }
-        let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-        if len > 64 * 1024 * 1024 || pos + 8 + len > data.len() || len < 17 {
-            break;
-        }
-        let lsn = u64::from_le_bytes(data[pos + 8..pos + 16].try_into().unwrap());
-        frames.push((lsn, pos, pos + 8 + len));
-        pos += 8 + len;
+        blobs.push((archive.clone(), data));
     }
-    Ok(frames)
+    let encrypted = |data: &[u8]| data.len() >= 16 && &data[..16] == vazi_wal::ENC_WAL_HEADER;
+    let any_encrypted = blobs.iter().any(|(_, data)| encrypted(data));
+    let any_plain = blobs
+        .iter()
+        .any(|(_, data)| !encrypted(data) && !data.is_empty());
+    if any_encrypted && any_plain {
+        return Err(
+            "WAL archives mix encrypted and plaintext segments; they cannot come from one database state"
+                .into(),
+        );
+    }
+    let mut applied_through = chain_through;
+    if any_encrypted {
+        // Same-segment snapshots only: keep the longest blob, and
+        // require every other to be its byte-prefix.
+        blobs.sort_by_key(|(_, data)| data.len());
+        let (longest_path, longest) = blobs.last().unwrap().clone();
+        for (path, data) in &blobs[..blobs.len() - 1] {
+            if !longest.starts_with(data) {
+                return Err(format!(
+                    "encrypted WAL archives {} and {} are different segments (a checkpoint intervened); \
+                     encrypted frames are bound to their byte offset and cannot be chained — \
+                     restore from a base backup taken after that checkpoint, or pass a single --wal-archive",
+                    path.display(),
+                    longest_path.display()
+                ));
+            }
+        }
+        let key = db_encryption_key(dest);
+        let installed = match (&key, target_lsn) {
+            (Ok(Some(key)), _) => {
+                let frames =
+                    vazi_wal::frames_in_snapshot(&longest, Some(key)).map_err(|e| e.to_string())?;
+                check_archive_gap(&frames, target, chain_through)?;
+                let mut out = vazi_wal::ENC_WAL_HEADER.to_vec();
+                for (lsn, start, end) in &frames {
+                    if *lsn <= target {
+                        // Frames are a contiguous prefix in LSN
+                        // order, so original offsets are preserved.
+                        out.extend_from_slice(&longest[*start..*end]);
+                        applied_through = applied_through.max(*lsn);
+                    }
+                }
+                out
+            }
+            (_, Some(_)) => {
+                return Err(
+                    "PITR to a target LSN from an encrypted WAL archive needs the key: \
+                     set VAZI_ENCRYPTION_PASSPHRASE or VAZI_ENCRYPTION_KEY_HEX"
+                        .into(),
+                );
+            }
+            _ => longest.clone(),
+        };
+        std::fs::write(dest.join("wal.log"), &installed).map_err(|e| e.to_string())?;
+        return Ok(applied_through);
+    }
+    // Plaintext: merge + dedup by LSN.
+    let mut by_lsn: std::collections::BTreeMap<u64, Vec<u8>> = std::collections::BTreeMap::new();
+    for (path, data) in &blobs {
+        let frames = vazi_wal::frames_in_snapshot(data, None).map_err(|e| e.to_string())?;
+        for (lsn, start, end) in frames {
+            let frame = data[start..end].to_vec();
+            match by_lsn.get(&lsn) {
+                Some(existing) if *existing != frame => {
+                    return Err(format!(
+                        "WAL archive {} has different bytes for LSN {lsn} than another archive (corrupt or mixed databases)",
+                        path.display()
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    by_lsn.insert(lsn, frame);
+                }
+            }
+        }
+    }
+    let frames: Vec<(u64, usize, usize)> = by_lsn.keys().map(|lsn| (*lsn, 0, 0)).collect();
+    check_archive_gap(&frames, target, chain_through)?;
+    let mut out = Vec::new();
+    for (lsn, frame) in &by_lsn {
+        if *lsn <= target {
+            out.extend_from_slice(frame);
+            applied_through = applied_through.max(*lsn);
+        }
+    }
+    std::fs::write(dest.join("wal.log"), &out).map_err(|e| e.to_string())?;
+    Ok(applied_through)
+}
+
+/// Refuse PITR when the first frame that would be applied starts
+/// after `chain_through + 1`: the intervening frames are missing
+/// (checkpointed away before archiving), so the restored state
+/// would silently miss committed transactions.
+fn check_archive_gap(
+    frames: &[(u64, usize, usize)],
+    target: u64,
+    chain_through: u64,
+) -> Result<(), String> {
+    if let Some(first_applied) = frames
+        .iter()
+        .map(|(lsn, _, _)| *lsn)
+        .filter(|lsn| *lsn > chain_through && *lsn <= target)
+        .min()
+    {
+        if first_applied > chain_through + 1 {
+            return Err(format!(
+                "WAL archive gap: restored state is at LSN {chain_through} but the first archived frame is LSN {first_applied}; \
+                 frames {}..{} were checkpointed away before archiving — take a fresh base backup after the checkpoint, \
+                 or archive continuously (wal_archive_dir) so no segment is missed",
+                chain_through + 1,
+                first_applied - 1
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn archive_wal(data_dir: &Path, archive_dir: &Path) -> CmdResult {
@@ -851,19 +1007,20 @@ fn archive_wal(data_dir: &Path, archive_dir: &Path) -> CmdResult {
     let data =
         std::fs::read(&wal_path).map_err(|_| format!("no wal.log in {}", data_dir.display()))?;
     let key = db_encryption_key(data_dir)?;
-    let frames = vazi_wal::frame_ranges(&wal_path, key.as_ref()).map_err(|e| e.to_string())?;
-    if frames.is_empty() {
-        return Err("WAL is empty (nothing since the last checkpoint/backup to archive)".into());
-    }
-    let first = frames.first().unwrap().0;
-    let last = frames.last().unwrap().0;
+    // Only complete, verified frames are archived: a torn or
+    // partially-appended tail frame is cut, never copied.
+    let snapshot = vazi_wal::snapshot_range(&data, key.as_ref())
+        .map_err(|e| e.to_string())?
+        .ok_or("WAL is empty (nothing since the last checkpoint/backup to archive)")?;
+    let (first, last) = (snapshot.first_lsn, snapshot.last_lsn);
+    let data = &data[..snapshot.valid_len];
     std::fs::create_dir_all(archive_dir).map_err(|e| e.to_string())?;
     let name = format!("wal-{first}-{last}.log");
     let dest = archive_dir.join(&name);
-    std::fs::write(&dest, &data).map_err(|e| e.to_string())?;
+    std::fs::write(&dest, data).map_err(|e| e.to_string())?;
     std::fs::write(
         archive_dir.join(format!("{name}.sha256")),
-        format!("{}  {}\n", sha256_hex(&data), name),
+        format!("{}  {}\n", sha256_hex(data), name),
     )
     .map_err(|e| e.to_string())?;
     audit(
@@ -884,7 +1041,7 @@ fn archive_wal(data_dir: &Path, archive_dir: &Path) -> CmdResult {
 fn backup_restore(
     backup_dir: &Path,
     dest: &Path,
-    wal_archive: Option<&Path>,
+    wal_archives: &[PathBuf],
     target_lsn: Option<u64>,
     force: bool,
     incrementals: &[PathBuf],
@@ -901,7 +1058,7 @@ fn backup_restore(
         &materialized,
         &manifest,
         dest,
-        wal_archive,
+        wal_archives,
         target_lsn,
         force,
         incrementals,
@@ -918,7 +1075,7 @@ fn backup_restore_inner(
     materialized: &Path,
     manifest: &HashMap<String, String>,
     dest: &Path,
-    wal_archive: Option<&Path>,
+    wal_archives: &[PathBuf],
     target_lsn: Option<u64>,
     force: bool,
     incrementals: &[PathBuf],
@@ -1021,31 +1178,8 @@ fn backup_restore_inner(
 
     // PITR: replace wal.log with archived frames up to the target LSN.
     let mut applied_through = chain_through;
-    if let Some(archive) = wal_archive {
-        let data = std::fs::read(archive)
-            .map_err(|e| format!("cannot read WAL archive {}: {e}", archive.display()))?;
-        // Verify sidecar checksum when present.
-        let sidecar = PathBuf::from(format!("{}.sha256", archive.display()));
-        if let Ok(text) = std::fs::read_to_string(&sidecar) {
-            if let Some((expected, _)) = text.trim().split_once("  ") {
-                if sha256_hex(&data) != expected {
-                    return Err(format!(
-                        "WAL archive {} checksum mismatch (corrupt archive)",
-                        archive.display()
-                    ));
-                }
-            }
-        }
-        let frames = wal_frames(&data)?;
-        let target = target_lsn.unwrap_or(u64::MAX);
-        let mut filtered = Vec::new();
-        for (lsn, start, end) in &frames {
-            if *lsn <= target {
-                filtered.extend_from_slice(&data[*start..*end]);
-                applied_through = applied_through.max(*lsn);
-            }
-        }
-        std::fs::write(dest.join("wal.log"), &filtered).map_err(|e| e.to_string())?;
+    if !wal_archives.is_empty() {
+        applied_through = install_wal_archives(dest, wal_archives, target_lsn, chain_through)?;
     } else if target_lsn.is_some() {
         return Err(
             "--target-lsn needs --wal-archive (the backup WAL alone cannot reach past base_lsn)"
@@ -1167,7 +1301,7 @@ fn backup_command(args: &[String]) -> CmdResult {
             Ok(())
         }
         [cmd, backup_dir, dest, rest @ ..] if cmd == "restore" => {
-            let mut wal_archive: Option<PathBuf> = None;
+            let mut wal_archives: Vec<PathBuf> = Vec::new();
             let mut target_lsn: Option<u64> = None;
             let mut force = false;
             let mut incrementals: Vec<PathBuf> = Vec::new();
@@ -1175,7 +1309,7 @@ fn backup_command(args: &[String]) -> CmdResult {
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--wal-archive" => {
-                        wal_archive = Some(PathBuf::from(
+                        wal_archives.push(PathBuf::from(
                             rest.get(i + 1).ok_or("--wal-archive needs a file")?,
                         ));
                         i += 2;
@@ -1205,7 +1339,7 @@ fn backup_command(args: &[String]) -> CmdResult {
             backup_restore(
                 Path::new(backup_dir),
                 Path::new(dest),
-                wal_archive.as_deref(),
+                &wal_archives,
                 target_lsn,
                 force,
                 &incrementals,
@@ -1263,10 +1397,150 @@ fn audit_command(args: &[String]) -> CmdResult {
 // Phase B: database create/list/encrypt/decrypt + diagnostics
 // ---------------------------------------------------------------------------
 
+/// Pid of a server that a pidfile claims is running on `dir`
+/// (`vazi-server.pid` is what `vazi server start` writes; `vazi.pid`
+/// is the legacy name older tooling checked). Diagnostic pre-check
+/// only — the data-directory flock is the authoritative guard, and
+/// it also covers servers started without a pidfile.
+fn running_server_pid(dir: &Path) -> Option<String> {
+    for name in ["vazi-server.pid", "vazi.pid"] {
+        if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
+            if let Some(pid) = text.lines().find_map(|l| l.strip_prefix("pid=")) {
+                let pid = pid.trim();
+                #[cfg(unix)]
+                if Path::new(&format!("/proc/{pid}")).exists() {
+                    return Some(pid.to_string());
+                }
+                #[cfg(not(unix))]
+                return Some(pid.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn refuse_if_server_running(dir: &Path, action: &str) -> Result<(), String> {
+    if let Some(pid) = running_server_pid(dir) {
+        return Err(format!(
+            "server pid {pid} appears to be running on {}; stop it before {action} \
+             (if that pid is stale/reused, remove the pidfile in the data directory)",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Encryption key from one env-var pair. Both set is refused: for
+/// key rotation, silently preferring one could rotate to (or from)
+/// a key the operator did not intend.
+fn encryption_from_env_pair(
+    passphrase_var: &str,
+    key_hex_var: &str,
+) -> Result<Option<vazi_storage::EncryptionKey>, String> {
+    let passphrase = std::env::var(passphrase_var).ok().filter(|v| !v.is_empty());
+    let key_hex = std::env::var(key_hex_var).ok().filter(|v| !v.is_empty());
+    match (passphrase, key_hex) {
+        (Some(_), Some(_)) => Err(format!(
+            "both {passphrase_var} and {key_hex_var} are set; unset one so the intended key is unambiguous"
+        )),
+        (Some(pass), None) => Ok(Some(vazi_storage::EncryptionKey::Passphrase(pass))),
+        (None, Some(hex)) => vazi_crypto::key_from_hex(&hex)
+            .map(|key| Some(vazi_storage::EncryptionKey::RawKey(key)))
+            .map_err(|e| format!("{key_hex_var}: {e}")),
+        (None, None) => Ok(None),
+    }
+}
+
+/// `vazi database rotate-key <data-dir>`: offline at-rest key
+/// rotation. Old key from VAZI_ENCRYPTION_PASSPHRASE /
+/// VAZI_ENCRYPTION_KEY_HEX, new key from
+/// VAZI_NEW_ENCRYPTION_PASSPHRASE / VAZI_NEW_ENCRYPTION_KEY_HEX
+/// (environment only, never argv/config). After the storage-level
+/// rotation, reopen through the SQL layer with the new key and
+/// count catalog tables/rows, and confirm the old key no longer
+/// opens the database, before reporting success.
+fn database_rotate_key(dir: &Path) -> Result<(), String> {
+    if !dir.join("data.vazi").exists() {
+        return Err(format!("no VAZI database at {}", dir.display()));
+    }
+    refuse_if_server_running(dir, "rotating the encryption key")?;
+    let old = encryption_from_env_pair("VAZI_ENCRYPTION_PASSPHRASE", "VAZI_ENCRYPTION_KEY_HEX")?
+        .ok_or("set the current key in VAZI_ENCRYPTION_PASSPHRASE or VAZI_ENCRYPTION_KEY_HEX")?;
+    let new = encryption_from_env_pair(
+        "VAZI_NEW_ENCRYPTION_PASSPHRASE",
+        "VAZI_NEW_ENCRYPTION_KEY_HEX",
+    )?
+    .ok_or("set the new key in VAZI_NEW_ENCRYPTION_PASSPHRASE or VAZI_NEW_ENCRYPTION_KEY_HEX")?;
+    let pages = vazi_storage::Database::rotate_key(dir, &old, &new).map_err(|e| e.to_string())?;
+    // Catalog/data proof under the new key through the SQL layer.
+    let counts = {
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "vazi".to_string());
+        let db = vazi_sql::VaziDb::open_named_with_encryption(dir, &name, Some(new.clone()))
+            .map_err(|e| format!("rotation done but reopening with the new key failed: {e}"))?;
+        let catalog = db.catalog_snapshot();
+        let mut session = db.session();
+        let mut counts = Vec::new();
+        for table in &catalog.tables {
+            if table.active_columns().is_empty() {
+                continue;
+            }
+            let result = session
+                .execute(&format!("SELECT COUNT(*) FROM {}", table.name), &[])
+                .map_err(|e| e.to_string())?;
+            let count = match result.rows.first().and_then(|r| r.first()) {
+                Some(Value::Int64(n)) => *n as u64,
+                Some(Value::UInt64(n)) => *n,
+                _ => 0,
+            };
+            counts.push((table.name.clone(), count));
+        }
+        counts
+    };
+    // The old key must be dead now (unless old and new are the same
+    // raw key material, where rotation only re-sealed pages).
+    let same_raw_key = match (&old, &new) {
+        (vazi_storage::EncryptionKey::RawKey(a), vazi_storage::EncryptionKey::RawKey(b)) => {
+            a.0 == b.0
+        }
+        _ => false,
+    };
+    if !same_raw_key {
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "vazi".to_string());
+        if vazi_sql::VaziDb::open_named_with_encryption(dir, &name, Some(old.clone())).is_ok() {
+            return Err(
+                "rotation verification failed: the old key still opens the database".into(),
+            );
+        }
+    }
+    audit(
+        dir,
+        "admin",
+        "rotate-key",
+        "success",
+        &format!("pages={pages} tables={}", counts.len()),
+    );
+    println!(
+        "encryption key rotated at {} pages={pages} verified with new key (old key rejected):",
+        dir.display()
+    );
+    for (table, count) in counts {
+        println!("  {table}: {count} row(s)");
+    }
+    Ok(())
+}
+
 fn database_command(args: &[String]) -> Result<(), String> {
     let (sub, rest) = args
         .split_first()
-        .ok_or("usage: vazi database create <root> <name> | list <root> | encrypt <data-dir> | decrypt <data-dir>")?;
+        .ok_or("usage: vazi database create <root> <name> | list <root> | encrypt <data-dir> | decrypt <data-dir> | rotate-key <data-dir>")?;
     match sub.as_str() {
         "create" => {
             let root = Path::new(
@@ -1340,17 +1614,9 @@ fn database_command(args: &[String]) -> Result<(), String> {
             );
             let encryption = vazi_storage::DatabaseConfig::encryption_from_env()
                 .ok_or("set VAZI_ENCRYPTION_PASSPHRASE or VAZI_ENCRYPTION_KEY_HEX")?;
-            // Refuse while a server pidfile says it is running.
-            if let Ok(pid_text) = std::fs::read_to_string(dir.join("vazi.pid")) {
-                if let Some(pid) = pid_text.lines().find_map(|l| l.strip_prefix("pid=")) {
-                    if Path::new(&format!("/proc/{pid}")).exists() {
-                        return Err(format!(
-                            "server pid {pid} is running on {}; stop it before converting encryption",
-                            dir.display()
-                        ));
-                    }
-                }
-            }
+            // Refuse while a server pidfile says it is running
+            // (the data-directory lock is the authoritative guard).
+            refuse_if_server_running(dir, "converting encryption")?;
             if sub == "encrypt" {
                 vazi_storage::Database::encrypt_existing(dir, &encryption)
                     .map_err(|e| e.to_string())?;
@@ -1365,8 +1631,14 @@ fn database_command(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        "rotate-key" => {
+            let dir = Path::new(rest.first().ok_or(
+                "usage: vazi database rotate-key <data-dir> (old key: VAZI_ENCRYPTION_PASSPHRASE|VAZI_ENCRYPTION_KEY_HEX; new key: VAZI_NEW_ENCRYPTION_PASSPHRASE|VAZI_NEW_ENCRYPTION_KEY_HEX; server must be stopped)",
+            )?);
+            database_rotate_key(dir)
+        }
         other => Err(format!(
-            "unknown database command {other}; expected create|list|encrypt|decrypt"
+            "unknown database command {other}; expected create|list|encrypt|decrypt|rotate-key"
         )),
     }
 }
@@ -1422,20 +1694,27 @@ fn diagnostics_command(args: &[String]) -> Result<(), String> {
         Err(e) => println!("wal_health=error detail={e}"),
     }
     // Server running? Then do not open the database from this process.
-    let server_running = std::fs::read_to_string(dir.join("vazi.pid"))
-        .ok()
-        .and_then(|text| {
-            text.lines()
-                .find_map(|l| l.strip_prefix("pid=").map(|p| p.to_string()))
-        })
-        .map(|pid| Path::new(&format!("/proc/{pid}")).exists())
-        .unwrap_or(false);
-    println!("server_running={server_running}");
-    if server_running {
+    let server_pid = running_server_pid(dir);
+    println!("server_running={}", server_pid.is_some());
+    if let Some(pid) = &server_pid {
+        println!("server_pid={pid}");
         println!("catalog=skipped (server running; use vazi query / metrics endpoint)");
         return Ok(());
     }
-    let db = vazi_sql::VaziDb::open(dir).map_err(|e| e.to_string())?;
+    if let Some(holder) = vazi_storage::dir_lock::holder_pid(dir) {
+        println!("data_dir_lock_holder_pid={holder} (diagnostic; stale after a crash)");
+    }
+    let db = match vazi_sql::VaziDb::open(dir) {
+        Ok(db) => db,
+        Err(e) if e.code == vazi_core::ErrorCode::LockConflict => {
+            // Another process holds the directory even though no
+            // pidfile said so: report, don't fail diagnostics.
+            println!("server_running=true");
+            println!("catalog=skipped ({e})");
+            return Ok(());
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     let catalog = db.catalog_snapshot();
     println!(
         "database={} active_revision={} tables={} views={}",

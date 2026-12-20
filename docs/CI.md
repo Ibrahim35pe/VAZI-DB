@@ -1,11 +1,15 @@
 # CI and release automation
 
-**Status: NOT RUN YET.** No GitHub remote is connected from the build
-machine, so neither workflow has ever executed. The first real run
-happens on Ibrahim's repo (`github.com/Ibrahim35pe/vazi`) after he
-pushes. Rust/TypeScript/Python job commands mirror commands proven
-locally; everything else is a first compilation and should be
-expected to need fixes on first run. Nothing is published anywhere.
+**Status: first run completed on 2026-12-20; rerun pending.** The first
+GitHub Actions run on Ibrahim's repository produced mixed results:
+manifest/version, Rust, TypeScript, Python, TypeScript integrations,
+Python integrations, Go, Java, .NET and the ODBC compile check passed;
+Dart, PHP, JDBC, Swift setup and Docker failed, and Kotlin had not
+finished in the reported screenshot. Fixes were then applied. Kotlin
+and JDBC were compile-verified locally after those fixes; Dart, PHP,
+Swift and Docker still need the next CI run to prove the fixes. Do not
+claim an all-green CI until that rerun passes. Nothing is published
+anywhere.
 
 ## `.github/workflows/ci.yml` (push / pull request / manual)
 
@@ -17,16 +21,16 @@ expected to need fixes on first run. Nothing is published anywhere.
 | `python-sdk` | build server+CLI, unittest discovery, build sdist/wheel | yes |
 | `integrations-typescript` | `npm ci`, Express/Fastify/Drizzle/GraphQL/Prisma tests | yes |
 | `integrations-python` | DB-API/SQLAlchemy/Flask/FastAPI/Django tests | yes |
-| `sdk-go` | `go vet ./...`, `go test ./...` incl. live conformance | **no — first compile** |
-| `sdk-java` | `mvn verify` incl. live conformance | **no — first compile** |
-| `sdk-kotlin` | `gradle test` incl. live conformance (Gradle 8.7 pinned; no wrapper checked in) | **no — first compile** |
-| `sdk-php` | `composer install`, PHPUnit incl. live conformance | **no — first compile** |
-| `sdk-dotnet` | `dotnet test` incl. live conformance, build example | **no — first compile** |
-| `sdk-swift` | `swift test` incl. live conformance | **no — first compile** |
-| `sdk-dart` | `dart analyze`, `dart test` incl. live conformance | **no — first compile** |
-| `jdbc` | `mvn verify`: driver compile + registration/live tests | **no — first compile** |
-| `odbc` | compile against real unixODBC headers, check exported symbols | **no — first compile** (driver is still an explicit `SQL_ERROR` skeleton; compile-only is the honest check) |
-| `docker` | build image, run container, wait `/v1/health`, authenticated REST create/insert/select smoke test, `docker compose config` + build studio/demo-game images | **no — first build** (no Docker daemon locally; entrypoint/env proven natively, see below) |
+| `sdk-go` | `go vet ./...`, `go test ./...` incl. live conformance | **yes — green in first CI run (2026-12-20)** |
+| `sdk-java` | `mvn verify` incl. live conformance | **yes — green in first CI run (2026-12-20)** |
+| `sdk-kotlin` | `gradle test` incl. live conformance (Gradle 8.7 pinned; no wrapper checked in) | **locally compile-verified after fixes; Gradle CI rerun pending** |
+| `sdk-php` | `composer install`, PHPUnit incl. live conformance | **failed first CI run; fix applied, rerun pending** |
+| `sdk-dotnet` | `dotnet test` incl. live conformance, build example | **yes — green in first CI run (2026-12-20)** |
+| `sdk-swift` | `swift test` incl. live conformance | **setup failed first CI run; workflow/code fixes applied, rerun pending** |
+| `sdk-dart` | `dart analyze`, `dart test` incl. live conformance | **failed first CI run; fix applied, rerun pending** |
+| `jdbc` | `mvn verify`: driver compile + registration/live tests | **failed first CI run; locally verified after fixes (Temurin JDK 17 + Maven, tests 2/2), CI rerun pending** |
+| `odbc` | compile against real unixODBC headers, check exported symbols | **compile check green in first CI run** (driver is still an explicit `SQL_ERROR` skeleton; compile-only is the honest check) |
+| `docker` | build image, run container, wait `/v1/health`, authenticated REST create/insert/select smoke test, `docker compose config` + build studio/demo-game images | **failed first CI build; C toolchain fix applied, rerun pending** (no Docker daemon locally; entrypoint/env proven natively, see below) |
 
 ### Live-server contract
 
@@ -100,7 +104,8 @@ comment was stale), and a `HEALTHCHECK` against the public
 `demo-game` (8077, صيّاد النجوم). The admin password has a loud
 DEV-ONLY default; override `VAZI_ADMIN_PASSWORD` before real use.
 
-**Image status: UNBUILT** until the CI docker job builds it. Proven
+**Image status: first CI build failed; fix applied, successful build
+pending rerun.** Proven
 natively instead: `cargo build --release -p vazi-cli -p
 vazi-server`, then the release `vazi-server` run with the image's
 exact env (`VAZI_HOST/PORT/HTTP_PORT/DATA_DIR/ADMIN_PASSWORD`) on a
@@ -109,9 +114,9 @@ plus the studio proxy serving the UI and proxying `/v1/health`.
 
 ## First-run checklist for Ibrahim
 
-1. Push to `github.com/Ibrahim35pe/vazi`; watch the CI run.
-2. Expect first-compile fixes in the seven SDK jobs, JDBC, ODBC,
-   Docker. Confirm live tests ran (not skipped) in each SDK job log.
+1. Push the updated folder to Ibrahim's repository; watch the CI rerun.
+2. Confirm Dart, PHP, Swift, Kotlin/Gradle, JDBC and Docker now pass,
+   and confirm live tests ran (not skipped) in each SDK job log.
 3. Create the `release` environment with required reviewers before
    ever dispatching a registry publish.
 4. Registry accounts/secrets: `packaging/PUBLISHING.md`.

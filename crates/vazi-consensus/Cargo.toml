@@ -11,6 +11,7 @@ description = "Vazi DB consensus HA: Raft-style leader election and log replicat
 
 [dependencies]
 vazi-core = { path = "../vazi-core", version = "0.1.0" }
+vazi-crypto = { path = "../vazi-crypto", version = "0.1.0" }
 vazi-sql = { path = "../vazi-sql", version = "0.1.0" }
 vazi-types = { path = "../vazi-types", version = "0.1.0" }
 

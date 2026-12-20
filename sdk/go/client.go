@@ -15,7 +15,7 @@ import (
 
 const (
 	protocolVersion = 1
-	defaultMaxFrame = 16 * 1024 * 1024
+	defaultMaxFrame = 160 * 1024 * 1024
 )
 
 const (

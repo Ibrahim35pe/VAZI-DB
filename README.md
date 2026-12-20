@@ -18,11 +18,14 @@ cryptography/TLS (Argon2id, ChaCha20-Poly1305, rustls — see SECURITY.md).
 </p>
 
 > **Honest status:** Phases 0–13 + A/B/C/D gap closure, the Phase E
-> external-developer game demo, and the F/G/H next wave (partitioning,
-> UPSERT, savepoints, sequences/identity/generated, COPY, flashback,
-> GraphQL, replication — see docs/PHASE_F.md) are implemented and tested
-> (244 Rust + 16 TypeScript SDK + 14 Python SDK + 12 integration
-> + 7 Prisma-adapter tests,
+> game demo, the F/G/H wave, and the 2026-12-20 feature sweep
+> (PostgreSQL extended protocol/COPY/LISTEN-NOTIFY/catalog, real ODBC
+> driver, ADO.NET provider, GraphQL relations/subscriptions/persisted
+> queries, window frames, statement triggers, daily-SQL completeness,
+> mTLS, key rotation, continuous WAL archiving, data-dir lock, lease
+> persistence, Raft snapshots/auth/membership) are implemented and
+> tested (309 Rust + 16 TypeScript SDK + 14 Python SDK + 21 TypeScript
+> integration + 7 Prisma-adapter tests + 143-check ODBC harness,
 > plus a 10-check real-browser test and the 17-check demo-game
 > end-to-end verification).
 > **v0.1.0 is NOT PUBLISHED** — there are no registry accounts yet, so nothing
@@ -50,8 +53,9 @@ column, change a type, split a field — while old app versions are still in the
 wild. In a conventional database that means a flag day: migrate everything at
 once, break every client that hasn't updated, or keep ugly compatibility shims
 in application code forever. The database treats a rename as drop-and-add, a
-type change as a rewrite, and has no idea that `price_cents = 1050` and
-`price = 10.50 USD` are the same fact.
+type change as a rewrite, and has no idea that a game's `score = 8450`
+in V1 and `points = 84.50` plus a league in V2 are the same player's
+standing.
 
 ## The central idea
 
@@ -64,7 +68,7 @@ VAZI makes schema evolution a first-class, database-enforced mechanism:
 2. **Immutable schema revisions.** Every DDL commits a new, fingerprinted
    schema revision. History is never rewritten; branches can diff and merge.
 3. **Semantic transforms.** Moving between representations
-   (`price_cents BIGINT` ↔ `price MONEY(USD)`) is a declared, deterministic
+   (`score BIGINT` ↔ `points DECIMAL` + `league`) is a declared, deterministic
    transformation. VAZI classifies it — Identity / MetadataOnly / Lossless /
    ConditionallyLossless / Lossy / NonDeterministic / Unsupported — by static
    analysis plus reversibility property-testing. Lossy transforms are refused
@@ -80,18 +84,41 @@ VAZI makes schema evolution a first-class, database-enforced mechanism:
   <img src="docs/assets/vazi-1-intro-ar-image.jpg" alt="صورة تعريفية بقاعدة فازي" width="49%">
 </p>
 
-Watch the idea in 30 seconds — English and Arabic, side by side (click a poster to play):
+Watch a game leaderboard evolve live — `score` becomes `points` + league
+while the old app keeps writing, in English and Arabic (click a poster):
 
 <p align="center">
   <a href="docs/assets/vazi-1-intro-en.mp4"><img src="docs/assets/vazi-1-intro-en-poster.jpg" alt="Vazi DB intro video (English, 0:30)" width="49%"></a>
   <a href="docs/assets/vazi-1-intro-ar.mp4"><img src="docs/assets/vazi-1-intro-ar-poster.jpg" alt="فيديو تعريفي بقاعدة فازي (بالعربية، 0:30)" width="49%"></a>
 </p>
 
+## Who is Vazi for — and who is it not for (yet)?
+
+**A good fit today:** applications whose schema must evolve while old
+versions stay in the wild — games with live leaderboards, mobile apps
+with slow upgrade cycles, Arabic-first products that want Arabic
+full-text search and Arabic error messages, embedded/single-node
+deployments, and teams that want dangerous schema changes *proven* on
+an isolated copy before they touch real data.
+
+**Not yet:** multi-region automatic HA, very large analytical
+workloads, or production use that needs registry-published packages —
+v0.1.0 is pre-production and not published; replication is manual
+failover and consensus is fixed-membership (limits stated plainly in
+[Honest status & limits](#honest-status--limits)). Each developer runs
+their own instance and data; on a shared server, users/roles/grants
+isolate applications from each other.
+
+New here? Read [docs/GLOSSARY.md](docs/GLOSSARY.md) for the vocabulary,
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how it is built, and
+[docs/EXAMPLES.md](docs/EXAMPLES.md) to run something real.
+
 ## See it: one dataset, two schema versions
 
 ![Schema evolution: V1 and V2 clients on one VAZI dataset](docs/assets/schema-evolution.png)
 
-The §27 demonstration, which runs as an automated end-to-end test:
+The same mechanism with a shop's money column — the §27 demonstration,
+which runs as an automated end-to-end test:
 
 | Step | V1 client (revision 1) | V2 client (revision 2) |
 |---|---|---|
@@ -144,7 +171,7 @@ dataset.** Here is each link, plainly:
 **1. How an app connects.** Your application uses an official SDK (Rust,
 TypeScript, Python — tested against a live server; more languages in `sdk/`).
 The SDK speaks **VZP/1**, VAZI's own framed binary protocol, to
-`vazi-server` (default port 7440): handshake, authentication, database
+`vazi-server` (default VZP port 7654; HTTP/REST on 7655): handshake, authentication, database
 selection, then queries, prepared statements and transactions over the same
 connection. REST, WebSocket/change-feed and a basic PostgreSQL-wire layer sit
 on top of the same engine for tools that need them — they are doors into the
@@ -163,16 +190,17 @@ from under it.
 fingerprinted history: revision 2 points at its parent, revision 1, and
 records exactly what changed. Fields keep a permanent `FieldId` /
 `CanonicalPropertyId` across renames and type changes, so the engine always
-knows that V1's `price_cents` and V2's `price` are two representations of
+knows that V1's `score` and V2's `points` are two representations of
 the *same property* — identity is carried by the ID, not guessed from names.
 
 **4. How transforms connect old and new.** A migration manifest declares the
-transform pair once — forward `decimal(price_cents) / 100`, inverse
-`to_int_exact(price * 100)` — and VAZI verifies it (determinism, exact
+transform pair once — forward `decimal(score) / 100`, inverse
+`to_int_exact(points * 100)` — and VAZI verifies it (determinism, exact
 round-trip property tests, overflow rules) before it ever serves. The
 **compatibility runtime** then projects values through that transform on
-every read and write: a V2 write of `12.75 USD` is stored canonically and a
-V1 read returns `1275`; a V1 write of `999` reads back as `9.99 USD` in V2.
+every read and write: a V2 write of `91.25` points is stored canonically
+and a V1 read returns `score = 9125`; a V1 write of `7300` reads back as
+`73.00` points in V2.
 If a transform is lossy or has no verified inverse, VAZI refuses to fake
 it: the migration is `BLOCKED` with the reason recorded, or an explicit
 policy (read-only old version, retain original value) must be declared.
@@ -218,6 +246,11 @@ The strongest features in 30 seconds — Compatibility Fabric, Verified Evolutio
 - Own storage: 8 KiB slotted pages + CRC32, heap store, WAL with crash
   recovery (committed work replayed, uncommitted discarded), checkpoint,
   buffer pool, B+Tree indexes
+- **Media storage**: images/audio/video directly in `BINARY` columns —
+  a single 128 MiB value round-trips out of the box (records 256 MiB
+  by default, configurable to 1 GiB; overflow-page chains, WAL-replay
+  proven; values are RAM-materialised, honest limits in
+  [docs/MEDIA_STORAGE.md](docs/MEDIA_STORAGE.md))
 - MVCC transactions: READ COMMITTED / REPEATABLE READ / SERIALIZABLE
   (SSI-lite read-set validation — exact guarantee in
   [docs/FEATURE_STATUS.md](docs/FEATURE_STATUS.md)); no-wait row and
@@ -252,7 +285,7 @@ The strongest features in 30 seconds — Compatibility Fabric, Verified Evolutio
   schema travels, current data is projected into its shape)
 - Workload capture + deterministic replay against a draft revision before
   activation; change feed translated to each subscriber's pinned revision
-  (a Money insert arrives as cents for a V1 subscriber, and vice versa)
+  (a points update arrives as `score` for a V1 subscriber, and vice versa)
 - Branchable databases (fork/promote/discard), data-quality contracts,
   self-describing EN+AR error hints, plain-language `EXPLAIN AR|EN`
 - Embedded mode (same engine in-process, [docs/EMBEDDED.md](docs/EMBEDDED.md)),
@@ -299,7 +332,7 @@ The strongest features in 30 seconds — Compatibility Fabric, Verified Evolutio
   fixed membership — limits stated in docs/CONSENSUS_HA.md)
 - Release engineering: full CI for all 10 SDKs + JDBC/ODBC + Docker
   ([docs/CI.md](docs/CI.md), first run on the repo), production
-  Dockerfile/compose (image UNBUILT until CI), publishing metadata +
+  Dockerfile/compose (first CI Docker build failed; toolchain fix applied, rerun pending), publishing metadata +
   checklist ([packaging/PUBLISHING.md](packaging/PUBLISHING.md)),
   Prisma runtime adapter (tested vs real server; real-Prisma check in CI)
 
@@ -321,7 +354,9 @@ The strongest features in 30 seconds — Compatibility Fabric, Verified Evolutio
   <img src="docs/assets/vazi-4-demo-ar-image.jpg" alt="صورة تجربة قاعدة فازي" width="49%">
 </p>
 
-See it running first — a real game built on Vazi like an outside developer would (click a poster to play):
+Arabic full-text search, time travel, branches and semantic unit types in
+30 seconds — then run the real Star Hunter game built on Vazi like an
+outside developer would (click a poster to play):
 
 <p align="center">
   <a href="docs/assets/vazi-4-demo-en.mp4"><img src="docs/assets/vazi-4-demo-en-poster.jpg" alt="Try Vazi DB live demo (English, 0:30)" width="49%"></a>
@@ -332,7 +367,7 @@ Requires a Rust toolchain. External crates are used only for vetted
 cryptography/TLS (see SECURITY.md); everything else is VAZI's own code.
 
 ```bash
-cargo test --workspace        # 244 Rust tests
+cargo test --workspace        # 309 Rust tests (+1 ignored 128 MiB media proof)
 cargo build --release --workspace
 ```
 
@@ -367,11 +402,204 @@ VAZI_PASSWORD='<choose-one>' cargo run -p vazi-cli -- \
 cargo run -p vazi-cli -- server stop --data-dir /tmp/vazi-demo
 ```
 
-A database directory holds two files: `data.vazi` (pages) and `wal.log`
-(write-ahead log). Full install notes: [INSTALL.md](INSTALL.md).
+A database directory's core files are `data.vazi` (pages) and `wal.log`
+(write-ahead log); the server also keeps `users.vazi`, `tokens.vazi`,
+audit/change-log sidecars and, when enabled, `tls/` certificates there.
+Full install notes: [INSTALL.md](INSTALL.md).
 On first start, `VAZI_ADMIN_PASSWORD` creates the `admin` user;
 alternatively create users first with `vazi user create <data-dir>
 <name> <role>` (password via `VAZI_USER_PASSWORD`).
+
+
+### Platforms and terminals
+
+The shipped `dist/` binaries in this folder are Linux binaries built and
+tested on the build machine. Windows and macOS use the same Rust source and
+Cargo commands; their release builds are configured in CI, but this folder
+does not claim a locally tested Windows/macOS binary. Termux/Android is a
+source-build path and is **untested** here.
+
+#### Linux (bash/zsh) — built and tested here
+
+```bash
+cargo build --release --workspace
+VAZI_ADMIN_PASSWORD='<choose-one>' ./target/release/vazi \
+  server start --data-dir ./data --detach
+VAZI_PASSWORD='<choose-one>' ./target/release/vazi \
+  query --user admin "SELECT 1"
+VAZI_PASSWORD='<choose-one>' ./target/release/vazi \
+  connect --user admin --revision 1
+./target/release/vazi demo
+./target/release/vazi server stop --data-dir ./data
+```
+
+#### Windows (PowerShell) — source build; not locally tested here
+
+Install Rust with `rustup`, open PowerShell in the project folder, then:
+
+```powershell
+cargo build --release --workspace
+$env:VAZI_ADMIN_PASSWORD = "<choose-one>"
+.\target\release\vazi.exe server start --data-dir .\data --detach
+$env:VAZI_PASSWORD = "<choose-one>"
+.\target\release\vazi.exe query --user admin "SELECT 1"
+.\target\release\vazi.exe connect --user admin --revision 1
+.\target\release\vazi.exe demo
+.\target\release\vazi.exe server stop --data-dir .\data
+```
+
+#### Windows (WSL) — use the Linux commands inside the WSL distribution
+
+```bash
+cargo build --release --workspace
+VAZI_ADMIN_PASSWORD='<choose-one>' ./target/release/vazi \
+  server start --data-dir ./data --detach
+VAZI_PASSWORD='<choose-one>' ./target/release/vazi \
+  connect --user admin --revision 1
+./target/release/vazi demo
+./target/release/vazi server stop --data-dir ./data
+```
+
+#### macOS (Terminal) — source build; not locally tested here
+
+```bash
+cargo build --release --workspace
+VAZI_ADMIN_PASSWORD='<choose-one>' ./target/release/vazi \
+  server start --data-dir ./data --detach
+VAZI_PASSWORD='<choose-one>' ./target/release/vazi \
+  query --user admin "SELECT 1"
+VAZI_PASSWORD='<choose-one>' ./target/release/vazi \
+  connect --user admin --revision 1
+./target/release/vazi demo
+./target/release/vazi server stop --data-dir ./data
+```
+
+#### Termux / Android — source build, untested
+
+```bash
+pkg update
+pkg install rust git
+cargo build --release --workspace
+VAZI_ADMIN_PASSWORD='<choose-one>' ./target/release/vazi \
+  server start --data-dir ./data --detach
+VAZI_PASSWORD='<choose-one>' ./target/release/vazi \
+  connect --user admin --revision 1
+./target/release/vazi demo
+./target/release/vazi server stop --data-dir ./data
+```
+
+Android background-process limits may stop a detached server; keep Termux
+in the foreground for a first test. This path has not been device-tested.
+
+### Connect from code
+
+Start the server first (above). The examples below use the real SDK APIs in
+`sdk/rust/examples/basic.rs`, `sdk/typescript/examples/basic.js`, and
+`sdk/python/examples/basic.py`. Set `VAZI_PASSWORD` in the environment; do
+not hard-code a real password in source control.
+
+#### Rust SDK
+
+```rust
+use vazi_rs::{ConnectOptions, Value, VaziClient};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let password = std::env::var("VAZI_PASSWORD")?;
+    let mut client = VaziClient::connect(
+        ConnectOptions::new("127.0.0.1", 7654)
+            .username("admin")
+            .password(password)
+            .schema_revision(1),
+    )?;
+    let result = client.query(
+        "SELECT id, name FROM users WHERE id = ?",
+        &[Value::Int64(1)],
+    )?;
+    println!("{:?}", result.rows);
+    client.close()?;
+    Ok(())
+}
+```
+
+Run the checked-in example with:
+
+```bash
+VAZI_PASSWORD='<choose-one>' cargo run -p vazi-rs --example basic
+```
+
+#### TypeScript / Node.js SDK
+
+```js
+const { VaziClient, rowsAsObjects } = require('./sdk/typescript/index.js');
+
+const client = await VaziClient.connect({
+  host: '127.0.0.1',
+  port: 7654,
+  username: 'admin',
+  password: process.env.VAZI_PASSWORD,
+  schemaRevision: 1,
+});
+const result = await client.query(
+  'SELECT id, name FROM users WHERE id = ?',
+  [1],
+);
+console.log(rowsAsObjects(result));
+await client.close();
+```
+
+#### Python SDK
+
+```python
+import os
+import sys
+sys.path.insert(0, "sdk/python")
+
+from vazi import ConnectOptions, VaziClient
+
+client = VaziClient.connect(
+    ConnectOptions(
+        host="127.0.0.1",
+        port=7654,
+        username="admin",
+        password=os.environ["VAZI_PASSWORD"],
+        schema_revision=1,
+    )
+)
+result = client.query("SELECT id, name FROM users WHERE id = ?", [1])
+print(result.rows)
+client.close()
+```
+
+#### REST API
+
+Create an API token for application traffic, then call `POST /v1/query` on
+the HTTP port (default 7655):
+
+```bash
+curl -s http://127.0.0.1:7655/v1/query \
+  -H "Authorization: Bearer $VAZI_API_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"sql":"SELECT id, name FROM users WHERE id = ?","params":[1],"revision":1}'
+```
+
+#### GraphQL
+
+GraphQL is provided by the zero-dependency TypeScript integration. Start it
+against the running Vazi HTTP API, then query the generated schema:
+
+```bash
+VAZI_USERNAME=admin VAZI_PASSWORD='<choose-one>' \
+  node integrations/typescript/graphql-example.js
+
+curl -s http://127.0.0.1:4000/graphql \
+  -H "Authorization: Bearer $VAZI_API_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"query":"{ users(limit: 10) { id name } }"}'
+```
+
+The GraphQL type and field names are generated from the live catalog; use
+introspection (`{ __schema { queryType { fields { name } } } }`) to see the
+exact names for your tables.
 
 **Build a real app on it:** [`examples/demo-game/`](examples/demo-game/)
 is صيّاد النجوم (Star Hunter), a playable Arabic RTL web game whose
@@ -393,11 +621,15 @@ including the §27 cross-version read/write through two pinned connections.
 | Rust (`sdk/rust`) | ✅ implemented + tested |
 | TypeScript (`sdk/typescript`) | ✅ implemented + tested |
 | Python (`sdk/python`, incl. DB-API 2.0) | ✅ implemented + tested |
-| Go, Java, Kotlin, PHP, .NET, Swift, Dart (`sdk/…`) | ⛔ source-complete, **UNTESTED-NO-TOOLCHAIN** — never compiled here |
-| JDBC driver (`drivers/jdbc`), ODBC skeleton (`drivers/odbc`) | ⛔ **UNTESTED-NO-TOOLCHAIN** |
+| Go (`sdk/go`), Java (`sdk/java`), .NET (`sdk/dotnet`) | ✅ compiled and tested green in the first GitHub CI run (2026-12-20) |
+| Kotlin (`sdk/kotlin`) | 🟡 compile-verified locally after fixes (SDK, tests and example; tests 2/2); full Gradle CI rerun pending |
+| PHP (`sdk/php`), Swift (`sdk/swift`), Dart (`sdk/dart`) | 🟡 fixes applied after first CI failures; next CI run pending — not yet green |
+| JDBC driver (`drivers/jdbc`) | 🟡 compile-verified locally after fixes with Temurin JDK 17 + Maven (`mvn verify`, tests 2/2); CI rerun pending |
+| ODBC driver (`drivers/odbc`) | ✅ real VZP/1 C driver, 143-check direct-API harness green vs live server; 🟡 unixODBC driver-manager load untested locally (CI compiles vs real headers) |
+| ADO.NET provider (`sdk/dotnet/Vazi/AdoNet`) | 🟡 implemented (DbConnection/Command/Reader/Transaction/Factory); compile/test proof pending CI rerun — no dotnet toolchain locally |
 | VS Code extension (`tools/vscode-vazi`) | 🟡 manifest/grammar validated, activation tested vs mock, `vsce package` OK; not loaded in a real VS Code host |
-| Docker image / compose | ⛔ **UNBUILT** (no Docker daemon on the build machine) |
-| CI (`.github/workflows/ci.yml`) | ⚠️ config exists, **not yet run** — no passing-CI claim |
+| Docker image / compose | 🟡 first CI build failed; build-stage C toolchain fix applied; successful image build/smoke test pending CI rerun |
+| CI (`.github/workflows/ci.yml`) | 🟡 first run completed 2026-12-20 with mixed results (see docs/CI.md); fixes applied, rerun pending — no all-green claim yet |
 
 ## Measured benchmarks
 
@@ -444,36 +676,72 @@ unencrypted operation remain the defaults — see
 
 What is **not** there yet, claimed nowhere:
 
-- Replication is WAL-shipping standby + manual failover, plus Raft-style
-  consensus for SQL write statements (fixed membership, no snapshots/log
-  compaction, not yet wired into vazi-server write paths); no continuous
-  WAL archiving daemon
-- Window functions, recursive CTEs, row triggers and transactional
-  DDL landed in Phase C — with stated limits (no explicit window
-  frames, no statement-level triggers, no DDL isolation; see
-  FEATURE_STATUS)
-- Leases don't survive restart; no mTLS; no key-rotation command
-  (decrypt + re-encrypt)
-- 7 of 10 SDKs are source-complete but UNTESTED-NO-TOOLCHAIN
+- Replication is WAL-shipping standby + manual failover, plus Raft
+  consensus (snapshots/compaction, AEAD-authenticated wire, single-server
+  membership changes, atomic batches) — still not wired into
+  vazi-server write paths; no automatic failover/fencing for the
+  WAL-shipping standby
+- Transactional DDL has no DDL isolation (other sessions can see
+  uncommitted catalog changes); see FEATURE_STATUS
+- One database per server process, no SQL schemas/namespaces yet;
+  no stored procedures/functions or row-level security policies yet
+- PostgreSQL wire is a documented subset (docs/PG_COMPATIBILITY.md):
+  extended protocol/COPY/LISTEN-NOTIFY/catalog subset implemented;
+  md5/SCRAM auth impossible against Argon2id, catalog joins and
+  psql \d unsupported
+- SDK status is mixed after the first CI run: Go/Java/.NET green in CI;
+  Kotlin/JDBC compile-verified locally after fixes; PHP/Swift/Dart and
+  Docker fixes are awaiting the next CI run (see the SDK table above)
 - **v0.1.0 is NOT PUBLISHED** to any registry; publishing configs are ready
   in [packaging/PUBLISHING.md](packaging/PUBLISHING.md)
 
 ## Documentation
 
+**Start here**
+
 | Document | Contents |
 |---|---|
-| [docs/FEATURE_STATUS.md](docs/FEATURE_STATUS.md) | Honest phase-by-phase feature record and limits |
-| [docs/SCHEMA_EVOLUTION.md](docs/SCHEMA_EVOLUTION.md) | Revisions, stable identity, transforms |
+| [INSTALL.md](INSTALL.md) | Install and run: Linux, Windows PowerShell/WSL, macOS, Termux |
+| [docs/GLOSSARY.md](docs/GLOSSARY.md) | Terms in plain English + Arabic |
+| [docs/EXAMPLES.md](docs/EXAMPLES.md) | Runnable examples index (game, quickstart, SDKs, integrations) |
+| [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Troubleshooting and FAQ |
+
+**Guides**
+
+| Document | Contents |
+|---|---|
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Architecture deep dive: layers, crate map, request flow, limits |
+| [docs/SCHEMA_EVOLUTION.md](docs/SCHEMA_EVOLUTION.md) | Revisions, stable identity, transforms, rename walkthrough |
 | [docs/MIGRATION_EXAMPLES.md](docs/MIGRATION_EXAMPLES.md) | Migration manifests and lifecycle walkthroughs |
+| [docs/EVOLUTION_FABRIC.md](docs/EVOLUTION_FABRIC.md) | Compatibility Fabric, Verified Evolution Gate, Privacy Data Twin, Coordinator |
+| [docs/SQL_REFERENCE.md](docs/SQL_REFERENCE.md) | SQL surface, semantic types, search/geo/TTL, honest limits |
+| [docs/MEDIA_STORAGE.md](docs/MEDIA_STORAGE.md) | Images/audio/video in the database (128 MiB values) |
+| [docs/SECURITY_GUIDE.md](docs/SECURITY_GUIDE.md) | Practical hardening: users, grants, TLS, encryption, audit |
+| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Running, backup/restore/PITR, audit, crash recovery |
+| [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md) | Health, metrics, diagnostics, slow queries, alerts |
+| [docs/REPLICATION.md](docs/REPLICATION.md) · [docs/CONSENSUS_HA.md](docs/CONSENSUS_HA.md) | WAL standby + manual failover; Raft-style consensus |
+| [docs/PARALLEL_QUERY.md](docs/PARALLEL_QUERY.md) | Parallel scans/aggregations, measured |
+| [docs/EMBEDDED.md](docs/EMBEDDED.md) | Same engine in-process |
+
+**Reference**
+
+| Document | Contents |
+|---|---|
 | [docs/VZP_PROTOCOL.md](docs/VZP_PROTOCOL.md) | Native VZP/1 wire protocol |
 | [docs/HTTP_API.md](docs/HTTP_API.md) · [docs/openapi.yaml](docs/openapi.yaml) | REST + WebSocket API |
 | [docs/PG_COMPATIBILITY.md](docs/PG_COMPATIBILITY.md) | PostgreSQL-wire subset, honestly scoped |
 | [docs/STORAGE_FORMAT.md](docs/STORAGE_FORMAT.md) | Pages, WAL, on-disk format |
-| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Running, backup, PITR, audit |
 | [docs/DEVELOPER_TOOLS.md](docs/DEVELOPER_TOOLS.md) | Codegen, import, project generator |
 | [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) | SDK/driver/integration status matrix |
+| [docs/CI.md](docs/CI.md) · [packaging/PUBLISHING.md](packaging/PUBLISHING.md) | CI workflows; publishing readiness and checklist |
+
+**Project records**
+
+| Document | Contents |
+|---|---|
+| [docs/FEATURE_STATUS.md](docs/FEATURE_STATUS.md) | Honest phase-by-phase feature record and limits |
 | [SPEC.md](SPEC.md) | Specification summary and its provenance |
-| [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) | Project records |
+| [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) | Changes, contribution rules, security policy |
 
 ## Licence
 

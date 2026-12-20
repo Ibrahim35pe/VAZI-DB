@@ -1479,6 +1479,24 @@
           "referenceLocator": "pkg:cargo/zeroize@1.9.2"
         }
       ]
+    },
+    {
+      "SPDXID": "SPDXRef-Package-vazi-consensus",
+      "name": "vazi-consensus",
+      "versionInfo": "0.1.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0",
+      "supplier": "Organization: Vazi DB project"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-vazi-evolution",
+      "name": "vazi-evolution",
+      "versionInfo": "0.1.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0",
+      "supplier": "Organization: Vazi DB project"
     }
   ]
 }

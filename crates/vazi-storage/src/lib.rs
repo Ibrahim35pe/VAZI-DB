@@ -5,8 +5,12 @@
 //! - **Overflow pages**: records whose encoding exceeds one page store a
 //!   29-byte stub in the heap slot (`rid | 0xFF | total_len | first_page |
 //!   crc32`) and the encoded bytes in a chain of Overflow pages
-//!   (8112 payload bytes each). Cap is [`MAX_RECORD_BYTES`] (64 MiB);
-//!   larger records are rejected, never truncated. WAL frames carry the
+//!   (8112 payload bytes each). Write cap is configurable
+//!   ([`DatabaseConfig::max_record_bytes`], default
+//!   [`MAX_RECORD_BYTES`] = 256 MiB, hard cap 1 GiB — media storage:
+//!   images/audio/video in `BINARY` columns, see
+//!   `docs/MEDIA_STORAGE.md`); larger records are rejected, never
+//!   truncated. WAL frames carry the
 //!   whole record, so crash recovery replays overflow writes exactly like
 //!   inline writes; the stub CRC + per-page checksums detect corruption.
 //! - **Vacuum/compaction**: generation-based rewrite. Live records are
@@ -31,19 +35,29 @@
 //! before applying to heap pages; recovery replays committed WAL ops
 //! idempotently and discards uncommitted work; `checkpoint` flushes
 //! pages, persists meta, then truncates the WAL. Dropping without
-//! checkpoint simulates a crash. Single-process, single-writer.
+//! checkpoint simulates a crash. Single-writer, and one process per
+//! data directory enforced by an advisory flock (`dir_lock`):
+//! a second process opening the same directory fails naming the
+//! holder pid; in-process double-open remains tolerated
+//! (reference-counted) for embedded use.
 
 pub mod btree;
 pub mod buffer_pool;
+pub mod dir_lock;
 pub mod page;
+
+pub use dir_lock::DataDirLock;
 
 use buffer_pool::{read_enc_header, BufferPool, BufferPoolStats, EncHeader, PageManager};
 use page::PageType;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use vazi_core::{crc32, ErrorCode, PageId, RecordId, Result, TxnId, VaziError, PAGE_SIZE};
+use vazi_core::{
+    crc32, ErrorCode, PageId, RecordId, Result, TxnId, VaziError, DEFAULT_MAX_RECORD_BYTES,
+    PAGE_SIZE,
+};
 use vazi_crypto::{AeadKey, Argon2Params};
-use vazi_types::{decode_record, encode_record, Record};
+use vazi_types::{decode_record, encode_record, encoded_record_len, Record};
 use vazi_wal::{replay_with_key, WalOp, WalWriter};
 
 pub use btree::{BPlusTree, UniqueIndex};
@@ -53,8 +67,17 @@ const META_NEXT_TXN: usize = 72;
 const META_CHECKPOINT_LSN: usize = 80;
 const META_GENERATION: usize = 88;
 
-/// Hard cap on one record's encoded size (overflow chains included).
-pub const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
+/// Default cap on one record's encoded size (overflow chains
+/// included): 256 MiB, so a 128 MiB `BINARY` media value plus the
+/// row's other columns fits. (Before media storage this was a fixed
+/// 64 MiB hard cap.) Configure per database with
+/// [`DatabaseConfig::max_record_bytes`] / `VAZI_MAX_RECORD_BYTES`,
+/// up to [`HARD_MAX_RECORD_BYTES`].
+pub const MAX_RECORD_BYTES: usize = DEFAULT_MAX_RECORD_BYTES;
+/// Absolute cap no configuration may exceed (1 GiB). Read paths
+/// enforce only this, so lowering the write cap never strands
+/// existing large records.
+pub use vazi_core::HARD_MAX_RECORD_BYTES;
 const OVERFLOW_MARKER: u8 = 0xFF;
 const OVERFLOW_DATA_OFFSET: usize = 80;
 const OVERFLOW_CHUNK: usize = PAGE_SIZE - OVERFLOW_DATA_OFFSET;
@@ -92,6 +115,11 @@ pub struct DatabaseConfig {
     /// Argon2id parameters for deriving the key of a *new* encrypted
     /// database (existing databases use their stored parameters).
     pub encryption_kdf_params: Argon2Params,
+    /// Write cap on one record's encoded size in bytes (media
+    /// storage). Default [`MAX_RECORD_BYTES`] (256 MiB); must be
+    /// 1..=[`HARD_MAX_RECORD_BYTES`] (1 GiB). Existing records above
+    /// a lowered cap stay readable.
+    pub max_record_bytes: usize,
 }
 
 impl Default for DatabaseConfig {
@@ -100,6 +128,7 @@ impl Default for DatabaseConfig {
             buffer_pool_pages: 256,
             encryption: None,
             encryption_kdf_params: Argon2Params::default(),
+            max_record_bytes: MAX_RECORD_BYTES,
         }
     }
 }
@@ -121,6 +150,35 @@ impl DatabaseConfig {
             }
         }
         None
+    }
+
+    /// Record-size write cap from `VAZI_MAX_RECORD_BYTES` (bytes),
+    /// or the 256 MiB default when unset. An invalid or
+    /// out-of-range value is an error, never silently ignored —
+    /// a typo must not quietly shrink or unbound media storage.
+    pub fn max_record_bytes_from_env() -> Result<usize> {
+        Self::parse_max_record_bytes(std::env::var("VAZI_MAX_RECORD_BYTES").ok().as_deref())
+    }
+
+    pub fn parse_max_record_bytes(value: Option<&str>) -> Result<usize> {
+        let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(MAX_RECORD_BYTES);
+        };
+        let parsed: usize = value.parse().map_err(|_| {
+            VaziError::invalid(format!(
+                "VAZI_MAX_RECORD_BYTES must be a byte count, got {value:?}"
+            ))
+        })?;
+        Self::validate_max_record_bytes(parsed)
+    }
+
+    pub fn validate_max_record_bytes(value: usize) -> Result<usize> {
+        if value == 0 || value > HARD_MAX_RECORD_BYTES {
+            return Err(VaziError::invalid(format!(
+                "max_record_bytes must be 1..={HARD_MAX_RECORD_BYTES}, got {value}"
+            )));
+        }
+        Ok(value)
     }
 }
 
@@ -158,11 +216,23 @@ struct IndexPageInfo {
 }
 
 enum StagedOp {
-    Put { record_id: RecordId, record: Record },
-    Delete { record_id: RecordId },
+    /// Encoded record bytes: encoded once in `put`/`update`, shared
+    /// by the WAL frame and heap apply — no record clone, no
+    /// re-encode at commit (matters at 128 MiB).
+    Put {
+        record_id: RecordId,
+        encoded: Vec<u8>,
+    },
+    Delete {
+        record_id: RecordId,
+    },
 }
 
 pub struct Database {
+    /// Multi-process data-directory lock (see `dir_lock`): held for
+    /// the life of this handle; a second *process* opening the same
+    /// directory fails with the holder pid instead of corrupting it.
+    _dir_lock: DataDirLock,
     dir: PathBuf,
     pool: BufferPool,
     wal: WalWriter,
@@ -170,6 +240,11 @@ pub struct Database {
     index: HashMap<RecordId, (PageId, u16)>,
     heap_pages: Vec<PageId>,
     free_pages: Vec<PageId>,
+    /// Mirror of `free_pages` for O(1) membership: freeing a
+    /// 16k-page overflow chain must not be O(n^2) list scans.
+    free_page_set: HashSet<PageId>,
+    /// Configured record-size write cap (see DatabaseConfig).
+    max_record_bytes: usize,
     /// index_id -> its Index pages
     index_pages: HashMap<u64, Vec<PageId>>,
     index_info: HashMap<PageId, IndexPageInfo>,
@@ -182,6 +257,28 @@ pub struct Database {
     checkpoint_lsn: u64,
 }
 
+/// fsync a directory so a rename inside it is durable (Unix; a
+/// no-op elsewhere, where std cannot open directories portably).
+pub fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Rewrite `data.vazi` from one key to another (encrypt / decrypt /
+/// rotate-key), crash-safely: the new file is written to a temp
+/// file, fsynced, and fully verified (every page re-read and
+/// authenticated under the *new* key) before an atomic rename over
+/// the old file, followed by a directory fsync. A crash at any
+/// point before the rename leaves the old file — and the old key —
+/// fully valid; the temp file is ignored/removed by the next
+/// conversion. The caller must hold the data-directory lock and
+/// have checkpointed first (so the WAL carries no frames the new
+/// key could not read).
 fn convert_data_file(
     dir: &Path,
     from_key: Option<AeadKey>,
@@ -191,23 +288,100 @@ fn convert_data_file(
     let data_path = dir.join("data.vazi");
     let tmp_path = dir.join("data.vazi.convert.tmp");
     let _ = std::fs::remove_file(&tmp_path);
-    let mut src = PageManager::open_with_key(&data_path, from_key, None)?;
-    let mut dst = PageManager::open_with_key(&tmp_path, to_key, to_header)?;
-    let pages = src.page_count();
-    for pid in 0..pages {
-        let id = PageId(pid);
-        let img = src.read_page_unverified(id)?;
-        let allocated = dst.allocate_page()?;
-        debug_assert_eq!(allocated, id);
-        if !page::is_zero_page(&img) {
-            dst.write_page(id, &img)?;
+    let result = (|| -> Result<u64> {
+        let mut src = PageManager::open_with_key(&data_path, from_key, None)?;
+        let mut dst = PageManager::open_with_key(&tmp_path, to_key.clone(), to_header)?;
+        let pages = src.page_count();
+        for pid in 0..pages {
+            let id = PageId(pid);
+            let img = src.read_page_unverified(id)?;
+            let allocated = dst.allocate_page()?;
+            debug_assert_eq!(allocated, id);
+            if !page::is_zero_page(&img) {
+                dst.write_page(id, &img)?;
+            }
         }
+        dst.sync()?;
+        drop(dst);
+        drop(src);
+        // Verify the temp file end-to-end under the new key before
+        // it becomes the database: header key-check plus every page
+        // AEAD-opened and checksum-verified.
+        let mut check = PageManager::open_with_key(&tmp_path, to_key, None)?;
+        if check.page_count() != pages {
+            return Err(VaziError::corrupt(format!(
+                "converted data file has {} pages, expected {pages}",
+                check.page_count()
+            )));
+        }
+        for pid in 0..pages {
+            check.read_page(PageId(pid))?;
+        }
+        drop(check);
+        std::fs::rename(&tmp_path, &data_path)?;
+        sync_dir(dir)?;
+        Ok(pages)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
     }
-    dst.sync()?;
-    drop(dst);
-    drop(src);
-    std::fs::rename(&tmp_path, &data_path)?;
-    Ok(pages)
+    result
+}
+
+/// Replace `wal.log` with a fresh empty WAL for `key` (header only
+/// when encrypted), via temp file + fsync + atomic rename. Only
+/// valid right after a checkpoint, when the WAL holds no frames.
+fn reset_wal_file(dir: &Path, key: Option<&AeadKey>) -> Result<()> {
+    let wal_path = dir.join("wal.log");
+    let tmp_path = dir.join("wal.log.convert.tmp");
+    let _ = std::fs::remove_file(&tmp_path);
+    let result = (|| -> Result<()> {
+        {
+            let mut tmp = std::fs::File::create(&tmp_path)?;
+            if key.is_some() {
+                use std::io::Write as _;
+                tmp.write_all(vazi_wal::ENC_WAL_HEADER)?;
+            }
+            tmp.sync_all()?;
+        }
+        std::fs::rename(&tmp_path, &wal_path)?;
+        sync_dir(dir)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    result
+}
+
+/// Resolve an [`EncryptionKey`] to the concrete AEAD key for an
+/// existing encrypted data file (passphrases derive via the stored
+/// salt/params) and verify it against the header key-check. Pure
+/// read: a wrong key fails here before anything is modified.
+fn resolve_existing_key(dir: &Path, encryption: &EncryptionKey) -> Result<AeadKey> {
+    let header = read_enc_header(&dir.join("data.vazi"))?
+        .ok_or_else(|| VaziError::invalid("database is not encrypted"))?;
+    let key = match encryption {
+        EncryptionKey::RawKey(key) => key.clone(),
+        EncryptionKey::Passphrase(pass) => {
+            vazi_crypto::derive_key(pass, &header.salt, header.params)?
+        }
+    };
+    header.verify_key(&key)?;
+    Ok(key)
+}
+
+/// Fresh (key, header) pair for writing an encrypted data file:
+/// new random salt every time, so passphrase rotation re-salts even
+/// when the passphrase itself is unchanged.
+fn fresh_key_and_header(encryption: &EncryptionKey) -> Result<(AeadKey, EncHeader)> {
+    let salt = vazi_crypto::random_bytes(16)?;
+    let params = Argon2Params::default();
+    let key = match encryption {
+        EncryptionKey::RawKey(key) => key.clone(),
+        EncryptionKey::Passphrase(pass) => vazi_crypto::derive_key(pass, &salt, params)?,
+    };
+    Ok((key, EncHeader::new(salt, params)))
 }
 
 impl Database {
@@ -216,7 +390,12 @@ impl Database {
     }
 
     pub fn open_with_config(dir: &Path, config: DatabaseConfig) -> Result<Self> {
+        let max_record_bytes = DatabaseConfig::validate_max_record_bytes(config.max_record_bytes)?;
         std::fs::create_dir_all(dir)?;
+        // One process per data directory (see dir_lock). Acquired
+        // before touching any file; released when the last handle
+        // in this process drops, or by the kernel on process death.
+        let dir_lock = DataDirLock::acquire(dir)?;
         vazi_core::migrate_legacy_data_files(dir);
         let data_path = dir.join("data.vazi");
         let wal_path = dir.join("wal.log");
@@ -381,13 +560,17 @@ impl Database {
             key,
         )?;
 
+        let free_page_set: HashSet<PageId> = free_pages.iter().copied().collect();
         let mut db = Self {
+            _dir_lock: dir_lock,
             dir: dir.to_path_buf(),
             pool,
             wal,
             index,
             heap_pages,
             free_pages,
+            free_page_set,
+            max_record_bytes,
             index_pages,
             index_info,
             corrupt_index_pages,
@@ -445,16 +628,22 @@ impl Database {
     pub fn record_count(&self) -> usize {
         self.index.len()
     }
+    /// Configured record-size write cap in bytes.
+    pub fn max_record_bytes(&self) -> usize {
+        self.max_record_bytes
+    }
     pub fn checkpoint_lsn(&self) -> u64 {
         self.checkpoint_lsn
     }
     /// Offline conversion: encrypt an existing plaintext database in
     /// place (Phase B). Checkpoints first (so the WAL is empty), then
-    /// rewrites every page sealed into a temp file and atomically
-    /// renames it over `data.vazi`; the old WAL is removed (a fresh
-    /// encrypted WAL is created on next open). The server must be
-    /// stopped — this is not an online operation. Returns page count.
+    /// rewrites every page sealed into a temp file, verifies it, and
+    /// atomically renames it over `data.vazi`; the WAL is reset to a
+    /// fresh encrypted (header-only) file. The server must be
+    /// stopped — the data-directory lock enforces that against other
+    /// processes. Returns page count.
     pub fn encrypt_existing(dir: &Path, encryption: &EncryptionKey) -> Result<u64> {
+        let _lock = DataDirLock::acquire_exclusive(dir, "encrypt the database")?;
         if is_encrypted(dir) {
             return Err(VaziError::invalid("database is already encrypted"));
         }
@@ -462,31 +651,23 @@ impl Database {
             let mut db = Database::open(dir)?;
             db.checkpoint()?;
         }
-        let (key, header) = match encryption {
-            EncryptionKey::RawKey(key) => (
-                key.clone(),
-                EncHeader::new(vazi_crypto::random_bytes(16)?, Argon2Params::default()),
-            ),
-            EncryptionKey::Passphrase(pass) => {
-                let salt = vazi_crypto::random_bytes(16)?;
-                let params = Argon2Params::default();
-                (
-                    vazi_crypto::derive_key(pass, &salt, params)?,
-                    EncHeader::new(salt, params),
-                )
-            }
-        };
-        let pages = convert_data_file(dir, None, Some(key), Some(header))?;
-        let _ = std::fs::remove_file(dir.join("wal.log"));
+        let (key, header) = fresh_key_and_header(encryption)?;
+        let pages = convert_data_file(dir, None, Some(key.clone()), Some(header))?;
+        reset_wal_file(dir, Some(&key))?;
         Ok(pages)
     }
 
     /// Offline conversion back to plaintext (requires the current
-    /// passphrase/key). Same checkpoint + atomic-rewrite discipline.
+    /// passphrase/key; verified before anything is modified). Same
+    /// checkpoint + verified atomic-rewrite discipline.
     pub fn decrypt_existing(dir: &Path, encryption: &EncryptionKey) -> Result<u64> {
+        let _lock = DataDirLock::acquire_exclusive(dir, "decrypt the database")?;
         if !is_encrypted(dir) {
             return Err(VaziError::invalid("database is not encrypted"));
         }
+        // Verify the supplied key first: a wrong key must fail
+        // without modifying any file.
+        let key = resolve_existing_key(dir, encryption)?;
         let config = DatabaseConfig {
             encryption: Some(encryption.clone()),
             ..DatabaseConfig::default()
@@ -495,16 +676,72 @@ impl Database {
             let mut db = Database::open_with_config(dir, config)?;
             db.checkpoint()?;
         }
-        let header = read_enc_header(&dir.join("data.vazi"))?
-            .ok_or_else(|| VaziError::corrupt("encrypted header vanished"))?;
-        let key = match encryption {
-            EncryptionKey::RawKey(key) => key.clone(),
-            EncryptionKey::Passphrase(pass) => {
-                vazi_crypto::derive_key(pass, &header.salt, header.params)?
-            }
-        };
         let pages = convert_data_file(dir, Some(key), None, None)?;
-        let _ = std::fs::remove_file(dir.join("wal.log"));
+        reset_wal_file(dir, None)?;
+        Ok(pages)
+    }
+
+    /// Offline encryption key rotation: re-encrypt the data file
+    /// (and reset the WAL) from `old` to `new` — passphrase to
+    /// passphrase, passphrase to raw key, raw key to passphrase, or
+    /// raw to raw. A fresh KDF salt is generated, so even rotating
+    /// to the same passphrase produces a new derived key.
+    ///
+    /// Crash safety: the old key is verified read-only first (a
+    /// wrong old key fails without modifying data or WAL), then the
+    /// database is checkpointed under the old key (committed work
+    /// moves into the data file; the WAL becomes header-only), the
+    /// new data file is written to a temp file, fsynced and fully
+    /// verified under the new key, and only then atomically renamed
+    /// over the old file (directory fsynced). A crash before the
+    /// rename leaves the old key fully valid; a crash after it
+    /// leaves the new key valid and a header-only WAL either key
+    /// could open. Finally the database is reopened under the new
+    /// key and its record count checked against the pre-rotation
+    /// count before success is returned. The server must be stopped
+    /// (enforced by the data-directory lock). Returns page count.
+    pub fn rotate_key(dir: &Path, old: &EncryptionKey, new: &EncryptionKey) -> Result<u64> {
+        let _lock = DataDirLock::acquire_exclusive(dir, "rotate the encryption key")?;
+        if !is_encrypted(dir) {
+            return Err(VaziError::invalid(
+                "database is not encrypted; use `vazi database encrypt` first (rotation needs an existing key)",
+            ));
+        }
+        // 1. Verify the old key without modifying anything.
+        let old_key = resolve_existing_key(dir, old)?;
+        // Also authenticate the WAL under the old key (read-only
+        // replay) so a mismatched WAL fails before the checkpoint.
+        vazi_wal::replay_with_key(&dir.join("wal.log"), Some(&old_key))?;
+        // 2. Checkpoint under the old key: all committed work lands
+        //    in the data file, WAL restarts header-only.
+        let records_before = {
+            let config = DatabaseConfig {
+                encryption: Some(old.clone()),
+                ..DatabaseConfig::default()
+            };
+            let mut db = Database::open_with_config(dir, config)?;
+            db.checkpoint()?;
+            db.record_count()
+        };
+        // 3. Convert data file to the new key (temp + verify +
+        //    atomic rename), then reset the WAL for the new key.
+        let (new_key, header) = fresh_key_and_header(new)?;
+        let pages = convert_data_file(dir, Some(old_key), Some(new_key.clone()), Some(header))?;
+        reset_wal_file(dir, Some(&new_key))?;
+        // 4. Reopen under the new key and prove the data survived.
+        let config = DatabaseConfig {
+            encryption: Some(new.clone()),
+            ..DatabaseConfig::default()
+        };
+        let db = Database::open_with_config(dir, config)?;
+        if db.record_count() != records_before {
+            return Err(VaziError::corrupt(format!(
+                "key rotation verification failed: {} records before, {} after (database is on the new key; restore from backup if this persists)",
+                records_before,
+                db.record_count()
+            )));
+        }
+        drop(db);
         Ok(pages)
     }
 
@@ -557,23 +794,26 @@ impl Database {
         })
     }
 
-    fn check_record_size(record: &Record) -> Result<Vec<u8>> {
-        let encoded = encode_record(record);
-        if encoded.len() > MAX_RECORD_BYTES {
+    /// Write-path size check against the configured cap. Uses the
+    /// allocation-free encoded length: checking a 128 MiB media
+    /// value must not copy it.
+    fn check_record_size(&self, record: &Record) -> Result<usize> {
+        let len = encoded_record_len(record);
+        if len > self.max_record_bytes {
             return Err(VaziError::new(
                 ErrorCode::RecordTooLarge,
                 format!(
-                    "record of {} bytes exceeds the {}-byte overflow-chain limit",
-                    encoded.len(),
-                    MAX_RECORD_BYTES
+                    "record of {} bytes exceeds the {}-byte max_record_bytes limit \
+                     (raise VAZI_MAX_RECORD_BYTES / max_record_bytes, hard cap {})",
+                    len, self.max_record_bytes, HARD_MAX_RECORD_BYTES
                 ),
             ));
         }
-        Ok(encoded)
+        Ok(len)
     }
 
     pub fn put(&mut self, txn: TxnId, record: Record) -> Result<RecordId> {
-        Self::check_record_size(&record)?;
+        self.check_record_size(&record)?;
         if !self.txns.contains_key(&txn) {
             return Err(VaziError::new(
                 ErrorCode::TxnNotFound,
@@ -582,35 +822,25 @@ impl Database {
         }
         let record_id = RecordId(self.next_record_id);
         self.next_record_id += 1;
-        self.wal.append(
-            txn,
-            &WalOp::Put {
-                record_id,
-                record: record.clone(),
-            },
-        )?;
+        let encoded = encode_record(&record);
+        self.wal.append_put_encoded(txn, record_id, &encoded)?;
         self.staged_mut(txn)?
-            .push(StagedOp::Put { record_id, record });
+            .push(StagedOp::Put { record_id, encoded });
         Ok(record_id)
     }
 
     pub fn update(&mut self, txn: TxnId, record_id: RecordId, record: Record) -> Result<()> {
-        Self::check_record_size(&record)?;
+        self.check_record_size(&record)?;
         if !self.exists_visible(txn, record_id) {
             return Err(VaziError::not_found(format!(
                 "record {} does not exist",
                 record_id.0
             )));
         }
-        self.wal.append(
-            txn,
-            &WalOp::Put {
-                record_id,
-                record: record.clone(),
-            },
-        )?;
+        let encoded = encode_record(&record);
+        self.wal.append_put_encoded(txn, record_id, &encoded)?;
         self.staged_mut(txn)?
-            .push(StagedOp::Put { record_id, record });
+            .push(StagedOp::Put { record_id, encoded });
         Ok(())
     }
 
@@ -650,7 +880,9 @@ impl Database {
         self.wal.sync()?;
         for op in ops {
             match op {
-                StagedOp::Put { record_id, record } => self.apply_put(record_id, &record)?,
+                StagedOp::Put { record_id, encoded } => {
+                    self.apply_put_encoded(record_id, &encoded)?
+                }
                 StagedOp::Delete { record_id } => self.apply_delete(record_id)?,
             }
         }
@@ -895,6 +1127,7 @@ impl Database {
         if new_count < self.page_count() {
             self.pool.truncate_to(new_count)?;
             self.free_pages.retain(|p| p.0 < new_count);
+            self.free_page_set.retain(|p| p.0 < new_count);
         }
         Ok(())
     }
@@ -914,12 +1147,40 @@ impl Database {
             .map(|(i, _)| i)
         {
             let page_id = self.free_pages.swap_remove(pos);
+            self.free_page_set.remove(&page_id);
             if page_id.0 < self.page_count() && page_id.0 != 0 {
                 self.pool.invalidate(page_id);
                 return Ok(page_id);
             }
         }
         self.pool.allocate_page()
+    }
+
+    /// Allocate `n` pages, reusing the lowest free pages first.
+    /// One sort of the free list instead of n min-scans: a 128 MiB
+    /// overflow chain is ~16.5k pages.
+    fn allocate_reuse_many(&mut self, n: usize) -> Result<Vec<PageId>> {
+        let mut out: Vec<PageId> = Vec::with_capacity(n);
+        if !self.free_pages.is_empty() && n > 1 {
+            self.free_pages.sort_unstable_by_key(|p| p.0);
+            let mut kept: Vec<PageId> = Vec::new();
+            for page_id in std::mem::take(&mut self.free_pages) {
+                if out.len() < n && page_id.0 != 0 && page_id.0 < self.page_count() {
+                    self.free_page_set.remove(&page_id);
+                    self.pool.invalidate(page_id);
+                    out.push(page_id);
+                } else if page_id.0 != 0 && page_id.0 < self.page_count() {
+                    kept.push(page_id);
+                } else {
+                    self.free_page_set.remove(&page_id);
+                }
+            }
+            self.free_pages = kept;
+        }
+        while out.len() < n {
+            out.push(self.allocate_reuse()?);
+        }
+        Ok(out)
     }
 
     fn free_page(&mut self, page_id: PageId) -> Result<()> {
@@ -933,7 +1194,7 @@ impl Database {
         }
         let img = page::new_page(page_id, PageType::Free);
         self.pool.write(page_id, img)?;
-        if !self.free_pages.contains(&page_id) {
+        if self.free_page_set.insert(page_id) {
             self.free_pages.push(page_id);
         }
         Ok(())
@@ -944,12 +1205,12 @@ impl Database {
     // ------------------------------------------------------------------
 
     fn write_overflow_chain(&mut self, encoded: &[u8]) -> Result<PageId> {
-        let chunks: Vec<&[u8]> = encoded.chunks(OVERFLOW_CHUNK).collect();
-        let mut page_ids: Vec<PageId> = Vec::with_capacity(chunks.len());
-        for _ in &chunks {
-            page_ids.push(self.allocate_reuse()?);
-        }
-        for (i, (chunk, page_id)) in chunks.iter().zip(&page_ids).enumerate() {
+        // Chunked page-by-page through the buffer pool (8112 bytes
+        // per page); the encoded record itself is already in RAM —
+        // see docs/MEDIA_STORAGE.md for the honest memory model.
+        let n_pages = encoded.len().div_ceil(OVERFLOW_CHUNK);
+        let page_ids = self.allocate_reuse_many(n_pages)?;
+        for (i, (chunk, page_id)) in encoded.chunks(OVERFLOW_CHUNK).zip(&page_ids).enumerate() {
             let mut img = page::new_page(*page_id, PageType::Overflow);
             page::set_page_generation(&mut img, self.generation);
             page::set_page_lsn(&mut img, self.wal.current_lsn());
@@ -963,7 +1224,7 @@ impl Database {
     }
 
     fn read_overflow_chain(&mut self, first: PageId, total: u64) -> Result<Vec<u8>> {
-        if total > MAX_RECORD_BYTES as u64 {
+        if total > HARD_MAX_RECORD_BYTES as u64 {
             return Err(VaziError::corrupt(format!(
                 "overflow chain length {total} exceeds limit"
             )));
@@ -1039,8 +1300,24 @@ impl Database {
     // ------------------------------------------------------------------
 
     fn apply_put(&mut self, record_id: RecordId, record: &Record) -> Result<()> {
-        let encoded = Self::check_record_size(record)?;
+        // Apply path (commit, WAL replay, vacuum): enforce only the
+        // hard cap. A record already committed under a higher
+        // configured cap must replay/rewrite even if the cap was
+        // lowered since; the write cap is checked in put/update.
+        let len = encoded_record_len(record);
+        if len > HARD_MAX_RECORD_BYTES {
+            return Err(VaziError::new(
+                ErrorCode::RecordTooLarge,
+                format!(
+                    "record of {len} bytes exceeds the {HARD_MAX_RECORD_BYTES}-byte hard limit"
+                ),
+            ));
+        }
+        let encoded = encode_record(record);
+        self.apply_put_encoded(record_id, &encoded)
+    }
 
+    fn apply_put_encoded(&mut self, record_id: RecordId, encoded: &[u8]) -> Result<()> {
         // Remove previous version first (update / idempotent replay),
         // freeing its overflow chain for reuse.
         if let Some((old_page, old_slot)) = self.index.remove(&record_id) {
@@ -1061,16 +1338,16 @@ impl Database {
         let payload: Vec<u8> = if encoded.len() + 8 <= page::max_payload() {
             let mut payload = Vec::with_capacity(8 + encoded.len());
             payload.extend_from_slice(&record_id.0.to_le_bytes());
-            payload.extend_from_slice(&encoded);
+            payload.extend_from_slice(encoded);
             payload
         } else {
-            let first = self.write_overflow_chain(&encoded)?;
+            let first = self.write_overflow_chain(encoded)?;
             let mut payload = Vec::with_capacity(29);
             payload.extend_from_slice(&record_id.0.to_le_bytes());
             payload.push(OVERFLOW_MARKER);
             payload.extend_from_slice(&(encoded.len() as u64).to_le_bytes());
             payload.extend_from_slice(&first.0.to_le_bytes());
-            payload.extend_from_slice(&crc32(&encoded).to_le_bytes());
+            payload.extend_from_slice(&crc32(encoded).to_le_bytes());
             payload
         };
 
@@ -1588,6 +1865,64 @@ mod tests {
     }
 
     #[test]
+    fn max_record_bytes_defaults_config_and_lowered_cap_reads() {
+        // Media storage defaults: 256 MiB write cap, 1 GiB hard cap.
+        assert_eq!(MAX_RECORD_BYTES, 256 * 1024 * 1024);
+        assert_eq!(HARD_MAX_RECORD_BYTES, 1024 * 1024 * 1024);
+        assert_eq!(DatabaseConfig::default().max_record_bytes, MAX_RECORD_BYTES);
+        assert_eq!(
+            DatabaseConfig::parse_max_record_bytes(None).unwrap(),
+            MAX_RECORD_BYTES
+        );
+        assert_eq!(
+            DatabaseConfig::parse_max_record_bytes(Some(" 134217728 ")).unwrap(),
+            128 * 1024 * 1024
+        );
+        assert!(DatabaseConfig::parse_max_record_bytes(Some("0")).is_err());
+        assert!(DatabaseConfig::parse_max_record_bytes(Some("banana")).is_err());
+        assert!(
+            DatabaseConfig::parse_max_record_bytes(Some("2147483648")).is_err(),
+            "above the 1 GiB hard cap must be rejected"
+        );
+
+        let dir = temp_dir("maxrecord");
+        let big = Record::new().set(FieldId(1), Value::Binary(vec![9u8; 2 * 1024 * 1024]));
+        let id;
+        {
+            // A lowered 1 MiB cap rejects the 2 MiB record...
+            let config = DatabaseConfig {
+                max_record_bytes: 1024 * 1024,
+                ..DatabaseConfig::default()
+            };
+            let mut db = Database::open_with_config(&dir, config).unwrap();
+            assert_eq!(db.max_record_bytes(), 1024 * 1024);
+            let err = db.insert(big.clone()).unwrap_err();
+            assert_eq!(err.code, ErrorCode::RecordTooLarge);
+        }
+        {
+            // ...the default cap accepts it (no checkpoint: WAL only).
+            let mut db = Database::open(&dir).unwrap();
+            id = db.insert(big.clone()).unwrap();
+        }
+        {
+            // Reopening with the lowered cap still reads/replays the
+            // existing record; only new oversized writes are refused.
+            let config = DatabaseConfig {
+                max_record_bytes: 1024 * 1024,
+                ..DatabaseConfig::default()
+            };
+            let mut db = Database::open_with_config(&dir, config).unwrap();
+            assert_eq!(db.get(id).unwrap(), Some(big.clone()));
+            assert_eq!(
+                db.update_record(id, big).unwrap_err().code,
+                ErrorCode::RecordTooLarge
+            );
+            db.update_record(id, rec("small", 1)).unwrap();
+            assert_eq!(db.get(id).unwrap(), Some(rec("small", 1)));
+        }
+    }
+
+    #[test]
     fn crud_and_reopen_after_checkpoint() {
         let dir = temp_dir("crud");
         let mut db = Database::open(&dir).unwrap();
@@ -1974,5 +2309,71 @@ mod tests {
         // Conversion used default KDF params; passphrase still opens it.
         let db = Database::open_with_config(&dir, config).unwrap();
         assert_eq!(db.record_count(), 1);
+    }
+
+    #[test]
+    fn rotate_key_passphrase_to_passphrase_to_raw_and_back() {
+        let dir = temp_dir("rotate");
+        let open_with = |encryption: EncryptionKey| {
+            Database::open_with_config(
+                &dir,
+                DatabaseConfig {
+                    encryption: Some(encryption),
+                    encryption_kdf_params: Argon2Params::fast_for_tests(),
+                    ..DatabaseConfig::default()
+                },
+            )
+        };
+        let pass1 = || EncryptionKey::Passphrase("first-passphrase".into());
+        let pass2 = || EncryptionKey::Passphrase("second-passphrase".into());
+        {
+            let mut db = open_with(pass1()).unwrap();
+            db.insert(rec("alpha", 1)).unwrap();
+            db.insert(rec("beta", 2)).unwrap();
+            // No checkpoint: committed rows live in the encrypted WAL,
+            // so rotation must cover WAL state too (via checkpoint).
+        }
+        // Wrong old key: fails and modifies neither data nor WAL.
+        let data_before = std::fs::read(dir.join("data.vazi")).unwrap();
+        let wal_before = std::fs::read(dir.join("wal.log")).unwrap();
+        assert!(Database::rotate_key(
+            &dir,
+            &EncryptionKey::Passphrase("not-the-passphrase".into()),
+            &pass2(),
+        )
+        .is_err());
+        assert_eq!(std::fs::read(dir.join("data.vazi")).unwrap(), data_before);
+        assert_eq!(std::fs::read(dir.join("wal.log")).unwrap(), wal_before);
+
+        // Passphrase -> passphrase.
+        Database::rotate_key(&dir, &pass1(), &pass2()).unwrap();
+        assert!(open_with(pass1()).is_err(), "old passphrase must fail");
+        {
+            let mut db = open_with(pass2()).unwrap();
+            assert_eq!(db.record_count(), 2);
+            db.insert(rec("gamma", 3)).unwrap();
+        }
+        // Passphrase -> raw key.
+        let raw = vazi_crypto::key_from_hex(&"ab".repeat(32)).unwrap();
+        Database::rotate_key(&dir, &pass2(), &EncryptionKey::RawKey(raw.clone())).unwrap();
+        assert!(open_with(pass2()).is_err(), "old passphrase must fail");
+        {
+            let db = open_with(EncryptionKey::RawKey(raw.clone())).unwrap();
+            assert_eq!(db.record_count(), 3);
+        }
+        // Raw key -> passphrase.
+        Database::rotate_key(
+            &dir,
+            &EncryptionKey::RawKey(raw),
+            &EncryptionKey::Passphrase("third-passphrase".into()),
+        )
+        .unwrap();
+        let db = open_with(EncryptionKey::Passphrase("third-passphrase".into())).unwrap();
+        assert_eq!(db.record_count(), 3);
+        drop(db);
+        // Plaintext databases cannot rotate.
+        Database::decrypt_existing(&dir, &EncryptionKey::Passphrase("third-passphrase".into()))
+            .unwrap();
+        assert!(Database::rotate_key(&dir, &pass1(), &pass2()).is_err());
     }
 }

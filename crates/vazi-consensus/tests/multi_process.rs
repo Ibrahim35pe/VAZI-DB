@@ -21,12 +21,24 @@ struct ProcNode {
     addr: String,
 }
 
+const SECRET: &str = "multi-process-test-secret-0123456789";
+
 fn client(addr: &str, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(env!("CARGO_BIN_EXE_vazi-consensus-node"))
-        .args(["client", "--addr", addr])
-        .args(args)
-        .output()
-        .map_err(|e| e.to_string())?;
+    client_with_secret(addr, args, Some(SECRET))
+}
+
+fn client_with_secret(addr: &str, args: &[&str], secret: Option<&str>) -> Result<String, String> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vazi-consensus-node"));
+    command.args(["client", "--addr", addr]).args(args);
+    match secret {
+        Some(secret) => {
+            command.env("VAZI_CONSENSUS_SECRET", secret);
+        }
+        None => {
+            command.env_remove("VAZI_CONSENSUS_SECRET");
+        }
+    }
+    let output = command.output().map_err(|e| e.to_string())?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
@@ -82,6 +94,7 @@ fn three_processes_survive_leader_kill() {
                 "--data-dir",
                 base.join(format!("node{}", i + 1)).to_str().unwrap(),
             ])
+            .env("VAZI_CONSENSUS_SECRET", SECRET)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -147,6 +160,65 @@ fn three_processes_survive_leader_kill() {
         )
         .unwrap();
         assert!(read.contains("after-kill"), "read output: {read}");
+
+        // Unauthenticated and wrong-secret clients are rejected.
+        assert!(
+            client_with_secret(&nodes[new_leader].addr, &["status"], None).is_err(),
+            "plaintext client accepted by keyed cluster"
+        );
+        assert!(
+            client_with_secret(
+                &nodes[new_leader].addr,
+                &["write", "INSERT INTO t VALUES (999, 'evil')"],
+                Some("wrong-secret-wrong-secret-0123"),
+            )
+            .is_err(),
+            "wrong-secret client write accepted"
+        );
+
+        // A fourth process joins as a learner and is added as a
+        // voting member through the client.
+        let port4 = free_port();
+        let addr4 = format!("127.0.0.1:{port4}");
+        let child4 = Command::new(env!("CARGO_BIN_EXE_vazi-consensus-node"))
+            .args([
+                "node",
+                "--id",
+                "4",
+                "--listen",
+                &addr4,
+                "--peers",
+                &peers,
+                "--data-dir",
+                base.join("node4").to_str().unwrap(),
+            ])
+            .env("VAZI_CONSENSUS_SECRET", SECRET)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        nodes.push(ProcNode {
+            child: child4,
+            addr: addr4.clone(),
+        });
+        client(&nodes[new_leader].addr, &["add-member", "4", &addr4]).unwrap();
+        wait_for("node4 membership", Duration::from_secs(20), || {
+            status(&addr4)
+                .map(|s| s.contains("peers=") && s.contains('4'))
+                .unwrap_or(false)
+        });
+        // Atomic batch through the new member (forwarded).
+        client(
+            &addr4,
+            &[
+                "batch",
+                "INSERT INTO t VALUES (200, 'batch-a')",
+                "INSERT INTO t VALUES (201, 'batch-b')",
+            ],
+        )
+        .unwrap();
+        let read = client(&addr4, &["read", "SELECT count(*) FROM t"]).unwrap();
+        assert!(read.contains('8'), "batch/member read output: {read}");
     }));
 
     for node in &mut nodes {

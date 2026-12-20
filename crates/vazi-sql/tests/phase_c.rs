@@ -168,13 +168,15 @@ fn window_lag_lead_ntile_first_last_and_expression_use() {
         ),
         vec![2, 5, 3, 4, 1]
     );
+    // Explicit window frames are supported (feature sweep).
+    assert_eq!(
+        ints(
+            &mut s,
+            "SELECT SUM(pts) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM scores ORDER BY id"
+        ),
+        vec![10, 30, 40, 25, 20]
+    );
     // Errors are explicit, never silent.
-    assert!(s
-        .execute(
-            "SELECT SUM(pts) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM scores",
-            &[]
-        )
-        .is_err());
     assert!(s.execute("SELECT ROW_NUMBER() FROM scores", &[]).is_err());
     assert!(s
         .execute("SELECT id FROM scores WHERE ROW_NUMBER() OVER () > 1", &[])

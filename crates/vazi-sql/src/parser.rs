@@ -9,6 +9,9 @@ use vazi_types::{Decimal, Interval, Value};
 #[derive(Debug, Clone)]
 pub enum Expr {
     Literal(Value),
+    /// DEFAULT placeholder in INSERT VALUES / UPDATE SET (resolved to the
+    /// target column's default by the executor; an error elsewhere).
+    Default,
     Param(usize),
     Column {
         qualifier: Option<String>,
@@ -36,6 +39,31 @@ pub enum Expr {
         expr: Box<Expr>,
         pattern: Box<Expr>,
         negated: bool,
+        ilike: bool,
+    },
+    /// `a IS [NOT] DISTINCT FROM b` (NULL-safe equality, never NULL).
+    IsDistinct {
+        expr: Box<Expr>,
+        other: Box<Expr>,
+        negated: bool,
+    },
+    /// `a IS [NOT] TRUE/FALSE/UNKNOWN`.
+    IsBool {
+        expr: Box<Expr>,
+        kind: BoolTest,
+        negated: bool,
+    },
+    /// `a <op> ANY/ALL (array_expr)`.
+    AnyAll {
+        expr: Box<Expr>,
+        op: BinaryOp,
+        array: Box<Expr>,
+        all: bool,
+    },
+    /// `arr[idx]` (1-based, Postgres semantics).
+    Subscript {
+        expr: Box<Expr>,
+        index: Box<Expr>,
     },
     Between {
         expr: Box<Expr>,
@@ -47,6 +75,12 @@ pub enum Expr {
         name: String,
         args: Vec<Expr>,
         star: bool,
+        /// Aggregate DISTINCT: `COUNT(DISTINCT x)`.
+        distinct: bool,
+        /// Aggregate FILTER (WHERE ..) clause.
+        filter: Option<Box<Expr>>,
+        /// Aggregate ORDER BY (string_agg/array_agg ordering).
+        agg_order: Vec<(Expr, bool, Option<bool>)>,
     },
     /// Scalar subquery `(SELECT ...)`.
     Subquery(Box<SelectStmt>),
@@ -79,7 +113,8 @@ pub enum Expr {
         args: Vec<Expr>,
         star: bool,
         partition_by: Vec<Expr>,
-        order_by: Vec<(Expr, bool)>,
+        order_by: Vec<(Expr, bool, Option<bool>)>,
+        frame: Option<WindowFrame>,
     },
     /// `expr COLLATE name` — comparison collation (ci = case-insensitive,
     /// ar_ci = Arabic-normalised case-insensitive, binary = default).
@@ -98,6 +133,49 @@ pub enum Expr {
 pub enum UnaryOp {
     Neg,
     Not,
+    BitNot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoolTest {
+    True,
+    False,
+    Unknown,
+}
+
+/// Explicit window frame: `ROWS|RANGE|GROUPS BETWEEN .. AND .. [EXCLUDE ..]`
+/// (or the single-bound shorthand, normalised to BETWEEN bound AND
+/// CURRENT ROW at parse time).
+#[derive(Debug, Clone)]
+pub struct WindowFrame {
+    pub kind: FrameKind,
+    pub start: FrameBound,
+    pub end: FrameBound,
+    pub exclusion: FrameExclusion,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameKind {
+    Rows,
+    Range,
+    Groups,
+}
+
+#[derive(Debug, Clone)]
+pub enum FrameBound {
+    UnboundedPreceding,
+    UnboundedFollowing,
+    CurrentRow,
+    Preceding(Box<Expr>),
+    Following(Box<Expr>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameExclusion {
+    NoOthers,
+    CurrentRow,
+    Group,
+    Ties,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +194,12 @@ pub enum BinaryOp {
     Div,
     Mod,
     Concat,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Power,
 }
 
 impl Expr {
@@ -125,6 +209,10 @@ impl Expr {
             Expr::Unary { expr, .. } => expr.is_aggregate(),
             Expr::Binary { left, right, .. } => left.is_aggregate() || right.is_aggregate(),
             Expr::IsNull { expr, .. } => expr.is_aggregate(),
+            Expr::IsDistinct { expr, other, .. } => expr.is_aggregate() || other.is_aggregate(),
+            Expr::IsBool { expr, .. } => expr.is_aggregate(),
+            Expr::AnyAll { expr, array, .. } => expr.is_aggregate() || array.is_aggregate(),
+            Expr::Subscript { expr, index } => expr.is_aggregate() || index.is_aggregate(),
             Expr::JsonOp { expr, .. } => expr.is_aggregate(),
             Expr::Cast { expr, .. } => expr.is_aggregate(),
             Expr::Collate { expr, .. } | Expr::AtTimeZone { expr, .. } => expr.is_aggregate(),
@@ -168,13 +256,37 @@ impl Expr {
                 expr.column_refs(out);
                 pattern.column_refs(out);
             }
+            Expr::IsDistinct { expr, other, .. } => {
+                expr.column_refs(out);
+                other.column_refs(out);
+            }
+            Expr::IsBool { expr, .. } => expr.column_refs(out),
+            Expr::AnyAll { expr, array, .. } => {
+                expr.column_refs(out);
+                array.column_refs(out);
+            }
+            Expr::Subscript { expr, index } => {
+                expr.column_refs(out);
+                index.column_refs(out);
+            }
             Expr::Between { expr, lo, hi, .. } => {
                 expr.column_refs(out);
                 lo.column_refs(out);
                 hi.column_refs(out);
             }
-            Expr::Func { args, .. } => {
+            Expr::Func {
+                args,
+                filter,
+                agg_order,
+                ..
+            } => {
                 for a in args {
+                    a.column_refs(out);
+                }
+                if let Some(f) = filter {
+                    f.column_refs(out);
+                }
+                for (a, _, _) in agg_order {
                     a.column_refs(out);
                 }
             }
@@ -188,6 +300,7 @@ impl Expr {
                 args,
                 partition_by,
                 order_by,
+                frame,
                 ..
             } => {
                 for a in args {
@@ -196,8 +309,18 @@ impl Expr {
                 for a in partition_by {
                     a.column_refs(out);
                 }
-                for (a, _) in order_by {
+                for (a, _, _) in order_by {
                     a.column_refs(out);
+                }
+                if let Some(frame) = frame {
+                    for bound in [&frame.start, &frame.end] {
+                        match bound {
+                            FrameBound::Preceding(e) | FrameBound::Following(e) => {
+                                e.column_refs(out)
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
             Expr::ArrayLiteral(items) => {
@@ -228,7 +351,7 @@ impl Expr {
             Expr::Subquery(select) | Expr::Exists(select) => {
                 select_column_refs(select, out);
             }
-            Expr::Literal(_) | Expr::Param(_) => {}
+            Expr::Literal(_) | Expr::Param(_) | Expr::Default => {}
         }
     }
 }
@@ -256,16 +379,35 @@ pub fn select_column_refs(select: &SelectStmt, out: &mut Vec<(Option<String>, St
     if let Some(h) = &select.having {
         h.column_refs(out);
     }
-    for (e, _) in &select.order_by {
+    for (e, _, _) in &select.order_by {
         e.column_refs(out);
     }
-    for (_, part) in &select.unions {
+    for (_, _, part) in &select.unions {
         select_column_refs(part, out);
     }
 }
 
 pub fn is_aggregate_name(name: &str) -> bool {
-    matches!(name, "count" | "sum" | "avg" | "min" | "max")
+    matches!(
+        name,
+        "count"
+            | "sum"
+            | "avg"
+            | "min"
+            | "max"
+            | "string_agg"
+            | "array_agg"
+            | "group_concat"
+            | "bool_and"
+            | "bool_or"
+            | "every"
+            | "stddev"
+            | "stddev_pop"
+            | "stddev_samp"
+            | "variance"
+            | "var_pop"
+            | "var_samp"
+    )
 }
 
 pub fn is_window_name(name: &str) -> bool {
@@ -279,6 +421,7 @@ pub fn is_window_name(name: &str) -> bool {
             | "ntile"
             | "first_value"
             | "last_value"
+            | "nth_value"
     ) || is_aggregate_name(name)
 }
 
@@ -291,10 +434,23 @@ impl Expr {
             Expr::IsNull { expr, .. } => expr.has_window(),
             Expr::In { expr, list, .. } => expr.has_window() || list.iter().any(|e| e.has_window()),
             Expr::Like { expr, pattern, .. } => expr.has_window() || pattern.has_window(),
+            Expr::IsDistinct { expr, other, .. } => expr.has_window() || other.has_window(),
+            Expr::IsBool { expr, .. } => expr.has_window(),
+            Expr::AnyAll { expr, array, .. } => expr.has_window() || array.has_window(),
+            Expr::Subscript { expr, index } => expr.has_window() || index.has_window(),
             Expr::Between { expr, lo, hi, .. } => {
                 expr.has_window() || lo.has_window() || hi.has_window()
             }
-            Expr::Func { args, .. } => args.iter().any(|e| e.has_window()),
+            Expr::Func {
+                args,
+                filter,
+                agg_order,
+                ..
+            } => {
+                args.iter().any(|e| e.has_window())
+                    || filter.as_deref().map(|e| e.has_window()).unwrap_or(false)
+                    || agg_order.iter().any(|(e, _, _)| e.has_window())
+            }
             Expr::JsonOp { expr, path, .. } => expr.has_window() || path.has_window(),
             Expr::Cast { expr, .. } => expr.has_window(),
             Expr::Collate { expr, .. } | Expr::AtTimeZone { expr, .. } => expr.has_window(),
@@ -334,6 +490,10 @@ pub struct ColumnSpec {
     pub generated: Option<Expr>,
     pub identity: bool,
     pub identity_always: bool,
+    /// Identity sequence options (START WITH / INCREMENT BY), honoured
+    /// by adjusting the owned sequence at CREATE/ADD COLUMN time.
+    pub identity_start: Option<i64>,
+    pub identity_increment: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -374,6 +534,24 @@ pub enum AlterAction {
         name: String,
         ty: SqlType,
     },
+    AddConstraint(TableConstraint),
+    DropConstraint {
+        name: String,
+        if_exists: bool,
+    },
+    SetNotNull {
+        name: String,
+    },
+    DropNotNull {
+        name: String,
+    },
+    SetDefault {
+        name: String,
+        default: Expr,
+    },
+    DropDefault {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -386,12 +564,30 @@ pub enum Projection {
 pub struct TableRef {
     pub name: String,
     pub alias: String,
+    /// FROM generate_series(..) / unnest(..): set-returning function args.
+    pub func_args: Option<Vec<Expr>>,
+    /// Column alias list: `FROM generate_series(1,5) AS t(x)`.
+    pub column_aliases: Vec<String>,
+}
+
+impl TableRef {
+    pub fn plain(name: String, alias: String) -> Self {
+        TableRef {
+            name,
+            alias,
+            func_args: None,
+            column_aliases: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinKind {
     Inner,
     Left,
+    Right,
+    Full,
+    Cross,
 }
 
 #[derive(Debug, Clone)]
@@ -399,6 +595,8 @@ pub struct Join {
     pub kind: JoinKind,
     pub table: TableRef,
     pub on: Expr,
+    /// NATURAL JOIN: ON is derived from common column names at execution.
+    pub natural: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -412,24 +610,57 @@ pub struct Cte {
     pub recursive: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOp {
+    Union,
+    Intersect,
+    Except,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockMode {
+    Update,
+    Share,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockWait {
+    /// No-wait conflict error (engine-wide locking policy; documented).
+    NoWait,
+    SkipLocked,
+}
+
+#[derive(Debug, Clone)]
+pub struct LockingClause {
+    pub mode: LockMode,
+    pub wait: LockWait,
+    /// OF table names (validated against the FROM table).
+    pub of: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SelectStmt {
     pub ctes: Vec<Cte>,
-    pub unions: Vec<(bool, SelectStmt)>, // (all, part)
+    pub unions: Vec<(SetOp, bool, SelectStmt)>, // (op, all, part)
     pub distinct: bool,
     pub projections: Vec<Projection>,
     pub from: TableRef,
     pub joins: Vec<Join>,
     pub where_: Option<Expr>,
     pub group_by: Vec<Expr>,
+    /// Expanded GROUPING SETS / CUBE / ROLLUP (None = plain GROUP BY).
+    /// group_by holds the union of all set expressions for planning.
+    pub grouping_sets: Option<Vec<Vec<Expr>>>,
     pub having: Option<Expr>,
-    pub order_by: Vec<(Expr, bool)>, // (expr, ascending)
+    pub order_by: Vec<(Expr, bool, Option<bool>)>, // (expr, ascending)
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
     /// Phase D schema time-travel: `FROM t AS OF REVISION n`.
     pub as_of_revision: Option<u64>,
     /// Phase F row flashback: `FROM t AS OF TIMESTAMP '...'`.
     pub as_of_timestamp_micros: Option<i64>,
+    /// SELECT .. FOR UPDATE / FOR SHARE [NOWAIT | SKIP LOCKED].
+    pub locking: Option<LockingClause>,
 }
 
 #[derive(Debug, Clone)]
@@ -453,6 +684,23 @@ pub enum Statement {
         columns: Vec<ColumnSpec>,
         constraints: Vec<TableConstraint>,
         partition_by: Option<(String, String)>,
+        /// CREATE TEMP/TEMPORARY TABLE (session-scoped).
+        temp: bool,
+        /// ON COMMIT DROP for temp tables.
+        on_commit_drop: bool,
+    },
+    CreateTableAs {
+        name: String,
+        if_not_exists: bool,
+        temp: bool,
+        on_commit_drop: bool,
+        columns: Option<Vec<String>>,
+        select: Box<SelectStmt>,
+    },
+    Truncate {
+        tables: Vec<String>,
+        restart_identity: bool,
+        cascade: bool,
     },
     CreatePartition {
         name: String,
@@ -495,12 +743,18 @@ pub enum Statement {
     Select(Box<SelectStmt>),
     Update {
         table: String,
+        alias: Option<String>,
         sets: Vec<(String, Expr)>,
+        /// UPDATE .. FROM t2, .. (joined source rows).
+        from: Vec<TableRef>,
         where_: Option<Expr>,
         returning: Option<Vec<Projection>>,
     },
     Delete {
         table: String,
+        alias: Option<String>,
+        /// DELETE .. USING t2, ..
+        using: Vec<TableRef>,
         where_: Option<Expr>,
         returning: Option<Vec<Projection>>,
     },
@@ -514,7 +768,9 @@ pub enum Statement {
         name: String,
         if_exists: bool,
     },
-    Vacuum,
+    Vacuum {
+        analyze: bool,
+    },
     Begin {
         isolation: Option<Isolation>,
     },
@@ -549,9 +805,13 @@ pub enum Statement {
     ///  FOR EACH ROW [WHEN (expr)] BEGIN stmt; .. END`
     CreateTrigger {
         name: String,
+        replace: bool,
         timing: TriggerTiming,
         event: TriggerEvent,
+        /// UPDATE OF column list (empty = unrestricted).
+        update_columns: Vec<String>,
         table: String,
+        for_each_statement: bool,
         when: Option<Expr>,
         /// Body statements, stored as SQL text in the catalog and
         /// re-parsed at fire time (NEW.col / OLD.col substituted).
@@ -566,6 +826,7 @@ pub enum Statement {
     RollbackToSavepoint(String),
     CreateSequence {
         name: String,
+        replace: bool,
         if_not_exists: bool,
         start: i64,
         increment: i64,
@@ -585,6 +846,7 @@ pub enum Statement {
     },
     Prepare {
         name: String,
+        param_types: Vec<SqlType>,
         statement: Box<Statement>,
     },
     ExecutePrepared {
@@ -621,6 +883,16 @@ pub enum Statement {
     TriggerSetNew {
         column: String,
         expr: Expr,
+    },
+    /// Only inside a trigger body: `RETURN NULL|NEW|OLD`. RETURN NULL in
+    /// a BEFORE row trigger skips the row operation; RETURN NEW/OLD
+    /// proceeds. Any RETURN ends the body. In AFTER / statement-level
+    /// triggers the value is ignored (Postgres semantics) but still
+    /// ends the body.
+    TriggerReturn {
+        null: bool,
+        /// true = RETURN NEW, false = RETURN OLD (ignored when null).
+        new: bool,
     },
 }
 
@@ -838,7 +1110,8 @@ fn lex(sql: &str) -> Result<Vec<Token>> {
                 }
                 tokens.push(Token::Number(chars[start..i].iter().collect()));
             }
-            '(' | ')' | ',' | ';' | '*' | '+' | '/' | '%' | '=' | '[' | ']' => {
+            '(' | ')' | ',' | ';' | '*' | '+' | '/' | '%' | '=' | '[' | ']' | '&' | '#' | '~'
+            | '^' => {
                 let sym: &'static str = match c {
                     '(' => "(",
                     ')' => ")",
@@ -850,6 +1123,10 @@ fn lex(sql: &str) -> Result<Vec<Token>> {
                     '%' => "%",
                     '[' => "[",
                     ']' => "]",
+                    '&' => "&",
+                    '#' => "#",
+                    '~' => "~",
+                    '^' => "^",
                     _ => "=",
                 };
                 tokens.push(Token::Symbol(sym));
@@ -885,10 +1162,13 @@ fn lex(sql: &str) -> Result<Vec<Token>> {
                     "<>" => ("<>", 2),
                     "!=" => ("!=", 2),
                     "||" => ("||", 2),
+                    "<<" => ("<<", 2),
+                    ">>" => (">>", 2),
                     _ => match c {
                         '<' => ("<", 1),
                         '>' => (">", 1),
                         '.' => (".", 1),
+                        '|' => ("|", 1),
                         _ => return Err(syntax(&format!("unexpected character {c}"))),
                     },
                 };
@@ -997,6 +1277,13 @@ impl Parser {
                 "<>" => "<>",
                 "!=" => "!=",
                 "||" => "||",
+                "&" => "&",
+                "|" => "|",
+                "#" => "#",
+                "~" => "~",
+                "^" => "^",
+                "<<" => "<<",
+                ">>" => ">>",
                 "." => ".",
                 "[" => "[",
                 "]" => "]",
@@ -1052,8 +1339,28 @@ impl Parser {
             } else {
                 false
             };
+            let temp = self.eat_kw("temp") || self.eat_kw("temporary");
+            if temp {
+                if self.eat_kw("unlogged") {
+                    return Err(self.err(
+                        "UNLOGGED tables are not supported (durability would differ silently)",
+                    ));
+                }
+                self.expect_kw("table")?;
+                if replace {
+                    return Err(self.err("CREATE OR REPLACE TEMP TABLE is not supported"));
+                }
+                return self.parse_create_table_temp(true);
+            }
+            if self.eat_kw("unlogged") {
+                return Err(self
+                    .err("UNLOGGED tables are not supported (durability would differ silently)"));
+            }
             if self.eat_kw("table") {
-                return self.parse_create_table();
+                if replace {
+                    return Err(self.err("CREATE OR REPLACE TABLE is not supported"));
+                }
+                return self.parse_create_table_temp(false);
             }
             if self.eat_kw("view") {
                 let if_not_exists = self.parse_if_not_exists()?;
@@ -1072,16 +1379,10 @@ impl Parser {
                 return self.parse_create_index(unique);
             }
             if self.eat_kw("sequence") {
-                if replace {
-                    return Err(self.err("CREATE OR REPLACE SEQUENCE is not supported"));
-                }
-                return self.parse_create_sequence();
+                return self.parse_create_sequence(replace);
             }
             if self.eat_kw("trigger") {
-                if replace {
-                    return Err(self.err("CREATE OR REPLACE TRIGGER is not supported"));
-                }
-                return self.parse_create_trigger();
+                return self.parse_create_trigger(replace);
             }
             return Err(self.err("expected TABLE, VIEW, INDEX or TRIGGER after CREATE"));
         }
@@ -1102,12 +1403,12 @@ impl Parser {
         }
         if self.eat_kw("prepare") {
             let name = self.ident()?;
-            // Optional parameter type list is accepted and ignored for
-            // execution (values are coerced by target columns); types are
-            // still parsed so typos surface.
+            // Declared parameter types are enforced at EXECUTE time
+            // (count + coercion to each declared type).
+            let mut param_types = Vec::new();
             if self.eat_symbol("(") {
                 loop {
-                    let _ = self.parse_type()?;
+                    param_types.push(self.parse_type()?);
                     if !self.eat_symbol(",") {
                         break;
                     }
@@ -1118,6 +1419,7 @@ impl Parser {
             let statement = self.parse_statement()?;
             return Ok(Statement::Prepare {
                 name,
+                param_types,
                 statement: Box::new(statement),
             });
         }
@@ -1143,10 +1445,18 @@ impl Parser {
         }
         if self.eat_kw("declare") {
             let name = self.ident()?;
-            // Accept common cursor options.
+            // Snapshot cursor: only options that match its real semantics
+            // are accepted (INSENSITIVE / NO SCROLL / WITHOUT HOLD);
+            // BINARY / SCROLL / SENSITIVE / WITH HOLD error explicitly
+            // instead of being silently ignored.
             loop {
-                if self.eat_kw("binary") || self.eat_kw("insensitive") || self.eat_kw("scroll") {
+                if self.eat_kw("insensitive") {
                     continue;
+                }
+                if self.peek_kw("binary") || self.peek_kw("scroll") || self.peek_kw("sensitive") {
+                    return Err(self.err(
+                        "only INSENSITIVE NO SCROLL cursors are supported (snapshot cursor)",
+                    ));
                 }
                 if self.eat_kw("no") {
                     self.expect_kw("scroll")?;
@@ -1155,10 +1465,14 @@ impl Parser {
                 break;
             }
             self.expect_kw("cursor")?;
-            self.eat_kw("with");
-            self.eat_kw("hold");
-            self.eat_kw("without");
-            self.eat_kw("hold");
+            if self.eat_kw("with") {
+                return Err(self.err(
+                    "WITH HOLD cursors are not supported (cursors close at transaction end)",
+                ));
+            }
+            if self.eat_kw("without") {
+                self.expect_kw("hold")?;
+            }
             self.expect_kw("for")?;
             let select = self.parse_select()?;
             return Ok(Statement::DeclareCursor {
@@ -1167,6 +1481,18 @@ impl Parser {
             });
         }
         if self.eat_kw("fetch") || self.eat_kw("move") {
+            if self.peek_kw("backward")
+                || self.peek_kw("prior")
+                || self.peek_kw("first")
+                || self.peek_kw("last")
+                || self.peek_kw("absolute")
+                || self.peek_kw("relative")
+            {
+                return Err(self.err(
+                    "only forward FETCH (NEXT / count / ALL) is supported on snapshot cursors",
+                ));
+            }
+            self.eat_kw("forward");
             let mut count = None;
             let mut all = false;
             if self.eat_kw("all") {
@@ -1247,9 +1573,62 @@ impl Parser {
             });
         }
         if self.eat_kw("vacuum") {
-            self.eat_kw("analyze");
-            self.eat_kw("full");
-            return Ok(Statement::Vacuum);
+            // Parenthesised options: ANALYZE honoured, FULL rejected.
+            let mut analyze = false;
+            if self.eat_symbol("(") {
+                loop {
+                    if self.eat_kw("analyze") {
+                        analyze = true;
+                    } else if self.peek_kw("full") {
+                        return Err(self
+                            .err("VACUUM FULL is not supported (plain VACUUM already compacts)"));
+                    } else {
+                        return Err(self.err("unsupported VACUUM option"));
+                    }
+                    if !self.eat_symbol(",") {
+                        break;
+                    }
+                }
+                self.expect_symbol(")")?;
+            }
+            if self.eat_kw("analyze") {
+                analyze = true;
+            }
+            if self.peek_kw("full") {
+                return Err(
+                    self.err("VACUUM FULL is not supported (plain VACUUM already compacts)")
+                );
+            }
+            return Ok(Statement::Vacuum { analyze });
+        }
+        if self.eat_kw("truncate") {
+            self.eat_kw("table");
+            let mut tables = vec![self.ident()?];
+            while self.eat_symbol(",") {
+                tables.push(self.ident()?);
+            }
+            let mut restart_identity = false;
+            let mut cascade = false;
+            loop {
+                if self.eat_kw("restart") {
+                    self.expect_kw("identity")?;
+                    restart_identity = true;
+                } else if self.eat_kw("continue") {
+                    self.expect_kw("identity")?;
+                    restart_identity = false;
+                } else if self.eat_kw("cascade") {
+                    cascade = true;
+                } else if self.eat_kw("restrict") {
+                    cascade = false;
+                } else {
+                    break;
+                }
+            }
+            return Ok(Statement::Truncate {
+                tables,
+                restart_identity,
+                cascade,
+            });
         }
         if self.eat_kw("drop") {
             if self.eat_kw("table") {
@@ -1306,9 +1685,28 @@ impl Parser {
                 });
             }
             self.expect_kw("table")?;
+            self.eat_kw("if");
+            if self.peek_kw("exists") {
+                return Err(self.err("ALTER TABLE IF EXISTS is not supported"));
+            }
             let name = self.ident()?;
             if self.eat_kw("add") {
+                if self.peek_kw("constraint")
+                    || self.peek_kw("primary")
+                    || self.peek_kw("unique")
+                    || self.peek_kw("foreign")
+                    || self.peek_kw("check")
+                {
+                    let constraint = self.parse_table_constraint()?;
+                    return Ok(Statement::AlterTable {
+                        name,
+                        action: AlterAction::AddConstraint(constraint),
+                    });
+                }
                 self.eat_kw("column");
+                if self.peek_kw("if") {
+                    return Err(self.err("ADD COLUMN IF NOT EXISTS is not supported"));
+                }
                 let col = self.parse_column_spec()?;
                 return Ok(Statement::AlterTable {
                     name,
@@ -1333,7 +1731,24 @@ impl Parser {
                 });
             }
             if self.eat_kw("drop") {
+                if self.eat_kw("constraint") {
+                    let if_exists = self.parse_if_exists()?;
+                    let cname = self.ident()?;
+                    if self.peek_kw("cascade") || self.peek_kw("restrict") {
+                        return Err(self.err("DROP CONSTRAINT CASCADE/RESTRICT is not supported"));
+                    }
+                    return Ok(Statement::AlterTable {
+                        name,
+                        action: AlterAction::DropConstraint {
+                            name: cname,
+                            if_exists,
+                        },
+                    });
+                }
                 self.eat_kw("column");
+                if self.peek_kw("if") {
+                    return Err(self.err("DROP COLUMN IF EXISTS is not supported"));
+                }
                 let col = self.ident()?;
                 return Ok(Statement::AlterTable {
                     name,
@@ -1343,8 +1758,45 @@ impl Parser {
             if self.eat_kw("alter") {
                 self.eat_kw("column");
                 let col = self.ident()?;
-                self.eat_kw("set");
-                self.eat_kw("data");
+                if self.eat_kw("set") {
+                    if self.eat_kw("not") {
+                        self.expect_kw("null")?;
+                        return Ok(Statement::AlterTable {
+                            name,
+                            action: AlterAction::SetNotNull { name: col },
+                        });
+                    }
+                    if self.eat_kw("default") {
+                        let default = self.parse_primary()?;
+                        return Ok(Statement::AlterTable {
+                            name,
+                            action: AlterAction::SetDefault { name: col, default },
+                        });
+                    }
+                    self.eat_kw("data");
+                    self.expect_kw("type")?;
+                    let ty = self.parse_type()?;
+                    return Ok(Statement::AlterTable {
+                        name,
+                        action: AlterAction::ChangeColumnType { name: col, ty },
+                    });
+                }
+                if self.eat_kw("drop") {
+                    if self.eat_kw("not") {
+                        self.expect_kw("null")?;
+                        return Ok(Statement::AlterTable {
+                            name,
+                            action: AlterAction::DropNotNull { name: col },
+                        });
+                    }
+                    if self.eat_kw("default") {
+                        return Ok(Statement::AlterTable {
+                            name,
+                            action: AlterAction::DropDefault { name: col },
+                        });
+                    }
+                    return Err(self.err("expected NOT NULL or DEFAULT after ALTER COLUMN .. DROP"));
+                }
                 self.expect_kw("type")?;
                 let ty = self.parse_type()?;
                 return Ok(Statement::AlterTable {
@@ -1361,42 +1813,110 @@ impl Parser {
             return Ok(Statement::Select(Box::new(self.parse_select()?)));
         }
         if self.eat_kw("update") {
+            self.eat_kw("only");
             let table = self.ident()?;
+            let alias = self.parse_optional_alias(&["set"])?;
             self.expect_kw("set")?;
             let mut sets = Vec::new();
             loop {
-                let col = self.ident()?;
-                self.expect_symbol("=")?;
-                let expr = self.parse_expr()?;
-                sets.push((col, expr));
+                // SET (a, b) = (1, 2) row assignment.
+                if self.eat_symbol("(") {
+                    let mut cols = Vec::new();
+                    loop {
+                        cols.push(self.ident()?);
+                        if !self.eat_symbol(",") {
+                            break;
+                        }
+                    }
+                    self.expect_symbol(")")?;
+                    self.expect_symbol("=")?;
+                    self.expect_symbol("(")?;
+                    let mut exprs = Vec::new();
+                    loop {
+                        exprs.push(self.parse_expr()?);
+                        if !self.eat_symbol(",") {
+                            break;
+                        }
+                    }
+                    self.expect_symbol(")")?;
+                    if cols.len() != exprs.len() {
+                        return Err(self.err("SET column/expression count mismatch"));
+                    }
+                    sets.extend(cols.into_iter().zip(exprs));
+                } else {
+                    let col = self.ident()?;
+                    self.expect_symbol("=")?;
+                    let expr = if self.eat_kw("default") {
+                        Expr::Default
+                    } else {
+                        self.parse_expr()?
+                    };
+                    sets.push((col, expr));
+                }
                 if !self.eat_symbol(",") {
                     break;
                 }
             }
-            let where_ = if self.eat_kw("where") {
+            let mut from = Vec::new();
+            let mut extra_where: Vec<Expr> = Vec::new();
+            if self.eat_kw("from") {
+                self.parse_from_list(&mut from, &mut extra_where)?;
+            }
+            let mut where_ = if self.eat_kw("where") {
                 Some(self.parse_expr()?)
             } else {
                 None
             };
+            for extra in extra_where {
+                where_ = Some(match where_ {
+                    Some(w) => Expr::Binary {
+                        op: BinaryOp::And,
+                        left: Box::new(w),
+                        right: Box::new(extra),
+                    },
+                    None => extra,
+                });
+            }
             let returning = self.parse_returning()?;
             return Ok(Statement::Update {
                 table,
+                alias,
                 sets,
+                from,
                 where_,
                 returning,
             });
         }
         if self.eat_kw("delete") {
             self.expect_kw("from")?;
+            self.eat_kw("only");
             let table = self.ident()?;
-            let where_ = if self.eat_kw("where") {
+            let alias = self.parse_optional_alias(&["using", "where", "returning"])?;
+            let mut using = Vec::new();
+            let mut extra_where: Vec<Expr> = Vec::new();
+            if self.eat_kw("using") {
+                self.parse_from_list(&mut using, &mut extra_where)?;
+            }
+            let mut where_ = if self.eat_kw("where") {
                 Some(self.parse_expr()?)
             } else {
                 None
             };
+            for extra in extra_where {
+                where_ = Some(match where_ {
+                    Some(w) => Expr::Binary {
+                        op: BinaryOp::And,
+                        left: Box::new(w),
+                        right: Box::new(extra),
+                    },
+                    None => extra,
+                });
+            }
             let returning = self.parse_returning()?;
             return Ok(Statement::Delete {
                 table,
+                alias,
+                using,
                 where_,
                 returning,
             });
@@ -1434,7 +1954,11 @@ impl Parser {
                 }
                 return Err(self.err("expected ISOLATION LEVEL after SET TRANSACTION"));
             }
-            self.eat_kw("local");
+            if self.peek_kw("local") {
+                return Err(self.err(
+                    "SET LOCAL is not supported (settings are session-scoped); use plain SET",
+                ));
+            }
             self.eat_kw("session");
             let name = self.ident()?;
             let value = if self.eat_symbol("=") || self.eat_kw("to") {
@@ -1453,20 +1977,33 @@ impl Parser {
             if self.eat_symbol("(") {
                 loop {
                     if self.eat_kw("analyze") {
-                        analyze_option = true;
+                        analyze_option = !self.eat_kw("false");
                         self.eat_kw("true");
-                        self.eat_kw("false");
                     } else if self.eat_kw("format") {
-                        format_json = self.eat_kw("json");
-                        if !format_json {
-                            self.eat_kw("text");
+                        if self.eat_kw("json") {
+                            format_json = true;
+                        } else if self.eat_kw("text") {
+                            format_json = false;
+                        } else {
+                            return Err(self.err("EXPLAIN FORMAT only supports TEXT and JSON"));
                         }
-                    } else if self.eat_kw("costs")
-                        || self.eat_kw("verbose")
-                        || self.eat_kw("buffers")
+                    } else if self.peek_kw("costs")
+                        || self.peek_kw("verbose")
+                        || self.peek_kw("buffers")
                     {
-                        self.eat_kw("true");
-                        self.eat_kw("false");
+                        // Only an explicit `false` is honoured (it is the
+                        // real behaviour); requesting the option errors
+                        // instead of being silently ignored.
+                        let opt = self.ident()?;
+                        if self.eat_kw("false") {
+                            // no-op, matches actual output
+                        } else {
+                            self.eat_kw("true");
+                            return Err(self.err(&format!(
+                                "EXPLAIN option {} is not supported",
+                                opt.to_uppercase()
+                            )));
+                        }
                     } else {
                         return Err(self.err("unsupported EXPLAIN option"));
                     }
@@ -1523,6 +2060,51 @@ impl Parser {
             return Ok(Statement::Describe(name));
         }
         Err(self.err("unsupported statement"))
+    }
+
+    fn parse_optional_alias(&mut self, stop: &[&str]) -> Result<Option<String>> {
+        if self.eat_kw("as") {
+            return Ok(Some(self.ident()?));
+        }
+        if let Token::Ident(s) = self.peek().clone() {
+            if !stop.contains(&s.as_str()) {
+                self.next();
+                return Ok(Some(s));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Comma-separated table refs with optional JOIN .. ON (ON conditions
+    /// are returned as extra WHERE conjuncts; inner joins only here).
+    fn parse_from_list(
+        &mut self,
+        out: &mut Vec<TableRef>,
+        extra_where: &mut Vec<Expr>,
+    ) -> Result<()> {
+        loop {
+            out.push(self.parse_table_ref()?);
+            loop {
+                if self.eat_kw("join") || (self.eat_kw("inner") && self.eat_kw("join")) {
+                    out.push(self.parse_table_ref()?);
+                    self.expect_kw("on")?;
+                    extra_where.push(self.parse_expr()?);
+                } else if self.peek_kw("left")
+                    || self.peek_kw("right")
+                    || self.peek_kw("full")
+                    || self.peek_kw("cross")
+                {
+                    return Err(self
+                        .err("outer/cross joins are not supported in UPDATE FROM / DELETE USING"));
+                } else {
+                    break;
+                }
+            }
+            if !self.eat_symbol(",") {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn parse_grant_revoke(&mut self) -> Result<Statement> {
@@ -1636,11 +2218,13 @@ impl Parser {
         } else if self.eat_kw("set") {
             if self.eat_kw("null") {
                 Ok(FkAction::SetNull)
+            } else if self.eat_kw("default") {
+                Ok(FkAction::SetDefault)
             } else {
-                Err(self.err("only SET NULL is supported for FK actions"))
+                Err(self.err("expected SET NULL or SET DEFAULT for FK action"))
             }
         } else {
-            Err(self.err("expected CASCADE, RESTRICT, NO ACTION or SET NULL"))
+            Err(self.err("expected CASCADE, RESTRICT, NO ACTION, SET NULL or SET DEFAULT"))
         }
     }
 
@@ -1704,7 +2288,7 @@ impl Parser {
         }
     }
 
-    fn parse_create_sequence(&mut self) -> Result<Statement> {
+    fn parse_create_sequence(&mut self, replace: bool) -> Result<Statement> {
         let if_not_exists = self.parse_if_not_exists()?;
         let name = self.ident()?;
         let mut start = 1i64;
@@ -1739,13 +2323,30 @@ impl Parser {
             } else if self.eat_kw("cache") {
                 cache = self.signed_i64()?;
             } else if self.eat_kw("as") {
-                let _ = self.parse_type()?;
+                // Sequence value type: only integer types are real here.
+                match self.parse_type()? {
+                    SqlType::Int16 | SqlType::Int32 | SqlType::Int64 => {}
+                    other => {
+                        return Err(self.err(&format!(
+                            "sequence type {} is not supported (integer sequences only)",
+                            other.display()
+                        )))
+                    }
+                }
+            } else if self.peek_kw("owned") {
+                return Err(
+                    self.err("CREATE SEQUENCE OWNED BY is not supported; use an identity column")
+                );
             } else {
                 break;
             }
         }
+        if replace && if_not_exists {
+            return Err(self.err("CREATE OR REPLACE SEQUENCE cannot use IF NOT EXISTS"));
+        }
         Ok(Statement::CreateSequence {
             name,
+            replace,
             if_not_exists,
             start,
             increment,
@@ -1756,10 +2357,169 @@ impl Parser {
         })
     }
 
-    fn parse_create_table(&mut self) -> Result<Statement> {
+    fn parse_on_commit(&mut self, temp: bool) -> Result<bool> {
+        if self.eat_kw("on") {
+            self.expect_kw("commit")?;
+            if !temp {
+                return Err(self.err("ON COMMIT only applies to TEMP tables"));
+            }
+            if self.eat_kw("drop") {
+                return Ok(true);
+            }
+            if self.eat_kw("preserve") {
+                self.expect_kw("rows")?;
+                return Ok(false);
+            }
+            if self.eat_kw("delete") {
+                self.expect_kw("rows")?;
+                return Err(
+                    self.err("ON COMMIT DELETE ROWS is not supported (use DROP or PRESERVE ROWS)")
+                );
+            }
+            return Err(self.err("expected DROP or PRESERVE ROWS after ON COMMIT"));
+        }
+        Ok(false)
+    }
+
+    /// One table constraint (also used by ALTER TABLE ADD CONSTRAINT).
+    fn parse_table_constraint(&mut self) -> Result<TableConstraint> {
+        let constraint_name = if self.eat_kw("constraint") {
+            Some(self.ident()?)
+        } else {
+            None
+        };
+        if self.eat_kw("primary") {
+            self.expect_kw("key")?;
+            let cols = self.parse_ident_list()?;
+            if constraint_name.is_some() {
+                return Err(self
+                    .err("named PRIMARY KEY constraints are not supported (name would be lost)"));
+            }
+            return Ok(TableConstraint::PrimaryKey(cols));
+        }
+        if self.eat_kw("unique") {
+            let cols = self.parse_ident_list()?;
+            if constraint_name.is_some() {
+                return Err(
+                    self.err("named UNIQUE constraints are not supported (name would be lost)")
+                );
+            }
+            return Ok(TableConstraint::Unique(cols));
+        }
+        if self.eat_kw("foreign") {
+            self.expect_kw("key")?;
+            let cols = self.parse_ident_list()?;
+            self.expect_kw("references")?;
+            let ref_table = self.ident()?;
+            let ref_columns = if matches!(self.peek(), Token::Symbol("(")) {
+                self.parse_ident_list()?
+            } else {
+                Vec::new()
+            };
+            let (on_delete, on_update) = self.parse_fk_actions()?;
+            return Ok(TableConstraint::ForeignKey {
+                name: constraint_name,
+                columns: cols,
+                ref_table,
+                ref_columns,
+                on_delete,
+                on_update,
+            });
+        }
+        if self.eat_kw("check") {
+            self.expect_symbol("(")?;
+            let expr = self.parse_expr()?;
+            self.expect_symbol(")")?;
+            return Ok(TableConstraint::Check {
+                name: constraint_name,
+                expr,
+            });
+        }
+        Err(self.err("expected PRIMARY KEY, UNIQUE, FOREIGN KEY or CHECK constraint"))
+    }
+
+    fn parse_create_table_temp(&mut self, temp: bool) -> Result<Statement> {
         let if_not_exists = self.parse_if_not_exists()?;
         let name = self.ident()?;
+        // CREATE TABLE t [(cols)] AS SELECT .. / CREATE TABLE t AS TABLE u
+        let ctas_columns = if matches!(self.peek(), Token::Symbol("("))
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .map(|t| matches!(t, Token::Ident(_)))
+                .unwrap_or(false)
+        {
+            // Ambiguous with column definitions: only a column-name list
+            // when followed by AS. Look ahead for `) AS`.
+            let mut depth = 0i32;
+            let mut j = self.pos;
+            let mut is_ctas = false;
+            while j < self.tokens.len() {
+                match &self.tokens[j] {
+                    Token::Symbol("(") => depth += 1,
+                    Token::Symbol(")") => {
+                        depth -= 1;
+                        if depth == 0 {
+                            is_ctas = self
+                                .tokens
+                                .get(j + 1)
+                                .map(|t| t == &Token::Ident("as".to_string()))
+                                .unwrap_or(false);
+                            break;
+                        }
+                    }
+                    Token::Eof => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if is_ctas {
+                Some(self.parse_ident_list()?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if ctas_columns.is_some() || self.peek_kw("as") {
+            self.expect_kw("as")?;
+            let select = if self.eat_kw("table") {
+                let t = self.ident()?;
+                SelectStmt {
+                    ctes: Vec::new(),
+                    unions: Vec::new(),
+                    distinct: false,
+                    projections: vec![Projection::Star(None)],
+                    from: TableRef::plain(t.clone(), t),
+                    joins: Vec::new(),
+                    where_: None,
+                    group_by: Vec::new(),
+                    grouping_sets: None,
+                    having: None,
+                    order_by: Vec::new(),
+                    limit: None,
+                    offset: None,
+                    as_of_revision: None,
+                    as_of_timestamp_micros: None,
+                    locking: None,
+                }
+            } else {
+                self.parse_select()?
+            };
+            let on_commit_drop = self.parse_on_commit(temp)?;
+            return Ok(Statement::CreateTableAs {
+                name,
+                if_not_exists,
+                temp,
+                on_commit_drop,
+                columns: ctas_columns,
+                select: Box::new(select),
+            });
+        }
         // CREATE TABLE child PARTITION OF parent FOR VALUES ...
+        if self.peek_kw("partition") && temp {
+            return Err(self.err("TEMP partitioned tables are not supported"));
+        }
         if self.eat_kw("partition") {
             self.expect_kw("of")?;
             let parent = self.ident()?;
@@ -1806,49 +2566,13 @@ impl Parser {
         let mut columns = Vec::new();
         let mut constraints: Vec<TableConstraint> = Vec::new();
         loop {
-            let constraint_name = if self.eat_kw("constraint") {
-                Some(self.ident()?)
-            } else {
-                None
-            };
-            if self.eat_kw("primary") {
-                self.expect_kw("key")?;
-                let cols = self.parse_ident_list()?;
-                constraints.push(TableConstraint::PrimaryKey(cols));
-            } else if self.eat_kw("unique") {
-                let cols = self.parse_ident_list()?;
-                constraints.push(TableConstraint::Unique(cols));
-            } else if self.eat_kw("foreign") {
-                self.expect_kw("key")?;
-                let cols = self.parse_ident_list()?;
-                self.expect_kw("references")?;
-                let ref_table = self.ident()?;
-                let ref_columns = if matches!(self.peek(), Token::Symbol("(")) {
-                    self.parse_ident_list()?
-                } else {
-                    Vec::new()
-                };
-                let (on_delete, on_update) = self.parse_fk_actions()?;
-                constraints.push(TableConstraint::ForeignKey {
-                    name: constraint_name,
-                    columns: cols,
-                    ref_table,
-                    ref_columns,
-                    on_delete,
-                    on_update,
-                });
-            } else if self.eat_kw("check") {
-                self.expect_symbol("(")?;
-                let expr = self.parse_expr()?;
-                self.expect_symbol(")")?;
-                constraints.push(TableConstraint::Check {
-                    name: constraint_name,
-                    expr,
-                });
-            } else if constraint_name.is_some() {
-                return Err(self.err(
-                    "expected PRIMARY KEY, UNIQUE, FOREIGN KEY or CHECK after CONSTRAINT name",
-                ));
+            if self.peek_kw("constraint")
+                || self.peek_kw("primary")
+                || self.peek_kw("unique")
+                || self.peek_kw("foreign")
+                || self.peek_kw("check")
+            {
+                constraints.push(self.parse_table_constraint()?);
             } else {
                 columns.push(self.parse_column_spec()?);
             }
@@ -1881,6 +2605,9 @@ impl Parser {
                 _ => {}
             }
         }
+        if temp && self.peek_kw("partition") {
+            return Err(self.err("TEMP partitioned tables are not supported"));
+        }
         let partition_by = if self.eat_kw("partition") {
             self.expect_kw("by")?;
             let kind = if self.eat_kw("range") {
@@ -1897,13 +2624,46 @@ impl Parser {
         } else {
             None
         };
+        let on_commit_drop = self.parse_on_commit(temp)?;
         Ok(Statement::CreateTable {
             name,
             if_not_exists,
             columns,
             constraints,
             partition_by,
+            temp,
+            on_commit_drop,
         })
+    }
+
+    /// Identity sequence options: `(START WITH n INCREMENT BY n
+    /// [MINVALUE n|NO MINVALUE] [MAXVALUE n|NO MAXVALUE] [CACHE n]
+    /// [CYCLE|NO CYCLE])`. START/INCREMENT are honoured; the rest are
+    /// rejected explicitly rather than silently dropped.
+    fn parse_identity_options(&mut self, spec: &mut ColumnSpec) -> Result<()> {
+        if !self.eat_symbol("(") {
+            return Ok(());
+        }
+        loop {
+            if self.eat_symbol(")") {
+                return Ok(());
+            }
+            if self.eat_kw("start") {
+                self.eat_kw("with");
+                spec.identity_start = Some(self.signed_i64()?);
+            } else if self.eat_kw("increment") {
+                self.eat_kw("by");
+                let inc = self.signed_i64()?;
+                if inc == 0 {
+                    return Err(self.err("identity INCREMENT must not be zero"));
+                }
+                spec.identity_increment = Some(inc);
+            } else {
+                return Err(
+                    self.err("only START WITH and INCREMENT BY identity options are supported")
+                );
+            }
+        }
     }
 
     fn parse_column_spec(&mut self) -> Result<ColumnSpec> {
@@ -1933,6 +2693,8 @@ impl Parser {
             generated: None,
             identity: serial,
             identity_always: false,
+            identity_start: None,
+            identity_increment: None,
         };
         loop {
             if self.eat_kw("primary") {
@@ -1947,7 +2709,7 @@ impl Parser {
             } else if self.eat_kw("unique") {
                 spec.unique = true;
             } else if self.eat_kw("default") {
-                spec.default = Some(self.parse_primary()?);
+                spec.default = Some(self.parse_expr()?);
             } else if self.eat_kw("references") {
                 let table = self.ident()?;
                 let column = if self.eat_symbol("(") {
@@ -1976,27 +2738,16 @@ impl Parser {
                             spec.identity = true;
                             spec.identity_always = true;
                             spec.nullable = false;
-                            if self.eat_symbol("(") {
-                                // Identity sequence options are accepted;
-                                // START WITH is honoured by naming only in
-                                // this version (documented).
-                                let mut depth = 1;
-                                while depth > 0 {
-                                    match self.next() {
-                                        Token::Symbol("(") => depth += 1,
-                                        Token::Symbol(")") => depth -= 1,
-                                        Token::Eof => {
-                                            return Err(self.err("unterminated identity options"))
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
+                            self.parse_identity_options(&mut spec)?;
                         } else {
                             self.expect_symbol("(")?;
                             spec.generated = Some(self.parse_expr()?);
                             self.expect_symbol(")")?;
-                            self.eat_kw("stored");
+                            if !self.eat_kw("stored") {
+                                return Err(self.err(
+                                    "generated columns must be STORED (virtual generated columns are not supported)",
+                                ));
+                            }
                         }
                     } else {
                         return Err(self.err("expected AS after GENERATED ALWAYS"));
@@ -2008,13 +2759,23 @@ impl Parser {
                     spec.identity = true;
                     spec.identity_always = false;
                     spec.nullable = false;
+                    self.parse_identity_options(&mut spec)?;
                 } else {
                     return Err(self.err("expected ALWAYS or BY DEFAULT after GENERATED"));
                 }
             } else if self.eat_kw("collate") {
-                // Collation name accepted; VAZI compares text by Unicode
-                // scalar order unless a *_ci index/expression is used.
-                let _ = self.ident()?;
+                // Column collation is not stored, so only the collation
+                // that matches actual comparison (binary/default) is
+                // accepted; others error instead of being ignored.
+                let collation = self.ident()?;
+                if !matches!(
+                    collation.to_ascii_lowercase().as_str(),
+                    "binary" | "default" | "c" | "posix"
+                ) {
+                    return Err(self.err(&format!(
+                        "column COLLATE {collation} is not supported; use expr COLLATE ci|ar_ci in queries"
+                    )));
+                }
             } else if self.eat_kw("constraint") {
                 let cname = self.ident()?;
                 if self.eat_kw("check") {
@@ -2114,6 +2875,8 @@ impl Parser {
             }
             "uuid" => SqlType::Uuid,
             "json" | "jsonb" => SqlType::Json,
+            "object" => SqlType::Object,
+            "localdate" | "local_date" => SqlType::LocalDate,
             "date" => SqlType::Date,
             "time" => SqlType::Time,
             "timestamptz" => SqlType::Timestamptz,
@@ -2215,6 +2978,14 @@ impl Parser {
         let name = self.ident()?;
         self.expect_kw("on")?;
         let table = self.ident()?;
+        if self.eat_kw("using") {
+            let method = self.ident()?;
+            if method != "btree" {
+                return Err(self.err(&format!(
+                    "index method {method} is not supported (btree only)"
+                )));
+            }
+        }
         // Index elements: column names or one parenthesised expression.
         self.expect_symbol("(")?;
         let mut columns = Vec::new();
@@ -2226,14 +2997,26 @@ impl Parser {
                 }
                 expression = Some(self.parse_expr()?);
                 self.expect_symbol(")")?;
+                self.eat_kw("asc");
+                if self.peek_kw("desc") || self.peek_kw("nulls") {
+                    return Err(self.err("DESC / NULLS FIRST/LAST index options are not supported"));
+                }
             } else {
                 columns.push(self.ident()?);
-                // Per-column ordering/nulls options accepted.
+                // Index key ordering is not stored: ASC (the real order)
+                // is accepted, DESC / NULLS FIRST|LAST error explicitly
+                // instead of being silently ignored.
                 self.eat_kw("asc");
-                self.eat_kw("desc");
-                if self.eat_kw("nulls") {
-                    self.eat_kw("first");
-                    self.eat_kw("last");
+                if self.peek_kw("desc") {
+                    return Err(
+                        self.err("DESC index columns are not supported (index keys are ascending)")
+                    );
+                }
+                if self.peek_kw("nulls") {
+                    return Err(self.err("NULLS FIRST/LAST index options are not supported"));
+                }
+                if self.peek_kw("collate") {
+                    return Err(self.err("index column COLLATE is not supported"));
                 }
             }
             if !self.eat_symbol(",") {
@@ -2291,13 +3074,33 @@ impl Parser {
                 on_conflict,
             });
         }
+        if self.eat_kw("default") {
+            self.expect_kw("values")?;
+            if columns.is_some() {
+                return Err(self.err("INSERT DEFAULT VALUES cannot name columns"));
+            }
+            let on_conflict = self.parse_on_conflict()?;
+            let returning = self.parse_returning()?;
+            return Ok(Statement::Insert {
+                table,
+                columns: Some(Vec::new()),
+                rows: vec![Vec::new()],
+                select: None,
+                returning,
+                on_conflict,
+            });
+        }
         self.expect_kw("values")?;
         let mut rows = Vec::new();
         loop {
             self.expect_symbol("(")?;
             let mut row = Vec::new();
             loop {
-                row.push(self.parse_expr()?);
+                if self.eat_kw("default") {
+                    row.push(Expr::Default);
+                } else {
+                    row.push(self.parse_expr()?);
+                }
                 if !self.eat_symbol(",") {
                     break;
                 }
@@ -2360,39 +3163,59 @@ impl Parser {
         }))
     }
 
-    fn parse_create_trigger(&mut self) -> Result<Statement> {
+    fn parse_create_trigger(&mut self, replace: bool) -> Result<Statement> {
         let name = self.ident()?;
         let timing = if self.eat_kw("before") {
             TriggerTiming::Before
         } else if self.eat_kw("after") {
             TriggerTiming::After
+        } else if self.peek_kw("instead") {
+            return Err(self.err("INSTEAD OF triggers are not supported"));
         } else {
             return Err(self.err("expected BEFORE or AFTER in CREATE TRIGGER"));
         };
+        let mut update_columns = Vec::new();
         let event = if self.eat_kw("insert") {
             TriggerEvent::Insert
         } else if self.eat_kw("update") {
-            // `UPDATE OF col` is not supported (whole-row only).
-            if self.peek_kw("of") {
-                return Err(self.err("UPDATE OF column triggers are not supported"));
+            if self.eat_kw("of") {
+                loop {
+                    update_columns.push(self.ident()?);
+                    if !self.eat_symbol(",") {
+                        break;
+                    }
+                }
             }
             TriggerEvent::Update
         } else if self.eat_kw("delete") {
             TriggerEvent::Delete
+        } else if self.peek_kw("truncate") {
+            return Err(self.err("TRUNCATE triggers are not supported"));
         } else {
             return Err(self.err("expected INSERT, UPDATE or DELETE in CREATE TRIGGER"));
         };
+        if self.peek_kw("or") {
+            return Err(self.err(
+                "multi-event triggers (INSERT OR UPDATE) are not supported; create one trigger per event",
+            ));
+        }
         self.expect_kw("on")?;
         let table = self.ident()?;
-        // FOR EACH ROW is the only supported granularity; statement-level
-        // triggers are rejected explicitly rather than silently row-level.
+        // Default granularity is FOR EACH STATEMENT in Postgres, but
+        // Vazi's historical default (no FOR EACH clause) is row-level;
+        // that behaviour is preserved for compatibility and documented.
+        let mut for_each_statement = false;
         if self.eat_kw("for") {
             self.expect_kw("each")?;
-            if !self.eat_kw("row") {
-                return Err(self.err(
-                    "only FOR EACH ROW triggers are supported (no statement-level triggers)",
-                ));
+            if self.eat_kw("statement") {
+                for_each_statement = true;
+            } else if !self.eat_kw("row") {
+                return Err(self.err("expected ROW or STATEMENT after FOR EACH"));
             }
+        }
+        if for_each_statement && !update_columns.is_empty() {
+            // Postgres allows UPDATE OF with statement triggers; it fires
+            // when the column is named in SET. Supported the same way.
         }
         let when = if self.eat_kw("when") {
             self.expect_symbol("(")?;
@@ -2422,15 +3245,40 @@ impl Parser {
         }
         Ok(Statement::CreateTrigger {
             name,
+            replace,
             timing,
             event,
+            update_columns,
             table,
+            for_each_statement,
             when,
             body,
         })
     }
 
     fn parse_trigger_body_statement(&mut self) -> Result<Statement> {
+        // RETURN NULL | NEW | OLD
+        if self.eat_kw("return") {
+            if self.eat_kw("null") {
+                return Ok(Statement::TriggerReturn {
+                    null: true,
+                    new: false,
+                });
+            }
+            if self.eat_kw("new") {
+                return Ok(Statement::TriggerReturn {
+                    null: false,
+                    new: true,
+                });
+            }
+            if self.eat_kw("old") {
+                return Ok(Statement::TriggerReturn {
+                    null: false,
+                    new: false,
+                });
+            }
+            return Err(self.err("trigger RETURN must be RETURN NULL, RETURN NEW or RETURN OLD"));
+        }
         // SET NEW.col = expr  (BEFORE-trigger row mutation)
         if self.peek_kw("set") {
             let save = self.pos;
@@ -2450,13 +3298,41 @@ impl Parser {
             | Statement::Delete { .. }
             | Statement::Select(_) => Ok(stmt),
             _ => Err(self.err(
-                "trigger body statements must be INSERT, UPDATE, DELETE, SELECT or SET NEW.col = ..",
+                "trigger body statements must be INSERT, UPDATE, DELETE, SELECT, SET NEW.col = .. or RETURN NULL|NEW|OLD",
             )),
         }
     }
 
     fn parse_table_ref(&mut self) -> Result<TableRef> {
+        // Subquery in FROM: not supported (use a CTE), error explicitly.
+        if matches!(self.peek(), Token::Symbol("(")) {
+            return Err(
+                self.err("subqueries in FROM are not supported; use a CTE (WITH t AS (...))")
+            );
+        }
         let name = self.ident()?;
+        // Set-returning functions in FROM.
+        let func_args = if matches!(name.as_str(), "generate_series" | "unnest")
+            && matches!(self.peek(), Token::Symbol("("))
+        {
+            self.expect_symbol("(")?;
+            let mut args = Vec::new();
+            if !matches!(self.peek(), Token::Symbol(")")) {
+                loop {
+                    args.push(self.parse_expr()?);
+                    if !self.eat_symbol(",") {
+                        break;
+                    }
+                }
+            }
+            self.expect_symbol(")")?;
+            Some(args)
+        } else {
+            None
+        };
+        if self.peek_kw("tablesample") {
+            return Err(self.err("TABLESAMPLE is not supported"));
+        }
         // Phase D: `FROM t AS OF REVISION n` — AS here starts the
         // time-travel clause, not an alias.
         let as_of_ahead = self.peek_kw("as")
@@ -2479,15 +3355,22 @@ impl Parser {
                 "right",
                 "full",
                 "cross",
+                "natural",
                 "on",
+                "using",
                 "group",
                 "having",
                 "order",
                 "limit",
                 "offset",
+                "fetch",
                 "union",
+                "intersect",
+                "except",
+                "for",
                 "returning",
                 "as",
+                "window",
             ];
             if KEYWORDS.contains(&s.as_str()) {
                 name.clone()
@@ -2498,7 +3381,45 @@ impl Parser {
         } else {
             name.clone()
         };
-        Ok(TableRef { name, alias })
+        // Column alias list: FROM generate_series(1,5) AS t(x), also
+        // allowed for plain tables (renames output columns positionally
+        // is NOT done for tables — reject there to avoid silent ignore).
+        let mut column_aliases = Vec::new();
+        if matches!(self.peek(), Token::Symbol("(")) {
+            if func_args.is_none() {
+                return Err(self
+                    .err("column alias lists are only supported for FROM generate_series/unnest"));
+            }
+            column_aliases = self.parse_ident_list()?;
+        }
+        Ok(TableRef {
+            name,
+            alias,
+            func_args,
+            column_aliases,
+        })
+    }
+
+    fn parse_order_item(&mut self) -> Result<(Expr, bool, Option<bool>)> {
+        let expr = self.parse_expr()?;
+        let ascending = if self.eat_kw("desc") {
+            false
+        } else {
+            self.eat_kw("asc");
+            true
+        };
+        let nulls_first = if self.eat_kw("nulls") {
+            if self.eat_kw("first") {
+                Some(true)
+            } else if self.eat_kw("last") {
+                Some(false)
+            } else {
+                return Err(self.err("expected FIRST or LAST after NULLS"));
+            }
+        } else {
+            None
+        };
+        Ok((expr, ascending, nulls_first))
     }
 
     fn parse_select(&mut self) -> Result<SelectStmt> {
@@ -2513,6 +3434,14 @@ impl Parser {
                     None
                 };
                 self.expect_kw("as")?;
+                // CTE materialisation hints: honour MATERIALIZED (the
+                // real behaviour), reject NOT MATERIALIZED explicitly.
+                if self.eat_kw("not") {
+                    return Err(
+                        self.err("CTE NOT MATERIALIZED is not supported (CTEs are materialised)")
+                    );
+                }
+                self.eat_kw("materialized");
                 self.expect_symbol("(")?;
                 let cte = self.parse_select()?;
                 self.expect_symbol(")")?;
@@ -2529,7 +3458,16 @@ impl Parser {
         }
         let mut stmt = self.parse_select_core()?;
         stmt.ctes = ctes;
-        while self.eat_kw("union") {
+        loop {
+            let op = if self.eat_kw("union") {
+                SetOp::Union
+            } else if self.eat_kw("intersect") {
+                SetOp::Intersect
+            } else if self.eat_kw("except") {
+                SetOp::Except
+            } else {
+                break;
+            };
             let all = if self.eat_kw("all") {
                 true
             } else {
@@ -2537,20 +3475,13 @@ impl Parser {
                 false
             };
             let part = self.parse_select_core()?;
-            stmt.unions.push((all, part));
+            stmt.unions.push((op, all, part));
         }
         // ORDER BY / LIMIT / OFFSET bind to the whole (union) result.
         if self.eat_kw("order") {
             self.expect_kw("by")?;
             loop {
-                let expr = self.parse_expr()?;
-                let ascending = if self.eat_kw("desc") {
-                    false
-                } else {
-                    self.eat_kw("asc");
-                    true
-                };
-                stmt.order_by.push((expr, ascending));
+                stmt.order_by.push(self.parse_order_item()?);
                 if !self.eat_symbol(",") {
                     break;
                 }
@@ -2558,19 +3489,171 @@ impl Parser {
         }
         loop {
             if self.eat_kw("limit") {
-                stmt.limit = Some(self.parse_primary()?);
+                if self.eat_kw("all") {
+                    stmt.limit = None;
+                } else {
+                    stmt.limit = Some(self.parse_primary()?);
+                }
+                // LIMIT n, m (MySQL) is not silently reinterpreted.
+                if matches!(self.peek(), Token::Symbol(",")) {
+                    return Err(
+                        self.err("LIMIT offset, count is not supported; use LIMIT .. OFFSET ..")
+                    );
+                }
             } else if self.eat_kw("offset") {
                 stmt.offset = Some(self.parse_primary()?);
+                self.eat_kw("row");
+                self.eat_kw("rows");
+            } else if self.eat_kw("fetch") {
+                self.eat_kw("first");
+                self.eat_kw("next");
+                if matches!(self.peek(), Token::Number(_)) {
+                    stmt.limit = Some(self.parse_primary()?);
+                } else {
+                    stmt.limit = Some(Expr::Literal(Value::Int64(1)));
+                }
+                self.eat_kw("row");
+                self.eat_kw("rows");
+                if self.eat_kw("with") {
+                    return Err(self.err("FETCH WITH TIES is not supported"));
+                }
+                self.expect_kw("only")?;
             } else {
                 break;
             }
         }
+        // Locking clause.
+        if self.eat_kw("for") {
+            let mode = if self.eat_kw("update") {
+                LockMode::Update
+            } else if self.eat_kw("share") {
+                LockMode::Share
+            } else if self.peek_kw("no") || self.peek_kw("key") {
+                return Err(self.err(
+                    "FOR NO KEY UPDATE / FOR KEY SHARE are not supported (use FOR UPDATE / FOR SHARE)",
+                ));
+            } else {
+                return Err(self.err("expected UPDATE or SHARE after FOR"));
+            };
+            let mut of = Vec::new();
+            if self.eat_kw("of") {
+                loop {
+                    of.push(self.ident()?);
+                    if !self.eat_symbol(",") {
+                        break;
+                    }
+                }
+            }
+            let wait = if self.eat_kw("nowait") {
+                LockWait::NoWait
+            } else if self.eat_kw("skip") {
+                self.expect_kw("locked")?;
+                LockWait::SkipLocked
+            } else {
+                // Plain FOR UPDATE also conflicts immediately in Vazi
+                // (no-wait locking engine-wide); documented, not silent.
+                LockWait::NoWait
+            };
+            if !stmt.unions.is_empty() {
+                return Err(
+                    self.err("FOR UPDATE/SHARE with UNION/INTERSECT/EXCEPT is not supported")
+                );
+            }
+            stmt.locking = Some(LockingClause { mode, wait, of });
+        }
         Ok(stmt)
+    }
+
+    /// One GROUP BY element expanded to grouping sets.
+    fn parse_grouping_element(&mut self) -> Result<Vec<Vec<Expr>>> {
+        if self.eat_symbol("(") {
+            if self.eat_symbol(")") {
+                return Ok(vec![Vec::new()]);
+            }
+            let mut exprs = Vec::new();
+            loop {
+                exprs.push(self.parse_expr()?);
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
+            self.expect_symbol(")")?;
+            return Ok(vec![exprs]);
+        }
+        if self.eat_kw("rollup") {
+            self.expect_symbol("(")?;
+            let mut exprs = Vec::new();
+            loop {
+                exprs.push(self.parse_expr()?);
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
+            self.expect_symbol(")")?;
+            let mut sets = Vec::new();
+            for k in (0..=exprs.len()).rev() {
+                sets.push(exprs[..k].to_vec());
+            }
+            return Ok(sets);
+        }
+        if self.eat_kw("cube") {
+            self.expect_symbol("(")?;
+            let mut exprs = Vec::new();
+            loop {
+                exprs.push(self.parse_expr()?);
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
+            self.expect_symbol(")")?;
+            if exprs.len() > 6 {
+                return Err(self.err("CUBE supports at most 6 expressions"));
+            }
+            let mut sets = Vec::new();
+            for mask in (0..(1usize << exprs.len())).rev() {
+                sets.push(
+                    exprs
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| mask & (1 << (exprs.len() - 1 - i)) != 0)
+                        .map(|(_, e)| e.clone())
+                        .collect(),
+                );
+            }
+            return Ok(sets);
+        }
+        if self.eat_kw("grouping") {
+            self.expect_kw("sets")?;
+            self.expect_symbol("(")?;
+            let mut sets = Vec::new();
+            loop {
+                // Each set is `(a, b)`, `()` or a bare expression; nested
+                // ROLLUP/CUBE inside GROUPING SETS also works via recursion.
+                if self.peek_kw("rollup")
+                    || self.peek_kw("cube")
+                    || matches!(self.peek(), Token::Symbol("("))
+                {
+                    sets.extend(self.parse_grouping_element()?);
+                } else {
+                    sets.push(vec![self.parse_expr()?]);
+                }
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
+            self.expect_symbol(")")?;
+            return Ok(sets);
+        }
+        Ok(vec![vec![self.parse_expr()?]])
     }
 
     fn parse_select_core(&mut self) -> Result<SelectStmt> {
         self.expect_kw("select")?;
         let distinct = self.eat_kw("distinct");
+        if distinct && self.peek_kw("on") {
+            return Err(self.err("SELECT DISTINCT ON is not supported"));
+        }
+        self.eat_kw("all");
         if self.peek_kw("from") {
             return Err(self.err("expected projection before FROM"));
         }
@@ -2582,48 +3665,171 @@ impl Parser {
         let (from, joins) = if self.eat_kw("from") {
             let from = self.parse_table_ref()?;
             (as_of_revision, as_of_timestamp_micros) = self.parse_as_of()?;
-            let mut joins = Vec::new();
+            let mut joins: Vec<Join> = Vec::new();
+            let mut prev_alias = from.alias.clone();
             loop {
+                // Comma join = cross join.
+                if self.eat_symbol(",") {
+                    let table = self.parse_table_ref()?;
+                    prev_alias = table.alias.clone();
+                    joins.push(Join {
+                        kind: JoinKind::Cross,
+                        table,
+                        on: Expr::Literal(Value::Bool(true)),
+                        natural: false,
+                    });
+                    continue;
+                }
+                let natural = self.eat_kw("natural");
                 let kind = if self.eat_kw("join") || (self.eat_kw("inner") && self.eat_kw("join")) {
                     JoinKind::Inner
                 } else if self.eat_kw("left") {
                     self.eat_kw("outer");
                     self.expect_kw("join")?;
                     JoinKind::Left
+                } else if self.eat_kw("right") {
+                    self.eat_kw("outer");
+                    self.expect_kw("join")?;
+                    JoinKind::Right
+                } else if self.eat_kw("full") {
+                    self.eat_kw("outer");
+                    self.expect_kw("join")?;
+                    JoinKind::Full
+                } else if self.eat_kw("cross") {
+                    self.expect_kw("join")?;
+                    JoinKind::Cross
                 } else {
+                    if natural {
+                        return Err(self.err("expected JOIN after NATURAL"));
+                    }
                     break;
                 };
                 let table = self.parse_table_ref()?;
-                self.expect_kw("on")?;
-                let on = self.parse_expr()?;
-                joins.push(Join { kind, table, on });
+                let right_alias = table.alias.clone();
+                let on = if natural {
+                    if self.peek_kw("on") || self.peek_kw("using") {
+                        return Err(self.err("NATURAL JOIN cannot have ON/USING"));
+                    }
+                    // Derived from common columns at execution time.
+                    Expr::Literal(Value::Bool(true))
+                } else if kind == JoinKind::Cross {
+                    if self.peek_kw("on") || self.peek_kw("using") {
+                        return Err(self.err("CROSS JOIN cannot have ON/USING"));
+                    }
+                    Expr::Literal(Value::Bool(true))
+                } else if self.eat_kw("using") {
+                    let cols = self.parse_ident_list()?;
+                    let mut expr: Option<Expr> = None;
+                    for col in cols {
+                        let eq = Expr::Binary {
+                            op: BinaryOp::Eq,
+                            left: Box::new(Expr::Column {
+                                qualifier: Some(prev_alias.clone()),
+                                name: col.clone(),
+                            }),
+                            right: Box::new(Expr::Column {
+                                qualifier: Some(right_alias.clone()),
+                                name: col,
+                            }),
+                        };
+                        expr = Some(match expr {
+                            Some(prev) => Expr::Binary {
+                                op: BinaryOp::And,
+                                left: Box::new(prev),
+                                right: Box::new(eq),
+                            },
+                            None => eq,
+                        });
+                    }
+                    expr.unwrap_or(Expr::Literal(Value::Bool(true)))
+                } else {
+                    self.expect_kw("on")?;
+                    self.parse_expr()?
+                };
+                prev_alias = right_alias;
+                joins.push(Join {
+                    kind,
+                    table,
+                    on,
+                    natural,
+                });
             }
             if as_of_revision.is_none() && as_of_timestamp_micros.is_none() {
                 (as_of_revision, as_of_timestamp_micros) = self.parse_as_of()?;
             }
             (from, joins)
         } else {
-            (
-                TableRef {
-                    name: String::new(),
-                    alias: String::new(),
-                },
-                Vec::new(),
-            )
+            (TableRef::plain(String::new(), String::new()), Vec::new())
         };
         let where_ = if self.eat_kw("where") {
             Some(self.parse_expr()?)
         } else {
             None
         };
+        if self.peek_kw("window") {
+            return Err(self.err("named WINDOW clauses are not supported"));
+        }
         let mut group_by = Vec::new();
+        let mut grouping_sets: Option<Vec<Vec<Expr>>> = None;
         if self.eat_kw("group") {
             self.expect_kw("by")?;
+            if self.peek_kw("all") || self.peek_kw("distinct") {
+                return Err(self.err("GROUP BY ALL/DISTINCT is not supported"));
+            }
+            // Cartesian product of element set-lists (PG semantics for
+            // GROUP BY a, ROLLUP(b, c) etc.).
+            let mut sets: Vec<Vec<Expr>> = vec![Vec::new()];
+            let mut saw_sets_syntax = false;
             loop {
-                group_by.push(self.parse_expr()?);
+                if self.peek_kw("rollup")
+                    || self.peek_kw("cube")
+                    || self.peek_kw("grouping")
+                    || matches!(self.peek(), Token::Symbol("("))
+                {
+                    saw_sets_syntax = true;
+                }
+                let element = self.parse_grouping_element()?;
+                let mut next = Vec::new();
+                for base in &sets {
+                    for extra in &element {
+                        let mut combined = base.clone();
+                        combined.extend(extra.iter().cloned());
+                        next.push(combined);
+                    }
+                }
+                if next.len() > 64 {
+                    return Err(self.err("too many grouping sets (limit 64)"));
+                }
+                sets = next;
                 if !self.eat_symbol(",") {
                     break;
                 }
+            }
+            // GROUP BY ordinal (GROUP BY 1) resolves to the projection.
+            for set in sets.iter_mut() {
+                for expr in set.iter_mut() {
+                    if let Expr::Literal(Value::Int64(n)) = expr {
+                        let idx = *n;
+                        if idx >= 1 && (idx as usize) <= projections.len() {
+                            if let Projection::Expr(e, _) = &projections[idx as usize - 1] {
+                                *expr = e.clone();
+                            }
+                        }
+                    }
+                }
+            }
+            for set in &sets {
+                for expr in set {
+                    if !group_by
+                        .iter()
+                        .any(|g: &Expr| format!("{g:?}") == format!("{expr:?}"))
+                    {
+                        group_by.push(expr.clone());
+                    }
+                }
+            }
+            if saw_sets_syntax {
+                grouping_sets = Some(sets);
             }
         }
         let having = if self.eat_kw("having") {
@@ -2640,12 +3846,14 @@ impl Parser {
             joins,
             where_,
             group_by,
+            grouping_sets,
             having,
             order_by: Vec::new(),
             limit: None,
             offset: None,
             as_of_revision,
             as_of_timestamp_micros,
+            locking: None,
         })
     }
 
@@ -2700,6 +3908,11 @@ impl Parser {
                 "left",
                 "on",
                 "union",
+                "intersect",
+                "except",
+                "for",
+                "fetch",
+                "window",
                 "returning",
             ];
             if KEYWORDS.contains(&s.as_str()) {
@@ -2767,20 +3980,50 @@ impl Parser {
     }
 
     fn parse_comparison(&mut self) -> Result<Expr> {
-        let left = self.parse_additive()?;
+        let left = self.parse_bitwise()?;
         if self.eat_kw("is") {
             let negated = self.eat_kw("not");
-            self.expect_kw("null")?;
-            return Ok(Expr::IsNull {
+            if self.eat_kw("null") {
+                return Ok(Expr::IsNull {
+                    expr: Box::new(left),
+                    negated,
+                });
+            }
+            if self.eat_kw("distinct") {
+                self.expect_kw("from")?;
+                let other = self.parse_bitwise()?;
+                return Ok(Expr::IsDistinct {
+                    expr: Box::new(left),
+                    other: Box::new(other),
+                    negated,
+                });
+            }
+            let kind = if self.eat_kw("true") {
+                BoolTest::True
+            } else if self.eat_kw("false") {
+                BoolTest::False
+            } else if self.eat_kw("unknown") {
+                BoolTest::Unknown
+            } else {
+                return Err(
+                    self.err("expected NULL, DISTINCT FROM, TRUE, FALSE or UNKNOWN after IS")
+                );
+            };
+            return Ok(Expr::IsBool {
                 expr: Box::new(left),
+                kind,
                 negated,
             });
         }
         let negated = if self.peek_kw("not") {
-            // NOT IN / NOT LIKE / NOT BETWEEN lookahead
+            // NOT IN / NOT LIKE / NOT ILIKE / NOT BETWEEN lookahead
             let save = self.pos;
             self.next();
-            if self.peek_kw("in") || self.peek_kw("like") || self.peek_kw("between") {
+            if self.peek_kw("in")
+                || self.peek_kw("like")
+                || self.peek_kw("ilike")
+                || self.peek_kw("between")
+            {
                 true
             } else {
                 self.pos = save;
@@ -2814,18 +4057,37 @@ impl Parser {
                 negated,
             });
         }
-        if self.eat_kw("like") {
-            let pattern = self.parse_additive()?;
+        if self.peek_kw("similar") {
+            return Err(self.err("SIMILAR TO is not supported; use LIKE/ILIKE"));
+        }
+        let like_kind = if self.eat_kw("ilike") {
+            Some(true)
+        } else if self.eat_kw("like") {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(ilike) = like_kind {
+            let pattern = self.parse_bitwise()?;
+            if self.peek_kw("escape") {
+                return Err(self.err("LIKE .. ESCAPE is not supported (backslash is the escape)"));
+            }
             return Ok(Expr::Like {
                 expr: Box::new(left),
                 pattern: Box::new(pattern),
                 negated,
+                ilike,
             });
         }
         if self.eat_kw("between") {
-            let lo = self.parse_additive()?;
+            let symmetric = self.eat_kw("symmetric");
+            if symmetric {
+                return Err(self.err("BETWEEN SYMMETRIC is not supported"));
+            }
+            self.eat_kw("asymmetric");
+            let lo = self.parse_bitwise()?;
             self.expect_kw("and")?;
-            let hi = self.parse_additive()?;
+            let hi = self.parse_bitwise()?;
             return Ok(Expr::Between {
                 expr: Box::new(left),
                 lo: Box::new(lo),
@@ -2850,7 +4112,31 @@ impl Parser {
         };
         match op {
             Some(op) => {
-                let right = self.parse_additive()?;
+                // <op> ANY/ALL/SOME (array)
+                let all = if self.eat_kw("any") || self.eat_kw("some") {
+                    Some(false)
+                } else if self.eat_kw("all") {
+                    Some(true)
+                } else {
+                    None
+                };
+                if let Some(all) = all {
+                    self.expect_symbol("(")?;
+                    if self.peek_kw("select") || self.peek_kw("with") {
+                        return Err(self.err(
+                            "ANY/ALL over a subquery is not supported; use IN (SELECT ..) or ANY(array)",
+                        ));
+                    }
+                    let array = self.parse_expr()?;
+                    self.expect_symbol(")")?;
+                    return Ok(Expr::AnyAll {
+                        expr: Box::new(left),
+                        op,
+                        array: Box::new(array),
+                        all,
+                    });
+                }
+                let right = self.parse_bitwise()?;
                 Ok(Expr::Binary {
                     op,
                     left: Box::new(left),
@@ -2859,6 +4145,33 @@ impl Parser {
             }
             None => Ok(left),
         }
+    }
+
+    /// Bitwise operators (& | # << >>), Postgres precedence below +/-.
+    fn parse_bitwise(&mut self) -> Result<Expr> {
+        let mut left = self.parse_additive()?;
+        loop {
+            let op = if self.eat_symbol("&") {
+                BinaryOp::BitAnd
+            } else if self.eat_symbol("|") {
+                BinaryOp::BitOr
+            } else if self.eat_symbol("#") {
+                BinaryOp::BitXor
+            } else if self.eat_symbol("<<") {
+                BinaryOp::Shl
+            } else if self.eat_symbol(">>") {
+                BinaryOp::Shr
+            } else {
+                break;
+            };
+            let right = self.parse_additive()?;
+            left = Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
     }
 
     fn parse_additive(&mut self) -> Result<Expr> {
@@ -2906,8 +4219,16 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr> {
-        if self.eat_symbol("-") {
+        if self.eat_symbol("~") {
             let expr = self.parse_unary()?;
+            return Ok(Expr::Unary {
+                op: UnaryOp::BitNot,
+                expr: Box::new(expr),
+            });
+        }
+        if self.eat_symbol("-") {
+            // -(2^2): power binds tighter than unary minus (Postgres).
+            let expr = self.parse_power()?;
             // Fold negative numeric literals.
             if let Expr::Literal(Value::Int64(x)) = expr {
                 return Ok(Expr::Literal(Value::Int64(-x)));
@@ -2926,7 +4247,21 @@ impl Parser {
         if self.eat_symbol("+") {
             return self.parse_unary();
         }
-        self.parse_postfix()
+        self.parse_power()
+    }
+
+    /// `^` power, right-associative, binds tighter than unary minus.
+    fn parse_power(&mut self) -> Result<Expr> {
+        let left = self.parse_postfix()?;
+        if self.eat_symbol("^") {
+            let right = self.parse_unary()?;
+            return Ok(Expr::Binary {
+                op: BinaryOp::Power,
+                left: Box::new(left),
+                right: Box::new(right),
+            });
+        }
+        Ok(left)
     }
 
     /// Postfix JSON extraction and casts: `a -> 'k' ->> 0`, `x::INT`.
@@ -2946,6 +4281,13 @@ impl Parser {
                     expr: Box::new(expr),
                     path: Box::new(path),
                     as_text: false,
+                };
+            } else if self.eat_symbol("[") {
+                let index = self.parse_expr()?;
+                self.expect_symbol("]")?;
+                expr = Expr::Subscript {
+                    expr: Box::new(expr),
+                    index: Box::new(index),
                 };
             } else if self.eat_symbol("::") {
                 let ty = self.parse_type()?;
@@ -2976,6 +4318,109 @@ impl Parser {
             }
         }
         Ok(expr)
+    }
+
+    fn parse_frame_bound(&mut self) -> Result<FrameBound> {
+        if self.eat_kw("unbounded") {
+            if self.eat_kw("preceding") {
+                return Ok(FrameBound::UnboundedPreceding);
+            }
+            self.expect_kw("following")?;
+            return Ok(FrameBound::UnboundedFollowing);
+        }
+        if self.eat_kw("current") {
+            self.expect_kw("row")?;
+            return Ok(FrameBound::CurrentRow);
+        }
+        let expr = self.parse_additive()?;
+        if self.eat_kw("preceding") {
+            return Ok(FrameBound::Preceding(Box::new(expr)));
+        }
+        if self.eat_kw("following") {
+            return Ok(FrameBound::Following(Box::new(expr)));
+        }
+        Err(self.err("expected PRECEDING or FOLLOWING in window frame bound"))
+    }
+
+    fn parse_window_frame(
+        &mut self,
+        func_name: &str,
+        order_by: &[(Expr, bool, Option<bool>)],
+    ) -> Result<Option<WindowFrame>> {
+        let kind = if self.eat_kw("rows") {
+            FrameKind::Rows
+        } else if self.eat_kw("range") {
+            FrameKind::Range
+        } else if self.eat_kw("groups") {
+            FrameKind::Groups
+        } else {
+            return Ok(None);
+        };
+        if !is_aggregate_name(func_name)
+            && !matches!(func_name, "first_value" | "last_value" | "nth_value")
+        {
+            return Err(self.err(&format!("window frame is not allowed for {func_name}()")));
+        }
+        let (start, end) = if self.eat_kw("between") {
+            let start = self.parse_frame_bound()?;
+            self.expect_kw("and")?;
+            let end = self.parse_frame_bound()?;
+            (start, end)
+        } else {
+            let start = self.parse_frame_bound()?;
+            (start, FrameBound::CurrentRow)
+        };
+        // Bound ordering rules (Postgres).
+        let rank = |b: &FrameBound| match b {
+            FrameBound::UnboundedPreceding => 0,
+            FrameBound::Preceding(_) => 1,
+            FrameBound::CurrentRow => 2,
+            FrameBound::Following(_) => 3,
+            FrameBound::UnboundedFollowing => 4,
+        };
+        if matches!(start, FrameBound::UnboundedFollowing) {
+            return Err(self.err("frame start cannot be UNBOUNDED FOLLOWING"));
+        }
+        if matches!(end, FrameBound::UnboundedPreceding) {
+            return Err(self.err("frame end cannot be UNBOUNDED PRECEDING"));
+        }
+        if rank(&start) > rank(&end) {
+            return Err(self.err("frame starting from following row cannot have preceding rows"));
+        }
+        if kind == FrameKind::Range {
+            let has_offset = matches!(start, FrameBound::Preceding(_) | FrameBound::Following(_))
+                || matches!(end, FrameBound::Preceding(_) | FrameBound::Following(_));
+            if has_offset && order_by.len() != 1 {
+                return Err(self.err(
+                    "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column",
+                ));
+            }
+        }
+        let exclusion = if self.eat_kw("exclude") {
+            if self.eat_kw("current") {
+                self.expect_kw("row")?;
+                FrameExclusion::CurrentRow
+            } else if self.eat_kw("group") {
+                FrameExclusion::Group
+            } else if self.eat_kw("ties") {
+                FrameExclusion::Ties
+            } else if self.eat_kw("no") {
+                self.expect_kw("others")?;
+                FrameExclusion::NoOthers
+            } else {
+                return Err(
+                    self.err("expected CURRENT ROW, GROUP, TIES or NO OTHERS after EXCLUDE")
+                );
+            }
+        } else {
+            FrameExclusion::NoOthers
+        };
+        Ok(Some(WindowFrame {
+            kind,
+            start,
+            end,
+            exclusion,
+        }))
     }
 
     fn parse_primary(&mut self) -> Result<Expr> {
@@ -3063,7 +4508,7 @@ impl Parser {
                         ty,
                     })
                 }
-                "interval" | "date" | "timestamp" | "timestamptz"
+                "interval" | "date" | "timestamp" | "timestamptz" | "localdate"
                     if matches!(self.peek(), Token::Str(_)) =>
                 {
                     let text = match self.next() {
@@ -3072,7 +4517,7 @@ impl Parser {
                     };
                     Ok(Expr::Literal(match name.as_str() {
                         "interval" => Value::Interval(Interval::parse(&text)?),
-                        "date" => Value::Date(crate::value::parse_date(&text)?),
+                        "date" | "localdate" => Value::Date(crate::value::parse_date(&text)?),
                         "timestamp" => Value::Timestamp(crate::value::parse_timestamp(&text)?),
                         _ => Value::Timestamptz(crate::value::parse_timestamptz(&text)?),
                     }))
@@ -3080,31 +4525,197 @@ impl Parser {
                 "null" => Ok(Expr::Literal(Value::Null)),
                 "true" => Ok(Expr::Literal(Value::Bool(true))),
                 "false" => Ok(Expr::Literal(Value::Bool(false))),
-                "current_timestamp" | "now" if !matches!(self.peek(), Token::Symbol("(")) => {
+                "current_timestamp" | "now" | "current_date" | "current_time"
+                | "localtimestamp" | "current_user" | "session_user" | "user"
+                    if !matches!(self.peek(), Token::Symbol("(")) =>
+                {
                     Ok(Expr::Func {
-                        name: "now".into(),
+                        name: match name.as_str() {
+                            "current_timestamp" | "localtimestamp" => "now".into(),
+                            other => other.to_string(),
+                        },
                         args: Vec::new(),
                         star: false,
+                        distinct: false,
+                        filter: None,
+                        agg_order: Vec::new(),
+                    })
+                }
+                "extract" if matches!(self.peek(), Token::Symbol("(")) => {
+                    self.expect_symbol("(")?;
+                    let field = self.ident()?;
+                    self.expect_kw("from")?;
+                    let expr = self.parse_expr()?;
+                    self.expect_symbol(")")?;
+                    Ok(Expr::Func {
+                        name: "extract".into(),
+                        args: vec![Expr::Literal(Value::Text(field)), expr],
+                        star: false,
+                        distinct: false,
+                        filter: None,
+                        agg_order: Vec::new(),
                     })
                 }
                 _ => {
+                    // Schema-qualified function: pg_catalog.count(..)
+                    let mut name = name;
+                    if self.peek() == &Token::Symbol(".")
+                        && matches!(self.tokens.get(self.pos + 2), Some(Token::Symbol("(")))
+                    {
+                        self.next(); // .
+                        let func = self.ident()?;
+                        if name != "pg_catalog" {
+                            return Err(self.err(&format!(
+                                "schema-qualified function {name}.{func} is not supported"
+                            )));
+                        }
+                        name = func;
+                    }
                     if self.eat_symbol("(") {
+                        // Special SQL syntax forms.
+                        if name == "trim" {
+                            let mode = if self.eat_kw("both") {
+                                "both"
+                            } else if self.eat_kw("leading") {
+                                "leading"
+                            } else if self.eat_kw("trailing") {
+                                "trailing"
+                            } else {
+                                ""
+                            };
+                            if !mode.is_empty() {
+                                let chars = if self.peek_kw("from") {
+                                    Expr::Literal(Value::Text(" ".into()))
+                                } else {
+                                    self.parse_expr()?
+                                };
+                                self.expect_kw("from")?;
+                                let expr = self.parse_expr()?;
+                                self.expect_symbol(")")?;
+                                return Ok(Expr::Func {
+                                    name: format!("trim_{mode}"),
+                                    args: vec![expr, chars],
+                                    star: false,
+                                    distinct: false,
+                                    filter: None,
+                                    agg_order: Vec::new(),
+                                });
+                            }
+                        }
+                        if name == "substring" {
+                            let save = self.pos;
+                            let save_param = self.next_param;
+                            let expr = self.parse_expr()?;
+                            if self.eat_kw("from") {
+                                let start = self.parse_expr()?;
+                                let mut args = vec![expr, start];
+                                if self.eat_kw("for") {
+                                    args.push(self.parse_expr()?);
+                                }
+                                self.expect_symbol(")")?;
+                                return Ok(Expr::Func {
+                                    name,
+                                    args,
+                                    star: false,
+                                    distinct: false,
+                                    filter: None,
+                                    agg_order: Vec::new(),
+                                });
+                            }
+                            self.pos = save;
+                            self.next_param = save_param;
+                        }
+                        if name == "position" {
+                            let save = self.pos;
+                            let save_param = self.next_param;
+                            // Additive level: a full expression would
+                            // swallow the IN as an IN-list operator.
+                            let needle = self.parse_additive()?;
+                            if self.eat_kw("in") {
+                                let haystack = self.parse_expr()?;
+                                self.expect_symbol(")")?;
+                                return Ok(Expr::Func {
+                                    name,
+                                    args: vec![haystack, needle],
+                                    star: false,
+                                    distinct: false,
+                                    filter: None,
+                                    agg_order: Vec::new(),
+                                });
+                            }
+                            self.pos = save;
+                            self.next_param = save_param;
+                        }
+                        let distinct = self.eat_kw("distinct");
+                        if distinct && !is_aggregate_name(&name) {
+                            return Err(self.err(&format!(
+                                "DISTINCT is only supported in aggregate functions, not {name}()"
+                            )));
+                        }
+                        self.eat_kw("all");
                         let star = self.eat_symbol("*");
+                        if star && distinct {
+                            return Err(self.err("COUNT(DISTINCT *) is not supported"));
+                        }
                         let mut args = Vec::new();
+                        let mut agg_order = Vec::new();
                         if !star && !matches!(self.peek(), Token::Symbol(")")) {
                             loop {
+                                if self.peek_kw("order") {
+                                    break;
+                                }
                                 args.push(self.parse_expr()?);
                                 if !self.eat_symbol(",") {
                                     break;
                                 }
                             }
+                            if self.eat_kw("order") {
+                                self.expect_kw("by")?;
+                                if !is_aggregate_name(&name) {
+                                    return Err(self.err(&format!(
+                                        "ORDER BY inside {name}() is only supported for aggregates"
+                                    )));
+                                }
+                                loop {
+                                    agg_order.push(self.parse_order_item()?);
+                                    if !self.eat_symbol(",") {
+                                        break;
+                                    }
+                                }
+                            }
                         }
                         self.expect_symbol(")")?;
+                        // Aggregate FILTER (WHERE ..)
+                        let mut filter = None;
+                        if self.eat_kw("filter") {
+                            if !is_aggregate_name(&name) {
+                                return Err(self.err(&format!(
+                                    "FILTER is only supported on aggregate functions, not {name}()"
+                                )));
+                            }
+                            self.expect_symbol("(")?;
+                            self.expect_kw("where")?;
+                            filter = Some(Box::new(self.parse_expr()?));
+                            self.expect_symbol(")")?;
+                        }
+                        if self.peek_kw("within") {
+                            return Err(
+                                self.err("WITHIN GROUP ordered-set aggregates are not supported")
+                            );
+                        }
                         if self.peek_kw("over") {
                             if !is_window_name(&name) {
                                 return Err(self.err(&format!("{name} is not a window function")));
                             }
+                            if distinct || filter.is_some() || !agg_order.is_empty() {
+                                return Err(self.err(
+                                    "DISTINCT/FILTER/ORDER BY in a window aggregate is not supported",
+                                ));
+                            }
                             self.next(); // OVER
+                            if !matches!(self.peek(), Token::Symbol("(")) {
+                                return Err(self.err("named windows (OVER name) are not supported"));
+                            }
                             self.expect_symbol("(")?;
                             let mut partition_by = Vec::new();
                             let mut order_by = Vec::new();
@@ -3120,29 +4731,13 @@ impl Parser {
                             if self.eat_kw("order") {
                                 self.expect_kw("by")?;
                                 loop {
-                                    let expr = self.parse_expr()?;
-                                    let ascending = if self.eat_kw("desc") {
-                                        false
-                                    } else {
-                                        self.eat_kw("asc");
-                                        true
-                                    };
-                                    order_by.push((expr, ascending));
+                                    order_by.push(self.parse_order_item()?);
                                     if !self.eat_symbol(",") {
                                         break;
                                     }
                                 }
                             }
-                            // Explicit frames are rejected, never ignored:
-                            // aggregates use the Postgres default frame.
-                            if self.peek_kw("rows")
-                                || self.peek_kw("range")
-                                || self.peek_kw("groups")
-                            {
-                                return Err(self.err(
-                                    "explicit window frames (ROWS/RANGE/GROUPS) are not supported",
-                                ));
-                            }
+                            let frame = self.parse_window_frame(&name, &order_by)?;
                             self.expect_symbol(")")?;
                             return Ok(Expr::Window {
                                 name,
@@ -3150,6 +4745,7 @@ impl Parser {
                                 star,
                                 partition_by,
                                 order_by,
+                                frame,
                             });
                         }
                         if matches!(
@@ -3162,10 +4758,18 @@ impl Parser {
                                 | "ntile"
                                 | "first_value"
                                 | "last_value"
+                                | "nth_value"
                         ) {
                             return Err(self.err(&format!("{name} requires an OVER clause")));
                         }
-                        Ok(Expr::Func { name, args, star })
+                        Ok(Expr::Func {
+                            name,
+                            args,
+                            star,
+                            distinct,
+                            filter,
+                            agg_order,
+                        })
                     } else if self.eat_symbol(".") {
                         let col = self.ident()?;
                         Ok(Expr::Column {

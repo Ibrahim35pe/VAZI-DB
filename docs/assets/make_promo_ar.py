@@ -103,7 +103,7 @@ def scene_hook(d, t):
     # cracked app card
     cx, cy = W/2, 740
     card(d, [cx - 520, cy - 130, cx + 520, cy + 130], a)
-    en(d, (cx, cy - 52), "price_cents  →  price", font(DEJA_B, 46),
+    en(d, (cx, cy - 52), "score  →  points + league", font(DEJA_B, 46),
        mix(GREY, CARD, a))
     ar(d, (cx, cy + 42), "كل تغيير في المخطط يعني ترحيلًا مؤلمًا وتطبيقات متوقفة",
        font(SANS_SB, 40), mix(INK, CARD, a))
@@ -148,8 +148,8 @@ def scene_demo(d, t):
        mix(INK, BG, a))
     # left card V2 (new), right card V1 (old) — RTL reading order
     cards = [
-        (W/2 + 470, "الإصدار الأول", "price_cents", "1050", "سنت", TEAL, 0.4),
-        (W/2 - 470, "الإصدار الثاني", "price", "10.50", "دولار", ORANGE, 1.3),
+        (W/2 + 470, "الإصدار الأول", "score", "8450", "نقطة", TEAL, 0.4),
+        (W/2 - 470, "الإصدار الثاني", "points + league", "84.50", "ذهبي", ORANGE, 1.3),
     ]
     for cx, lab, field, val, unit, col, delay in cards:
         aa = a * ease((lt - delay) / 0.5)
@@ -176,7 +176,7 @@ def scene_demo(d, t):
     # write-back line
     aa = a * ease((lt - 3.4) / 0.6)
     if aa > 0:
-        pill(d, W/2, 860, "اكتب 12 دولارًا و75 سنتًا من الجديد، يقرأها القديم 1275 سنت",
+        pill(d, W/2, 860, "زد النقاط من الجديد، يقرأها القديم 9125",
              font(KUFI_B, 50), TEAL_D, a=aa, h=104)
 
 def scene_features(d, t):
@@ -186,9 +186,9 @@ def scene_features(d, t):
     ar(d, (W/2, 215), "لماذا فازي؟", font(KUFI_XB, 84), mix(INK, BG, a))
     feats = [
         ("هوية حقول ثابتة", "إعادة التسمية لا تكسر شيئًا", TEAL),
-        ("إصدارات مخطط لا تتغيّر", "كل إصدار محفوظ ببصمته", ORANGE),
-        ("تحويلات دلالية موثّقة", "لا فقدان صامت للبيانات أبدًا", TEAL),
-        ("محرك أصلي بلغة راست", "تخزين ومعاملات وبروتوكول خاص", ORANGE),
+        ("بحث نصي عربي", "يطوي الهمزات والتشكيل تلقائيًا", ORANGE),
+        ("بوابة تطور موثّقة", "التغيير الكاسر يُمنع بالأدلة", TEAL),
+        ("توأم حافظ للخصوصية", "بيانات اختبار بلا أسماء حقيقية", ORANGE),
     ]
     for i, (title, sub, col) in enumerate(feats):
         aa = a * ease((lt - 0.4 - i * 0.45) / 0.5)
@@ -249,7 +249,7 @@ def main():
            "-r", str(FPS), "-i", "-",
            "-f", "lavfi", "-i", audio,
            "-af", f"afade=t=in:st=0:d=1.2,afade=t=out:st={DUR-1.6}:d=1.6,volume=0.7",
-           "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "19",
+           "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "22",
            "-preset", "medium", "-c:a", "aac", "-b:a", "128k",
            "-t", str(DUR), "-movflags", "+faststart", OUT]
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE,

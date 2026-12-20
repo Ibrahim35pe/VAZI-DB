@@ -1316,6 +1316,22 @@ impl Session {
                 self.config
                     .insert(key, if enabled { "on".into() } else { "off".into() });
             }
+            "strict_group_by" => {
+                // Opt-in GROUP BY strictness (default off = historical
+                // lenient grouping). Invalid values error explicitly.
+                let raw = value.unwrap_or_else(|| "on".into());
+                let enabled = match raw.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" | "yes" => true,
+                    "off" | "false" | "0" | "no" => false,
+                    other => {
+                        return Err(VaziError::invalid(format!(
+                            "strict_group_by must be on/off, got {other}"
+                        )))
+                    }
+                };
+                self.config
+                    .insert(key, if enabled { "on".into() } else { "off".into() });
+            }
             _ => {
                 // Unknown GUCs are stored session-locally (Postgres custom
                 // variable behaviour) rather than erroring.
@@ -1342,6 +1358,11 @@ impl Session {
                 self.parallel_config().workers.to_string()
             }
             "parallel_min_rows" => self.parallel_config().min_rows.to_string(),
+            "strict_group_by" => self
+                .config
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| "off".into()),
             _ => self.config.get(&key).cloned().unwrap_or_default(),
         };
         QueryResult {

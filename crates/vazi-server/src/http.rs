@@ -841,7 +841,46 @@ fn health_json(shared: &Shared) -> Json {
         ),
         ("wal_bytes", Json::u64(shared.db.engine().wal_bytes())),
         ("wal_health", Json::str(wal_health(shared))),
+        ("mtls", Json::str(mtls_mode(shared))),
+        (
+            "wal_archiving",
+            Json::Bool(shared.config.wal_archive_dir.is_some()),
+        ),
+        ("wal_archive_health", Json::str(wal_archive_health(shared))),
+        (
+            "wal_archive_last_lsn",
+            Json::u64(
+                shared
+                    .metrics
+                    .wal_archive_last_lsn
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ),
+        ),
     ])
+}
+
+/// mTLS mode: "required" | "optional" | "off".
+fn mtls_mode(shared: &Shared) -> &'static str {
+    if shared.config.tls_require_client_cert {
+        "required"
+    } else if shared.config.tls_client_ca.is_some() {
+        "optional"
+    } else {
+        "off"
+    }
+}
+
+/// Continuous WAL archiving health: "disabled", "ok", or "error"
+/// (most recent archive attempt failed; see metrics for detail).
+fn wal_archive_health(shared: &Shared) -> &'static str {
+    if shared.config.wal_archive_dir.is_none() {
+        return "disabled";
+    }
+    if shared.wal_archive_last_error.lock().unwrap().is_some() {
+        "error"
+    } else {
+        "ok"
+    }
 }
 
 /// WAL health: "ok", or "warn" past the configured size threshold
@@ -926,6 +965,55 @@ fn metrics_json(shared: &Shared) -> Json {
         (
             "encrypted_at_rest",
             Json::Bool(shared.db.engine().is_encrypted()),
+        ),
+        ("mtls", Json::str(mtls_mode(shared))),
+        (
+            "mtls_connections_total",
+            Json::u64(m.mtls_connections_total.load(Relaxed)),
+        ),
+        (
+            "wal_archiving",
+            Json::Bool(shared.config.wal_archive_dir.is_some()),
+        ),
+        ("wal_archive_health", Json::str(wal_archive_health(shared))),
+        (
+            "wal_archive_dir",
+            shared
+                .config
+                .wal_archive_dir
+                .as_ref()
+                .map(|d| Json::str(d.display().to_string()))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "wal_archive_interval_secs",
+            Json::u64(shared.config.wal_archive_interval_secs),
+        ),
+        (
+            "wal_archive_total",
+            Json::u64(m.wal_archive_total.load(Relaxed)),
+        ),
+        (
+            "wal_archive_errors_total",
+            Json::u64(m.wal_archive_errors_total.load(Relaxed)),
+        ),
+        (
+            "wal_archive_last_lsn",
+            Json::u64(m.wal_archive_last_lsn.load(Relaxed)),
+        ),
+        (
+            "wal_archive_last_success_micros",
+            Json::u64(m.wal_archive_last_success_micros.load(Relaxed)),
+        ),
+        (
+            "wal_archive_last_error",
+            shared
+                .wal_archive_last_error
+                .lock()
+                .unwrap()
+                .clone()
+                .map(Json::str)
+                .unwrap_or(Json::Null),
         ),
         ("wal_health", Json::str(wal_health(shared))),
         (

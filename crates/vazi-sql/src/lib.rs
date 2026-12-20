@@ -120,6 +120,167 @@ const META_GRANTS_SEPARATOR: &str = "\n@@EVORA-GRANTS@@\n";
 pub(crate) struct LeaseRegistry {
     next_id: u64,
     leases: HashMap<u64, LeaseInfo>,
+    /// Expiry last written to the lease sidecar per lease id, so
+    /// activity renewals only re-persist when the expiry moved
+    /// materially (see `touch_lease`).
+    persisted_expiry: HashMap<u64, i64>,
+}
+
+/// Session leases persist in this sidecar inside the data directory so
+/// the revision-retirement guard survives a restart until each lease
+/// expires. Writes are crash-safe (temp file + fsync + rename + dir
+/// fsync). A corrupt sidecar fails `VaziDb::open` loudly (fail-closed:
+/// leases are never silently dropped, which could let a revision retire
+/// under a live client). Delete the file manually only when certain no
+/// client holds a lease.
+const LEASES_FILE: &str = "vazi-leases.txt";
+
+fn lease_hex_encode(text: &str) -> String {
+    text.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+fn lease_hex_decode(text: &str) -> Result<String> {
+    if !text.len().is_multiple_of(2) {
+        return Err(VaziError::encoding("corrupt lease sidecar (hex length)"));
+    }
+    let mut bytes = Vec::with_capacity(text.len() / 2);
+    let raw = text.as_bytes();
+    for pair in raw.chunks(2) {
+        let hi = (pair[0] as char).to_digit(16);
+        let lo = (pair[1] as char).to_digit(16);
+        match (hi, lo) {
+            (Some(hi), Some(lo)) => bytes.push((hi * 16 + lo) as u8),
+            _ => return Err(VaziError::encoding("corrupt lease sidecar (hex)")),
+        }
+    }
+    String::from_utf8(bytes).map_err(|_| VaziError::encoding("corrupt lease sidecar (utf8)"))
+}
+
+impl LeaseRegistry {
+    fn serialize(&self) -> String {
+        let mut out = format!("vazi-leases-v1 next_id={}\n", self.next_id);
+        let mut leases: Vec<&LeaseInfo> = self.leases.values().collect();
+        leases.sort_by_key(|l| l.id);
+        for l in leases {
+            out.push_str(&format!(
+                "lease {} {} {} {} {} {} {} {} {}\n",
+                l.id,
+                l.revision
+                    .map(|r| r.0.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                l.expires_at_micros,
+                l.connected_at_micros,
+                l.last_heartbeat_micros,
+                l.protocol_version,
+                lease_hex_encode(&l.database),
+                lease_hex_encode(&l.client_name),
+                lease_hex_encode(&l.client_version),
+            ));
+        }
+        out
+    }
+
+    fn deserialize(text: &str) -> Result<Self> {
+        let mut lines = text.lines();
+        let header = lines
+            .next()
+            .ok_or_else(|| VaziError::encoding("corrupt lease sidecar (empty)"))?;
+        let next_id: u64 = header
+            .strip_prefix("vazi-leases-v1 next_id=")
+            .and_then(|n| n.trim().parse().ok())
+            .ok_or_else(|| VaziError::encoding("corrupt lease sidecar (header)"))?;
+        let mut registry = LeaseRegistry {
+            next_id,
+            leases: HashMap::new(),
+            persisted_expiry: HashMap::new(),
+        };
+        for line in lines {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.split(' ').collect();
+            if parts.len() != 10 || parts[0] != "lease" {
+                return Err(VaziError::encoding("corrupt lease sidecar (line)"));
+            }
+            let num = |i: usize| -> Result<i64> {
+                parts[i]
+                    .parse()
+                    .map_err(|_| VaziError::encoding("corrupt lease sidecar (number)"))
+            };
+            let id: u64 = parts[1]
+                .parse()
+                .map_err(|_| VaziError::encoding("corrupt lease sidecar (id)"))?;
+            let revision = if parts[2] == "-" {
+                None
+            } else {
+                Some(vazi_core::RevisionId(parts[2].parse().map_err(|_| {
+                    VaziError::encoding("corrupt lease sidecar (revision)")
+                })?))
+            };
+            let lease = LeaseInfo {
+                id,
+                database: lease_hex_decode(parts[7])?,
+                revision,
+                client_name: lease_hex_decode(parts[8])?,
+                client_version: lease_hex_decode(parts[9])?,
+                protocol_version: parts[6]
+                    .parse()
+                    .map_err(|_| VaziError::encoding("corrupt lease sidecar (protocol)"))?,
+                connected_at_micros: num(4)?,
+                last_heartbeat_micros: num(5)?,
+                expires_at_micros: num(3)?,
+            };
+            registry
+                .persisted_expiry
+                .insert(id, lease.expires_at_micros);
+            if registry.leases.insert(id, lease).is_some() {
+                return Err(VaziError::encoding("corrupt lease sidecar (duplicate id)"));
+            }
+        }
+        Ok(registry)
+    }
+}
+
+fn persist_leases_to(dir: &Path, registry: &LeaseRegistry) -> Result<()> {
+    use std::io::Write;
+    let tmp = dir.join(format!("{LEASES_FILE}.tmp"));
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(registry.serialize().as_bytes())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, dir.join(LEASES_FILE))?;
+    // fsync the directory so the rename itself is durable.
+    #[cfg(unix)]
+    {
+        if let Ok(dir_file) = std::fs::File::open(dir) {
+            let _ = dir_file.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Load persisted leases at open, pruning expired ones. Corrupt data is
+/// a loud error (fail-closed), never a silent drop.
+fn load_leases(dir: &Path) -> Result<LeaseRegistry> {
+    let path = dir.join(LEASES_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LeaseRegistry::default()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut registry = LeaseRegistry::deserialize(&text)?;
+    let now = vazi_schema::now_micros();
+    let before = registry.leases.len();
+    registry
+        .leases
+        .retain(|_, lease| lease.expires_at_micros > now);
+    let live: std::collections::HashSet<u64> = registry.leases.keys().copied().collect();
+    registry.persisted_expiry.retain(|id, _| live.contains(id));
+    if registry.leases.len() != before {
+        persist_leases_to(dir, &registry)?;
+    }
+    Ok(registry)
 }
 
 pub struct VaziDb {
@@ -136,6 +297,17 @@ pub struct VaziDb {
     pub(crate) phase_f: Mutex<phase_f::PhaseFState>,
     pub(crate) max_sessions: std::sync::atomic::AtomicUsize,
     advisory_locks: Mutex<HashMap<i64, u64>>,
+    /// Row locks from SELECT .. FOR UPDATE/SHARE, keyed by
+    /// (table_id, row_id) -> (owning txn, mode). Released when the
+    /// owning transaction ends. No-wait: conflicts error immediately
+    /// (or skip with SKIP LOCKED), matching the engine policy.
+    row_locks: Mutex<HashMap<(u64, u64), (TxnId, parser::LockMode)>>,
+    /// Additional FOR SHARE co-holders per row (the first holder is in
+    /// row_locks; co-holders land here so release stays exact).
+    row_lock_holders: Mutex<HashMap<(u64, u64), Vec<TxnId>>>,
+    /// Table ids of live session TEMP tables (all sessions), so VACUUM
+    /// never reclaims their rows and id allocation stays unique.
+    temp_table_ids: Mutex<HashSet<u64>>,
     database_name: String,
     data_dir: PathBuf,
 }
@@ -179,8 +351,23 @@ impl VaziDb {
         database_name: &str,
         encryption: Option<EncryptionKey>,
     ) -> Result<Arc<Self>> {
+        // Media-storage record cap: VAZI_MAX_RECORD_BYTES env or the
+        // 256 MiB default (see docs/MEDIA_STORAGE.md).
+        let max_record_bytes = vazi_storage::DatabaseConfig::max_record_bytes_from_env()?;
+        Self::open_named_with_config(dir, database_name, encryption, max_record_bytes)
+    }
+
+    /// Open with explicit at-rest encryption and record-size write
+    /// cap (server config `max_record_bytes`; 1..=1 GiB).
+    pub fn open_named_with_config(
+        dir: &Path,
+        database_name: &str,
+        encryption: Option<EncryptionKey>,
+        max_record_bytes: usize,
+    ) -> Result<Arc<Self>> {
         let config = vazi_storage::DatabaseConfig {
             encryption,
+            max_record_bytes,
             ..vazi_storage::DatabaseConfig::default()
         };
         let engine = Arc::new(MvccEngine::open_with_config(dir, config)?);
@@ -253,12 +440,15 @@ impl VaziDb {
                 compat: compat_state,
                 grants: grant_store,
             }),
-            leases: Mutex::new(LeaseRegistry::default()),
+            leases: Mutex::new(load_leases(dir)?),
             ddl_txn_owner: Mutex::new(None),
             phase_d: Mutex::new(phase_d::PhaseDState::load(dir)),
             phase_f: Mutex::new(phase_f::PhaseFState::load(dir)),
             max_sessions: std::sync::atomic::AtomicUsize::new(0),
             advisory_locks: Mutex::new(HashMap::new()),
+            row_locks: Mutex::new(HashMap::new()),
+            row_lock_holders: Mutex::new(HashMap::new()),
+            temp_table_ids: Mutex::new(HashSet::new()),
             change_log,
             database_name,
             data_dir: dir.to_path_buf(),
@@ -482,7 +672,15 @@ impl VaziDb {
         registry
             .leases
             .retain(|_, lease| lease.expires_at_micros > now_micros);
-        before - registry.leases.len()
+        let live: std::collections::HashSet<u64> = registry.leases.keys().copied().collect();
+        registry.persisted_expiry.retain(|id, _| live.contains(id));
+        let swept = before - registry.leases.len();
+        if swept > 0 {
+            // Best-effort: on failure the stale leases stay on disk
+            // until expiry (fail-closed for retirement).
+            let _ = persist_leases_to(&self.data_dir, &registry);
+        }
+        swept
     }
 
     /// Active client leases (expired ones are swept first).
@@ -502,7 +700,14 @@ impl VaziDb {
     }
 
     pub(crate) fn release_lease(&self, lease_id: u64) {
-        self.leases.lock().unwrap().leases.remove(&lease_id);
+        let mut registry = self.leases.lock().unwrap();
+        if registry.leases.remove(&lease_id).is_some() {
+            registry.persisted_expiry.remove(&lease_id);
+            // Best-effort (also called from Drop): on failure the lease
+            // stays on disk until expiry, blocking retirement longer —
+            // the fail-closed direction.
+            let _ = persist_leases_to(&self.data_dir, &registry);
+        }
     }
 
     /// Retire a serving revision. Blocked while session leases pin it.
@@ -711,6 +916,9 @@ impl VaziDb {
             }
             registry.next_id += 1;
             let id = registry.next_id;
+            registry
+                .persisted_expiry
+                .insert(id, now + (ttl_millis as i64) * 1000);
             registry.leases.insert(
                 id,
                 LeaseInfo {
@@ -725,6 +933,13 @@ impl VaziDb {
                     expires_at_micros: now + (ttl_millis as i64) * 1000,
                 },
             );
+            // Persist before the session exists: if the lease cannot be
+            // made durable, fail the connect rather than run unguarded.
+            if let Err(e) = persist_leases_to(&self.data_dir, &registry) {
+                registry.leases.remove(&id);
+                registry.persisted_expiry.remove(&id);
+                return Err(e);
+            }
             id
         };
         Ok(Session {
@@ -744,6 +959,7 @@ impl VaziDb {
             trigger_depth: 0,
             savepoints: Vec::new(),
             prepared: HashMap::new(),
+            temp_tables: Vec::new(),
             cursors: HashMap::new(),
             config: HashMap::new(),
             statement_timeout_ms: 0,
@@ -777,11 +993,147 @@ impl VaziDb {
     /// VACUUM: reclaim dead MVCC versions + dropped-table chains, then
     /// compact storage so the data file shrinks and pages are reused.
     pub fn vacuum(&self) -> Result<vazi_txn::VacuumReport> {
-        let keep: HashSet<u64> = {
+        let mut keep: HashSet<u64> = {
             let meta = self.meta.lock().unwrap();
             meta.catalog.tables.iter().map(|t| t.id).collect()
         };
+        keep.extend(self.temp_table_ids.lock().unwrap().iter().copied());
         self.engine.vacuum(Some(&keep))
+    }
+
+    /// Acquire a FOR UPDATE (exclusive) / FOR SHARE (shared) row lock
+    /// for `txn`. Returns Ok(false) only for SKIP LOCKED contention;
+    /// otherwise contention is an immediate LockConflict error.
+    pub(crate) fn acquire_row_lock(
+        &self,
+        txn: TxnId,
+        table_id: u64,
+        row_id: u64,
+        mode: parser::LockMode,
+        skip_locked: bool,
+    ) -> Result<bool> {
+        // Co-holders of a shared lock block exclusive acquisition even
+        // after the first holder released.
+        {
+            let holders = self.row_lock_holders.lock().unwrap();
+            if let Some(txns) = holders.get(&(table_id, row_id)) {
+                if mode == parser::LockMode::Update && txns.iter().any(|t| *t != txn) {
+                    return if skip_locked {
+                        Ok(false)
+                    } else {
+                        Err(VaziError::new(
+                            ErrorCode::LockConflict,
+                            "could not obtain lock on row (locked by another transaction; NOWAIT policy)",
+                        ))
+                    };
+                }
+                if mode == parser::LockMode::Share && txns.contains(&txn) {
+                    return Ok(true);
+                }
+            }
+        }
+        let mut locks = self.row_locks.lock().unwrap();
+        match locks.get(&(table_id, row_id)) {
+            None => {
+                locks.insert((table_id, row_id), (txn, mode));
+                Ok(true)
+            }
+            Some((owner, _)) if *owner == txn => {
+                // Upgrade share -> update within the same txn.
+                if mode == parser::LockMode::Update {
+                    locks.insert((table_id, row_id), (txn, mode));
+                }
+                Ok(true)
+            }
+            Some((_, held)) => {
+                if mode == parser::LockMode::Share && *held == parser::LockMode::Share {
+                    // Shared locks coexist; record this txn too via a
+                    // second entry keyed by (table,row) is not possible,
+                    // so track co-holders in the same map under a
+                    // synthetic row key is wrong. Instead: keep a
+                    // Vec-like encoding — see row_lock_holders.
+                    drop(locks);
+                    return self.acquire_shared_lock(txn, table_id, row_id);
+                }
+                if skip_locked {
+                    Ok(false)
+                } else {
+                    Err(VaziError::new(
+                        ErrorCode::LockConflict,
+                        "could not obtain lock on row (locked by another transaction; NOWAIT policy)",
+                    ))
+                }
+            }
+        }
+    }
+
+    fn acquire_shared_lock(&self, txn: TxnId, table_id: u64, row_id: u64) -> Result<bool> {
+        let mut holders = self.row_lock_holders.lock().unwrap();
+        let entry = holders.entry((table_id, row_id)).or_default();
+        if !entry.contains(&txn) {
+            entry.push(txn);
+        }
+        Ok(true)
+    }
+
+    /// Check that `txn` may write a row: another transaction's FOR
+    /// UPDATE lock blocks writes; FOR SHARE blocks writes too (that is
+    /// its purpose), except the holder's own writes.
+    pub(crate) fn check_row_write_lock(
+        &self,
+        txn: TxnId,
+        table_id: u64,
+        row_id: u64,
+        table_name: &str,
+    ) -> Result<()> {
+        {
+            let locks = self.row_locks.lock().unwrap();
+            if let Some((owner, _)) = locks.get(&(table_id, row_id)) {
+                if *owner != txn {
+                    return Err(VaziError::new(
+                        ErrorCode::LockConflict,
+                        format!(
+                            "row in {table_name} is locked by another transaction (FOR UPDATE/SHARE); retry after it commits"
+                        ),
+                    ));
+                }
+            }
+        }
+        let holders = self.row_lock_holders.lock().unwrap();
+        if let Some(txns) = holders.get(&(table_id, row_id)) {
+            if txns.iter().any(|t| *t != txn) {
+                return Err(VaziError::new(
+                    ErrorCode::LockConflict,
+                    format!(
+                        "row in {table_name} is locked by another transaction (FOR SHARE); retry after it commits"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release_txn_locks(&self, txn: TxnId) {
+        self.row_locks
+            .lock()
+            .unwrap()
+            .retain(|_, (owner, _)| *owner != txn);
+        let mut holders = self.row_lock_holders.lock().unwrap();
+        for txns in holders.values_mut() {
+            txns.retain(|t| *t != txn);
+        }
+        holders.retain(|_, txns| !txns.is_empty());
+    }
+
+    fn alloc_index_id(&self) -> u64 {
+        let mut meta = self.meta.lock().unwrap();
+        let id = meta.catalog.next_index_id;
+        meta.catalog.next_index_id += 1;
+        id
+    }
+
+    fn release_temp_table_id(&self, table_id: u64) {
+        self.temp_table_ids.lock().unwrap().remove(&table_id);
     }
 
     /// Mutate the catalog atomically: apply to a clone, commit a schema
@@ -836,6 +1188,12 @@ struct InsertArgs<'a> {
     on_conflict: Option<parser::OnConflict>,
 }
 
+pub(crate) struct TempTable {
+    table: TableDef,
+    indexes: Vec<vazi_catalog::IndexDef>,
+    on_commit_drop: bool,
+}
+
 pub struct Session {
     db: Arc<VaziDb>,
     txn: Option<TxnId>,
@@ -865,7 +1223,10 @@ pub struct Session {
     /// Phase C trigger recursion depth (hard cap, see fire_triggers).
     trigger_depth: usize,
     savepoints: Vec<(String, phase_f::SavepointState)>,
-    prepared: HashMap<String, Statement>,
+    prepared: HashMap<String, (Statement, Vec<vazi_catalog::SqlType>)>,
+    /// Session TEMP tables: shadow permanent tables of the same name,
+    /// dropped on disconnect (and at commit when ON COMMIT DROP).
+    temp_tables: Vec<TempTable>,
     cursors: HashMap<String, phase_f::CursorState>,
     config: HashMap<String, String>,
     statement_timeout_ms: u64,
@@ -875,6 +1236,11 @@ pub struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if let Some(txn) = self.txn.take() {
+            self.db.release_txn_locks(txn);
+            let _ = self.db.engine.rollback(txn);
+        }
+        self.drop_all_temp_tables();
         if let Some(lease_id) = self.lease_id.take() {
             self.db.release_lease(lease_id);
         }
@@ -964,13 +1330,33 @@ impl Session {
             Some(lease) if lease.expires_at_micros > now => {
                 lease.last_heartbeat_micros = now;
                 lease.expires_at_micros = now + (self.lease_ttl_millis as i64) * 1000;
-                if lease.revision != self.pinned_revision {
+                let pin_changed = lease.revision != self.pinned_revision;
+                if pin_changed {
                     lease.revision = self.pinned_revision;
+                }
+                let new_expiry = lease.expires_at_micros;
+                let persisted = registry
+                    .persisted_expiry
+                    .get(&lease_id)
+                    .copied()
+                    .unwrap_or(0);
+                // Activity renewals happen per statement; re-persisting
+                // (fsync) on every one would tax the hot path. Persist
+                // on explicit heartbeat, pin change, or when expiry has
+                // advanced at least 5s beyond the persisted value — so
+                // after a crash the guard can end at most ~5s before
+                // the true expiry, never silently vanish.
+                if (explicit || pin_changed || new_expiry - persisted >= 5_000_000)
+                    && persist_leases_to(&self.db.data_dir, &registry).is_ok()
+                {
+                    registry.persisted_expiry.insert(lease_id, new_expiry);
                 }
                 Ok(())
             }
             _ => {
                 registry.leases.remove(&lease_id);
+                registry.persisted_expiry.remove(&lease_id);
+                let _ = persist_leases_to(&self.db.data_dir, &registry);
                 drop(registry);
                 self.lease_id = None;
                 Err(VaziError::new(
@@ -980,6 +1366,83 @@ impl Session {
                         if explicit { " before heartbeat" } else { "" }
                     ),
                 ))
+            }
+        }
+    }
+
+    /// Catalog as this session sees it: TEMP tables shadow permanent
+    /// tables/views of the same name.
+    fn session_catalog(&self) -> Catalog {
+        let mut catalog = self.db.effective_catalog(self.pinned_revision);
+        if !self.temp_tables.is_empty() {
+            let mut tables: Vec<TableDef> =
+                self.temp_tables.iter().map(|t| t.table.clone()).collect();
+            tables.extend(catalog.tables);
+            catalog.tables = tables;
+            let mut indexes: Vec<vazi_catalog::IndexDef> = self
+                .temp_tables
+                .iter()
+                .flat_map(|t| t.indexes.clone())
+                .collect();
+            indexes.extend(catalog.indexes);
+            catalog.indexes = indexes;
+        }
+        catalog
+    }
+
+    fn temp_table(&self, name: &str) -> Option<&TempTable> {
+        self.temp_tables
+            .iter()
+            .find(|t| t.table.name.eq_ignore_ascii_case(name))
+    }
+
+    fn drop_temp_table_at(&mut self, pos: usize) {
+        let temp = self.temp_tables.remove(pos);
+        for idx in &temp.indexes {
+            self.db.engine.unregister_index(idx.id);
+        }
+        // Remove rows in a short autocommit txn when no txn is open;
+        // inside a txn the delete participates in it. Best-effort on
+        // disconnect paths: the table id is retired either way and
+        // VACUUM reclaims the chains once unregistered.
+        let (txn, autocommit) = match self.txn {
+            Some(t) => (t, false),
+            None => (self.db.engine.begin(Isolation::ReadCommitted), true),
+        };
+        if let Ok(rows) = self.db.engine.scan(txn, temp.table.id) {
+            for (row_id, _) in rows {
+                let _ = self.db.engine.delete(txn, temp.table.id, row_id);
+            }
+        }
+        if autocommit {
+            let _ = self.db.engine.commit(txn);
+        }
+        {
+            let mut meta = self.db.meta.lock().unwrap();
+            let before = meta.catalog.sequences.len();
+            meta.catalog
+                .sequences
+                .retain(|s| s.owned_by.map(|(t, _)| t != temp.table.id).unwrap_or(true));
+            if meta.catalog.sequences.len() != before {
+                let _ = self.db.persist_meta(&meta);
+            }
+        }
+        self.db.release_temp_table_id(temp.table.id);
+    }
+
+    fn drop_all_temp_tables(&mut self) {
+        while !self.temp_tables.is_empty() {
+            self.drop_temp_table_at(0);
+        }
+    }
+
+    fn drop_on_commit_temp_tables(&mut self) {
+        let mut i = 0;
+        while i < self.temp_tables.len() {
+            if self.temp_tables[i].on_commit_drop {
+                self.drop_temp_table_at(i);
+            } else {
+                i += 1;
             }
         }
     }
@@ -995,8 +1458,10 @@ impl Session {
         }
         self.pending_changes.clear();
         if let Some(txn) = self.txn.take() {
+            self.db.release_txn_locks(txn);
             let _ = self.db.engine.rollback(txn);
         }
+        self.drop_all_temp_tables();
         self.rollback_ddl_snapshot();
         self.doomed = false;
         if let Some(lease_id) = self.lease_id.take() {
@@ -1178,7 +1643,15 @@ impl Session {
             ));
         }
         let (txn, autocommit) = self.ensure_txn();
-        let catalog = self.db.effective_catalog(self.pinned_revision);
+        let catalog = self.session_catalog();
+        query::set_current_user(self.identity.as_ref().map(|(u, _)| u.clone()));
+        query::set_strict_group_by(matches!(
+            self.config
+                .get("strict_group_by")
+                .map(|v| v.to_ascii_lowercase())
+                .as_deref(),
+            Some("on") | Some("true") | Some("1") | Some("yes")
+        ));
         let result = self
             .db
             .engine
@@ -1189,8 +1662,11 @@ impl Session {
             Ok(out) => {
                 if autocommit {
                     self.txn = None;
-                    self.db.engine.commit(txn)?;
+                    let commit = self.db.engine.commit(txn);
+                    self.db.release_txn_locks(txn);
+                    commit?;
                     self.flush_pending_changes();
+                    self.drop_on_commit_temp_tables();
                 }
                 Ok(out)
             }
@@ -1199,6 +1675,7 @@ impl Session {
                     self.txn = None;
                     self.pending_changes.clear();
                     let _ = self.db.engine.rollback(txn);
+                    self.db.release_txn_locks(txn);
                 } else {
                     self.doomed = true;
                 }
@@ -1212,23 +1689,35 @@ impl Session {
         // reconnect rather than silently continuing on a stale pin.
         self.touch_lease(false)?;
         self.ensure_pin();
-        let is_ddl = matches!(
-            stmt,
-            Statement::CreateTable { .. }
-                | Statement::CreatePartition { .. }
-                | Statement::DropTable { .. }
-                | Statement::AlterTable { .. }
-                | Statement::CreateIndex { .. }
-                | Statement::DropIndex { .. }
-                | Statement::CreateView { .. }
-                | Statement::DropView { .. }
-                | Statement::CreateTrigger { .. }
-                | Statement::DropTrigger { .. }
-                | Statement::CreateSequence { .. }
-                | Statement::DropSequence { .. }
-                | Statement::AlterSequence { .. }
-                | Statement::Analyze(_)
-        );
+        // TEMP table DDL is session-local: no schema revision, no pin
+        // requirement, no DDL-transaction slot.
+        let is_temp_ddl = match &stmt {
+            Statement::CreateTable { temp, .. } => *temp,
+            Statement::CreateTableAs { temp, .. } => *temp,
+            Statement::DropTable { name, .. } => self.temp_table(name).is_some(),
+            Statement::AlterTable { name, .. } => self.temp_table(name).is_some(),
+            Statement::CreateIndex { table, .. } => self.temp_table(table).is_some(),
+            _ => false,
+        };
+        let is_ddl = !is_temp_ddl
+            && matches!(
+                stmt,
+                Statement::CreateTable { .. }
+                    | Statement::CreateTableAs { .. }
+                    | Statement::CreatePartition { .. }
+                    | Statement::DropTable { .. }
+                    | Statement::AlterTable { .. }
+                    | Statement::CreateIndex { .. }
+                    | Statement::DropIndex { .. }
+                    | Statement::CreateView { .. }
+                    | Statement::DropView { .. }
+                    | Statement::CreateTrigger { .. }
+                    | Statement::DropTrigger { .. }
+                    | Statement::CreateSequence { .. }
+                    | Statement::DropSequence { .. }
+                    | Statement::AlterSequence { .. }
+                    | Statement::Analyze(_)
+            );
         if is_ddl {
             // Phase C transactional DDL: inside an explicit transaction,
             // snapshot + defer persistence; autocommit DDL is refused
@@ -1270,9 +1759,53 @@ impl Session {
                 }
             }
         }
-        // Phase B grant enforcement (identity sessions only).
-        {
-            let catalog = self.db.effective_catalog(self.pinned_revision);
+        // Phase B grant enforcement (identity sessions only). A
+        // statement whose target is one of this session's TEMP tables
+        // needs no grant (the session owns it); mixed temp+permanent
+        // statements still go through the checker with the overlay.
+        let temp_owned_stmt = match &stmt {
+            Statement::Insert { table, select, .. } => {
+                self.temp_table(table).is_some() && select.is_none()
+            }
+            Statement::Update { table, from, .. } => {
+                self.temp_table(table).is_some()
+                    && from
+                        .iter()
+                        .all(|t| t.func_args.is_some() || self.temp_table(&t.name).is_some())
+            }
+            Statement::Delete { table, using, .. } => {
+                self.temp_table(table).is_some()
+                    && using
+                        .iter()
+                        .all(|t| t.func_args.is_some() || self.temp_table(&t.name).is_some())
+            }
+            Statement::Select(select) => {
+                !select.from.name.is_empty()
+                    && (select.from.func_args.is_some()
+                        || self.temp_table(&select.from.name).is_some())
+                    && select.joins.iter().all(|j| {
+                        j.table.func_args.is_some() || self.temp_table(&j.table.name).is_some()
+                    })
+                    && select.unions.is_empty()
+                    && select.ctes.is_empty()
+            }
+            Statement::Truncate { tables, .. } => {
+                tables.iter().all(|t| self.temp_table(t).is_some())
+            }
+            Statement::CreateTable { temp, .. } => *temp,
+            Statement::CreateTableAs { temp, select, .. } => {
+                *temp
+                    && (select.from.name.is_empty()
+                        || select.from.func_args.is_some()
+                        || self.temp_table(&select.from.name).is_some())
+            }
+            Statement::DropTable { name, .. } => self.temp_table(name).is_some(),
+            Statement::AlterTable { name, .. } => self.temp_table(name).is_some(),
+            Statement::CreateIndex { table, .. } => self.temp_table(table).is_some(),
+            _ => false,
+        };
+        if !temp_owned_stmt {
+            let catalog = self.session_catalog();
             let meta = self.db.meta.lock().unwrap();
             if let Err(e) = grants::check_statement(&meta.grants, self.identity(), &catalog, &stmt)
             {
@@ -1292,6 +1825,7 @@ impl Session {
         }
         let ddl_action = match &stmt {
             Statement::CreateTable { name, .. } => format!("create_table:{name}"),
+            Statement::CreateTableAs { name, .. } => format!("create_table_as:{name}"),
             Statement::DropTable { name, .. } => format!("drop_table:{name}"),
             Statement::AlterTable { name, .. } => format!("alter_table:{name}"),
             Statement::CreateIndex { name, .. } => format!("create_index:{name}"),
@@ -1357,15 +1891,20 @@ impl Session {
             Statement::Savepoint(name) => self.exec_savepoint(&name),
             Statement::ReleaseSavepoint(name) => self.exec_release_savepoint(&name),
             Statement::RollbackToSavepoint(name) => self.exec_rollback_to_savepoint(&name),
-            Statement::Prepare { name, statement } => {
-                self.prepared.insert(name.to_ascii_lowercase(), *statement);
+            Statement::Prepare {
+                name,
+                param_types,
+                statement,
+            } => {
+                self.prepared
+                    .insert(name.to_ascii_lowercase(), (*statement, param_types));
                 Ok(QueryResult::message("PREPARE"))
             }
             Statement::ExecutePrepared {
                 name,
                 params: exprs,
             } => {
-                let statement = self
+                let (statement, param_types) = self
                     .prepared
                     .get(&name.to_ascii_lowercase())
                     .cloned()
@@ -1375,6 +1914,47 @@ impl Session {
                 let mut values = Vec::new();
                 for expr in &exprs {
                     values.push(eval(expr, None, None, params)?);
+                }
+                // Declared PREPARE parameter types are enforced, never
+                // silently ignored: count must match and each value is
+                // coerced to its declared type (NULL stays NULL).
+                if !param_types.is_empty() {
+                    if values.len() != param_types.len() {
+                        return Err(VaziError::invalid(format!(
+                            "prepared statement {name} declares {} parameter(s) but {} were supplied",
+                            param_types.len(),
+                            values.len()
+                        )));
+                    }
+                    for (i, (value, ty)) in values.iter_mut().zip(param_types.iter()).enumerate() {
+                        if *value != Value::Null {
+                            let col = ColumnDef {
+                                field_id: vazi_core::FieldId(0),
+                                canonical_id: vazi_core::CanonicalPropertyId(0),
+                                name: format!("${}", i + 1),
+                                ty: ty.clone(),
+                                nullable: true,
+                                primary_key: false,
+                                unique: false,
+                                default: None,
+                                default_expr: None,
+                                dropped: false,
+                                generated_expr: None,
+                                identity: false,
+                                identity_always: false,
+                            };
+                            *value = value::coerce(value.clone(), &col).map_err(|e| {
+                                VaziError::new(
+                                    e.code,
+                                    format!(
+                                        "parameter ${} of prepared statement {name}: {}",
+                                        i + 1,
+                                        e.message
+                                    ),
+                                )
+                            })?;
+                        }
+                    }
                 }
                 self.execute_statement(statement, &values)
             }
@@ -1419,18 +1999,23 @@ impl Session {
                         self.doomed = false;
                         if doomed {
                             self.pending_changes.clear();
-                            self.db.engine.rollback(txn)?;
+                            let _ = self.db.engine.rollback(txn);
+                            self.db.release_txn_locks(txn);
                             self.rollback_ddl_snapshot();
                             Ok(QueryResult::message("ROLLBACK"))
                         } else {
                             // Meta first, then data (documented crash window).
                             if let Err(e) = self.commit_ddl_txn() {
                                 let _ = self.db.engine.rollback(txn);
+                                self.db.release_txn_locks(txn);
                                 self.rollback_ddl_snapshot();
                                 return Err(e);
                             }
-                            self.db.engine.commit(txn)?;
+                            let commit = self.db.engine.commit(txn);
+                            self.db.release_txn_locks(txn);
+                            commit?;
                             self.flush_pending_changes();
+                            self.drop_on_commit_temp_tables();
                             Ok(QueryResult::message("COMMIT"))
                         }
                     }
@@ -1445,7 +2030,8 @@ impl Session {
                     Some(txn) => {
                         self.doomed = false;
                         self.pending_changes.clear();
-                        self.db.engine.rollback(txn)?;
+                        let _ = self.db.engine.rollback(txn);
+                        self.db.release_txn_locks(txn);
                         self.rollback_ddl_snapshot();
                         Ok(QueryResult::message("ROLLBACK"))
                     }
@@ -1464,7 +2050,8 @@ impl Session {
                 match self.txn {
                     Some(txn) if self.txn_statements == 0 => {
                         self.pending_changes.clear();
-                        self.db.engine.rollback(txn)?;
+                        let _ = self.db.engine.rollback(txn);
+                        self.db.release_txn_locks(txn);
                         self.rollback_ddl_snapshot();
                         self.txn = Some(self.db.engine.begin(iso));
                         Ok(QueryResult::message("SET"))
@@ -1479,7 +2066,7 @@ impl Session {
                 }
             }
             Statement::ShowTables => {
-                let catalog = self.db.effective_catalog(self.pinned_revision);
+                let catalog = self.session_catalog();
                 let mut names: Vec<String> =
                     catalog.tables.iter().map(|t| t.name.clone()).collect();
                 names.extend(catalog.views.iter().map(|v| v.name.clone()));
@@ -1521,7 +2108,7 @@ impl Session {
                 })
             }
             Statement::Describe(name) => {
-                let catalog = self.db.effective_catalog(self.pinned_revision);
+                let catalog = self.session_catalog();
                 if catalog.table(&name).is_none() {
                     if let Some(view) = catalog.view(&name) {
                         let rows = view
@@ -1827,7 +2414,7 @@ impl Session {
             }
             _ => Vec::new(),
         };
-        let catalog = self.db.effective_catalog(self.pinned_revision);
+        let catalog = self.session_catalog();
         let plan = match &inner {
             Statement::Select(select) => explain_select(&catalog, select, params)?,
             Statement::Insert {
@@ -1989,19 +2576,27 @@ impl Session {
     }
 
     fn capture_change(&mut self, table: &TableDef, op: ChangeOp, row_id: u64, record: &Record) {
+        // Large media values are redacted to a length+CRC placeholder
+        // in the change log (see changes::redact_large_value): the
+        // feed must not hex-copy a 128 MiB video on every write.
         let row: Vec<(String, Value)> = table
             .active_columns()
             .iter()
             .map(|c| {
                 (
                     c.name.clone(),
-                    record.get(c.field_id).cloned().unwrap_or(Value::Null),
+                    record
+                        .get(c.field_id)
+                        .map(changes::redact_large_value)
+                        .unwrap_or(Value::Null),
                 )
             })
             .collect();
-        let pk = table
-            .pk_column()
-            .and_then(|c| record.get(c.field_id).map(|v| (c.name.clone(), v.clone())));
+        let pk = table.pk_column().and_then(|c| {
+            record
+                .get(c.field_id)
+                .map(|v| (c.name.clone(), changes::redact_large_value(v)))
+        });
         changes::push_pending(
             &mut self.pending_changes,
             changes::PendingChange {
@@ -2029,7 +2624,19 @@ impl Session {
                 columns,
                 constraints,
                 partition_by,
+                temp,
+                on_commit_drop,
             } => {
+                if temp {
+                    return self.exec_create_temp_table(
+                        &name,
+                        if_not_exists,
+                        &columns,
+                        &constraints,
+                        on_commit_drop,
+                        catalog,
+                    );
+                }
                 if catalog.table(&name).is_some() || catalog.view(&name).is_some() {
                     if if_not_exists {
                         return Ok(QueryResult::message(format!(
@@ -2047,9 +2654,11 @@ impl Session {
                     .collect::<Result<Vec<_>>>()?;
                 let columns_for_constraints = columns.clone();
                 let partition_spec = partition_by.clone();
+                let identity_columns = columns.clone();
                 self.db
                     .mutate_catalog_msg(&format!("create table {name}"), |cat| {
-                        cat.create_table(&name, new_columns)?;
+                        let created = cat.create_table(&name, new_columns)?;
+                        apply_identity_options(cat, created.id, &identity_columns)?;
                         if let Some((kind, column)) = &partition_spec {
                             let parent = cat.table(&name).unwrap().clone();
                             if parent.column(column).is_none() {
@@ -2126,6 +2735,29 @@ impl Session {
                     })?;
                 Ok(QueryResult::message("CREATE TABLE"))
             }
+            Statement::CreateTableAs {
+                name,
+                if_not_exists,
+                temp,
+                on_commit_drop,
+                columns: column_names,
+                select,
+            } => self.exec_create_table_as(
+                &name,
+                if_not_exists,
+                temp,
+                on_commit_drop,
+                column_names,
+                &select,
+                txn,
+                catalog,
+                params,
+            ),
+            Statement::Truncate {
+                tables,
+                restart_identity,
+                cascade,
+            } => self.exec_truncate(&tables, restart_identity, cascade, txn, catalog),
             Statement::CreatePartition {
                 name,
                 parent,
@@ -2214,6 +2846,14 @@ impl Session {
                 Ok(QueryResult::message("CREATE TABLE"))
             }
             Statement::DropTable { name, if_exists } => {
+                if let Some(pos) = self
+                    .temp_tables
+                    .iter()
+                    .position(|t| t.table.name.eq_ignore_ascii_case(&name))
+                {
+                    self.drop_temp_table_at(pos);
+                    return Ok(QueryResult::message("DROP TABLE"));
+                }
                 let table = match catalog.table(&name) {
                     Some(t) => t.clone(),
                     None => {
@@ -2262,6 +2902,21 @@ impl Session {
                 expression,
                 include,
             } => {
+                if self.temp_table(&table).is_some() {
+                    return self.exec_create_temp_index(
+                        &name,
+                        &table,
+                        &columns,
+                        unique,
+                        if_not_exists,
+                        predicate.as_ref(),
+                        expression.as_ref(),
+                        &include,
+                        txn,
+                        catalog,
+                        params,
+                    );
+                }
                 if catalog.index(&name).is_some() {
                     if if_not_exists {
                         return Ok(QueryResult::message(format!(
@@ -2398,6 +3053,17 @@ impl Session {
                 Ok(QueryResult::message("CREATE INDEX"))
             }
             Statement::DropIndex { name, if_exists } => {
+                for temp in self.temp_tables.iter_mut() {
+                    if let Some(pos) = temp
+                        .indexes
+                        .iter()
+                        .position(|i| i.name.eq_ignore_ascii_case(&name))
+                    {
+                        let idx = temp.indexes.remove(pos);
+                        self.db.engine.unregister_index(idx.id);
+                        return Ok(QueryResult::message("DROP INDEX"));
+                    }
+                }
                 if catalog.index(&name).is_none() {
                     if if_exists {
                         return Ok(QueryResult::message(format!(
@@ -2425,6 +3091,11 @@ impl Session {
                         )));
                     }
                     return Err(VaziError::invalid(format!("view {name} already exists")));
+                }
+                if select.locking.is_some() {
+                    return Err(VaziError::invalid(
+                        "FOR UPDATE/FOR SHARE cannot be stored in a view",
+                    ));
                 }
                 // Validate by executing once against the current snapshot
                 // and capture output column names for the catalog.
@@ -2462,12 +3133,26 @@ impl Session {
             }
             Statement::CreateTrigger {
                 name,
+                replace,
                 timing,
                 event,
+                update_columns,
+                for_each_statement,
                 table,
                 when,
                 body,
-            } => self.exec_create_trigger(&name, timing, event, &table, when, &body, catalog),
+            } => self.exec_create_trigger(
+                &name,
+                replace,
+                timing,
+                event,
+                &update_columns,
+                for_each_statement,
+                &table,
+                when,
+                &body,
+                catalog,
+            ),
             Statement::DropTrigger { name, if_exists } => {
                 if catalog.trigger(&name).is_none() {
                     if if_exists {
@@ -2489,9 +3174,12 @@ impl Session {
             Statement::TriggerSetNew { .. } => Err(VaziError::invalid(
                 "SET NEW.col = .. is only valid inside a trigger body",
             )),
-            Statement::Vacuum => {
+            Statement::TriggerReturn { .. } => Err(VaziError::invalid(
+                "RETURN NULL/NEW/OLD is only valid inside a trigger body",
+            )),
+            Statement::Vacuum { analyze } => {
                 let report = self.db.vacuum()?;
-                Ok(QueryResult::message(format!(
+                let mut message = format!(
                     "VACUUM versions_removed={} rows_removed={} pages {}->{} bytes {}->{} free_pages={}",
                     report.versions_removed,
                     report.rows_removed,
@@ -2500,7 +3188,12 @@ impl Session {
                     report.bytes_before,
                     report.bytes_after,
                     report.free_pages
-                )))
+                );
+                if analyze {
+                    self.exec_analyze(None, txn, catalog)?;
+                    message.push_str(" ANALYZE");
+                }
+                Ok(QueryResult::message(message))
             }
             Statement::Insert {
                 table,
@@ -2524,17 +3217,26 @@ impl Session {
             ),
             Statement::Update {
                 table,
+                alias,
                 sets,
+                from,
                 where_,
                 returning,
-            } => self.exec_update(&table, sets, where_, returning, txn, catalog, params),
+            } => self.exec_update(
+                &table, alias, sets, from, where_, returning, txn, catalog, params,
+            ),
             Statement::Delete {
                 table,
+                alias,
+                using,
                 where_,
                 returning,
-            } => self.exec_delete(&table, where_, returning, txn, catalog, params),
+            } => self.exec_delete(
+                &table, alias, using, where_, returning, txn, catalog, params,
+            ),
             Statement::CreateSequence {
                 name,
+                replace,
                 if_not_exists,
                 start,
                 increment,
@@ -2543,7 +3245,12 @@ impl Session {
                 cycle,
                 cache,
             } => {
-                if catalog.sequence(&name).is_some() {
+                if catalog.table(&name).is_some() && catalog.sequence(&name).is_none() {
+                    return Err(VaziError::invalid(format!(
+                        "relation {name} already exists"
+                    )));
+                }
+                if catalog.sequence(&name).is_some() && !replace {
                     if if_not_exists {
                         return Ok(QueryResult::message(format!(
                             "NOTICE: sequence {name} already exists, skipping"
@@ -2555,6 +3262,12 @@ impl Session {
                 }
                 self.db
                     .mutate_catalog_msg(&format!("create sequence {name}"), |cat| {
+                        // OR REPLACE keeps identity ownership so the
+                        // column keeps working with the new definition.
+                        let owned_by = cat.sequence(&name).and_then(|s| s.owned_by);
+                        if replace {
+                            let _ = cat.drop_sequence(&name);
+                        }
                         cat.create_sequence(vazi_catalog::SequenceDef {
                             name: name.clone(),
                             current: start,
@@ -2572,7 +3285,7 @@ impl Session {
                             }),
                             cycle,
                             cache,
-                            owned_by: None,
+                            owned_by,
                             called: false,
                         })
                     })?;
@@ -2651,6 +3364,523 @@ impl Session {
         }
     }
 
+    /// CREATE TEMP TABLE: built in a cloned overlay catalog (so all
+    /// constraint machinery is reused), then extracted into session
+    /// state. The permanent catalog only advances its id counters
+    /// (persisted, so ids are never reused after a crash) and holds
+    /// any identity sequences under internal names.
+    fn exec_create_temp_table(
+        &mut self,
+        name: &str,
+        if_not_exists: bool,
+        columns: &[ColumnSpec],
+        constraints: &[parser::TableConstraint],
+        on_commit_drop: bool,
+        catalog: &Catalog,
+    ) -> Result<QueryResult> {
+        if self.temp_table(name).is_some() {
+            if if_not_exists {
+                return Ok(QueryResult::message(format!(
+                    "NOTICE: relation {name} already exists, skipping"
+                )));
+            }
+            return Err(VaziError::new(
+                ErrorCode::ConstraintViolation,
+                format!("relation {name} already exists"),
+            ));
+        }
+        let internal = format!("__vazi_temp_{}_{}", std::process::id(), name);
+        let mut overlay = catalog.clone();
+        let mut specs: Vec<ColumnSpec> = columns.to_vec();
+        for constraint in constraints {
+            if let parser::TableConstraint::PrimaryKey(cols) = constraint {
+                for spec in specs.iter_mut() {
+                    if cols.iter().any(|c| c.eq_ignore_ascii_case(&spec.name)) {
+                        spec.primary_key = true;
+                        spec.nullable = false;
+                    }
+                }
+            }
+        }
+        let new_columns = specs
+            .iter()
+            .map(column_spec_to_new)
+            .collect::<Result<Vec<_>>>()?;
+        let created = overlay.create_table(&internal, new_columns)?;
+        apply_identity_options(&mut overlay, created.id, &specs)?;
+        for col in &specs {
+            if let Some(r) = &col.references {
+                let ref_table = if r.table.eq_ignore_ascii_case(name) {
+                    internal.clone()
+                } else {
+                    r.table.clone()
+                };
+                overlay.add_foreign_key(
+                    &internal,
+                    None,
+                    std::slice::from_ref(&col.name),
+                    &ref_table,
+                    &r.column.clone().into_iter().collect::<Vec<_>>(),
+                    r.on_delete,
+                    r.on_update,
+                )?;
+            }
+            if let Some((cname, expr)) = &col.check {
+                overlay.add_check(&internal, cname.clone(), expr_string(expr))?;
+            }
+        }
+        for constraint in constraints {
+            match constraint {
+                parser::TableConstraint::PrimaryKey(_) => {}
+                parser::TableConstraint::Unique(cols) if cols.len() > 1 => {
+                    let idx_name = format!("__temp{}_uq_{}", created.id, cols.join("_"));
+                    overlay.create_index_multi(&idx_name, &internal, cols, true)?;
+                }
+                parser::TableConstraint::Unique(_) => {}
+                parser::TableConstraint::ForeignKey {
+                    name: fk_name,
+                    columns: fk_cols,
+                    ref_table,
+                    ref_columns,
+                    on_delete,
+                    on_update,
+                } => {
+                    let ref_table = if ref_table.eq_ignore_ascii_case(name) {
+                        internal.clone()
+                    } else {
+                        ref_table.clone()
+                    };
+                    overlay.add_foreign_key(
+                        &internal,
+                        fk_name.clone(),
+                        fk_cols,
+                        &ref_table,
+                        ref_columns,
+                        *on_delete,
+                        *on_update,
+                    )?;
+                }
+                parser::TableConstraint::Check {
+                    name: chk_name,
+                    expr,
+                } => {
+                    overlay.add_check(&internal, chk_name.clone(), expr_string(expr))?;
+                }
+            }
+        }
+        let mut table = overlay
+            .tables
+            .iter()
+            .find(|t| t.id == created.id)
+            .cloned()
+            .unwrap();
+        table.name = name.to_string();
+        let mut indexes: Vec<vazi_catalog::IndexDef> = overlay
+            .indexes
+            .iter()
+            .filter(|i| i.table_id == created.id)
+            .cloned()
+            .collect();
+        for idx in indexes.iter_mut() {
+            if !idx.name.starts_with("__temp") {
+                idx.name = format!("__temp{}_{}", created.id, idx.name);
+            }
+        }
+        {
+            let mut meta = self.db.meta.lock().unwrap();
+            meta.catalog.next_table_id = meta.catalog.next_table_id.max(overlay.next_table_id);
+            meta.catalog.next_field_id = meta.catalog.next_field_id.max(overlay.next_field_id);
+            meta.catalog.next_index_id = meta.catalog.next_index_id.max(overlay.next_index_id);
+            meta.catalog.next_canonical_id = meta
+                .catalog
+                .next_canonical_id
+                .max(overlay.next_canonical_id);
+            for mut seq in overlay
+                .sequences
+                .iter()
+                .filter(|s| s.owned_by.map(|(t, _)| t == created.id).unwrap_or(false))
+                .cloned()
+            {
+                seq.name = format!("__temp{}_{}", created.id, seq.name);
+                meta.catalog.sequences.retain(|s| s.name != seq.name);
+                meta.catalog.sequences.push(seq);
+            }
+            self.db.persist_meta(&meta)?;
+        }
+        self.db.temp_table_ids.lock().unwrap().insert(created.id);
+        for idx in &indexes {
+            if idx.predicate_sql.is_none() && idx.expression_sql.is_none() {
+                self.db.engine.register_index(EngineIndex {
+                    id: idx.id,
+                    name: idx.name.clone(),
+                    table_id: idx.table_id,
+                    fields: idx.field_ids.clone(),
+                    unique: idx.unique,
+                });
+            }
+        }
+        self.temp_tables.push(TempTable {
+            table,
+            indexes,
+            on_commit_drop,
+        });
+        Ok(QueryResult::message("CREATE TABLE"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_create_temp_index(
+        &mut self,
+        name: &str,
+        table_name: &str,
+        columns: &[String],
+        unique: bool,
+        if_not_exists: bool,
+        predicate: Option<&Expr>,
+        expression: Option<&Expr>,
+        include: &[String],
+        txn: TxnId,
+        catalog: &Catalog,
+        params: &[Value],
+    ) -> Result<QueryResult> {
+        if catalog.index(name).is_some() {
+            if if_not_exists {
+                return Ok(QueryResult::message(format!(
+                    "NOTICE: index {name} already exists, skipping"
+                )));
+            }
+            return Err(VaziError::invalid(format!("index {name} already exists")));
+        }
+        let pos = self
+            .temp_tables
+            .iter()
+            .position(|t| t.table.name.eq_ignore_ascii_case(table_name))
+            .unwrap();
+        let table = self.temp_tables[pos].table.clone();
+        let mut field_ids = Vec::new();
+        for column in columns {
+            let col = table.column(column).ok_or_else(|| {
+                VaziError::new(
+                    ErrorCode::UndefinedColumn,
+                    format!("column {column} does not exist on {table_name}"),
+                )
+            })?;
+            field_ids.push(col.field_id);
+        }
+        let mut include_ids = Vec::new();
+        for column in include {
+            let col = table.column(column).ok_or_else(|| {
+                VaziError::new(
+                    ErrorCode::UndefinedColumn,
+                    format!("INCLUDE column {column} does not exist on {table_name}"),
+                )
+            })?;
+            include_ids.push(col.field_id);
+        }
+        if field_ids.is_empty() {
+            if let Some(expr) = expression {
+                let mut refs = Vec::new();
+                expr.column_refs(&mut refs);
+                for (_, col_name) in refs {
+                    if let Some(col) = table.column(&col_name) {
+                        if !field_ids.contains(&col.field_id) {
+                            field_ids.push(col.field_id);
+                        }
+                    }
+                }
+            }
+        }
+        if field_ids.is_empty() {
+            return Err(VaziError::invalid(
+                "index needs at least one column or expression",
+            ));
+        }
+        if unique {
+            let rows = self.db.engine.scan(txn, table.id)?;
+            let mut seen = std::collections::HashSet::new();
+            for (_, rec) in rows {
+                if let Some(pred) = predicate {
+                    let row = query::row_ctx(&table, &rec);
+                    if !matches!(
+                        query::eval(pred, Some(&row), None, params)?,
+                        Value::Bool(true)
+                    ) {
+                        continue;
+                    }
+                }
+                let values: Option<Vec<Value>> = if let Some(expr) = expression {
+                    let row = query::row_ctx(&table, &rec);
+                    let v = query::eval(expr, Some(&row), None, params)?;
+                    if v == Value::Null {
+                        None
+                    } else {
+                        Some(vec![v])
+                    }
+                } else {
+                    field_ids
+                        .iter()
+                        .map(|fid| rec.get(*fid).cloned().filter(|v| *v != Value::Null))
+                        .collect()
+                };
+                if let Some(values) = values {
+                    let mut key = Vec::new();
+                    for v in &values {
+                        let c = vazi_txn::canonical_key(v);
+                        key.extend_from_slice(&(c.len() as u32).to_le_bytes());
+                        key.extend_from_slice(&c);
+                    }
+                    if !seen.insert(key) {
+                        return Err(VaziError::new(
+                            ErrorCode::DuplicateKey,
+                            format!("could not create unique index {name}: duplicate key"),
+                        ));
+                    }
+                }
+            }
+        }
+        let def = vazi_catalog::IndexDef {
+            id: self.db.alloc_index_id(),
+            name: name.to_string(),
+            table_id: table.id,
+            field_id: field_ids[0],
+            field_ids: field_ids.clone(),
+            unique,
+            predicate_sql: predicate.map(expr_string),
+            expression_sql: expression.map(expr_string),
+            include_field_ids: include_ids,
+        };
+        if def.predicate_sql.is_none() && def.expression_sql.is_none() {
+            self.db.engine.register_index(EngineIndex {
+                id: def.id,
+                name: def.name.clone(),
+                table_id: def.table_id,
+                fields: def.field_ids.clone(),
+                unique: def.unique,
+            });
+        }
+        self.temp_tables[pos].indexes.push(def);
+        Ok(QueryResult::message("CREATE INDEX"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_create_table_as(
+        &mut self,
+        name: &str,
+        if_not_exists: bool,
+        temp: bool,
+        on_commit_drop: bool,
+        column_names: Option<Vec<String>>,
+        select: &SelectStmt,
+        txn: TxnId,
+        catalog: &Catalog,
+        params: &[Value],
+    ) -> Result<QueryResult> {
+        let exists = if temp {
+            self.temp_table(name).is_some()
+        } else {
+            catalog.table(name).is_some() || catalog.view(name).is_some()
+        };
+        if exists {
+            if if_not_exists {
+                return Ok(QueryResult::message(format!(
+                    "NOTICE: relation {name} already exists, skipping"
+                )));
+            }
+            return Err(VaziError::new(
+                ErrorCode::ConstraintViolation,
+                format!("relation {name} already exists"),
+            ));
+        }
+        if select.locking.is_some() {
+            return Err(VaziError::invalid(
+                "FOR UPDATE/FOR SHARE is not allowed in CREATE TABLE AS",
+            ));
+        }
+        let (result, _) =
+            execute_select(&self.db, txn, catalog, select, params, self.pinned_revision)?;
+        let names = match column_names {
+            Some(names) => {
+                if names.len() != result.columns.len() {
+                    return Err(VaziError::invalid(format!(
+                        "CREATE TABLE AS declares {} columns but the query returns {}",
+                        names.len(),
+                        result.columns.len()
+                    )));
+                }
+                names
+            }
+            None => result.columns.clone(),
+        };
+        let mut seen = Vec::new();
+        for n in &names {
+            if seen.iter().any(|x: &String| x.eq_ignore_ascii_case(n)) {
+                return Err(VaziError::invalid(format!(
+                    "duplicate column name {n} in CREATE TABLE AS"
+                )));
+            }
+            seen.push(n.clone());
+        }
+        let specs: Vec<ColumnSpec> = names
+            .iter()
+            .enumerate()
+            .map(|(i, col_name)| {
+                let ty = result
+                    .rows
+                    .iter()
+                    .map(|row| &row[i])
+                    .find(|v| **v != Value::Null)
+                    .map(infer_sql_type)
+                    .unwrap_or(vazi_catalog::SqlType::Text);
+                ColumnSpec {
+                    name: col_name.clone(),
+                    ty,
+                    nullable: true,
+                    primary_key: false,
+                    unique: false,
+                    default: None,
+                    references: None,
+                    check: None,
+                    generated: None,
+                    identity: false,
+                    identity_always: false,
+                    identity_start: None,
+                    identity_increment: None,
+                }
+            })
+            .collect();
+        let count = result.rows.len() as u64;
+        if temp {
+            self.exec_create_temp_table(name, false, &specs, &[], on_commit_drop, catalog)?;
+        } else {
+            let new_columns = specs
+                .iter()
+                .map(column_spec_to_new)
+                .collect::<Result<Vec<_>>>()?;
+            self.db
+                .mutate_catalog_msg(&format!("create table {name} as select"), |cat| {
+                    cat.create_table(name, new_columns).map(|_| ())
+                })?;
+        }
+        if !temp {
+            // Own DDL advances the pin so the freshly created table is
+            // visible to the insert below (outer DDL handling also does
+            // this after the statement).
+            self.pinned_revision = self.db.active_revision_id();
+        }
+        if !result.rows.is_empty() {
+            let fresh_catalog = self.session_catalog();
+            let rows: Vec<Vec<Expr>> = result
+                .rows
+                .into_iter()
+                .map(|row| row.into_iter().map(Expr::Literal).collect())
+                .collect();
+            self.exec_insert(
+                InsertArgs {
+                    table: name,
+                    columns: Some(names),
+                    rows,
+                    select: None,
+                    returning: None,
+                    on_conflict: None,
+                },
+                txn,
+                &fresh_catalog,
+                params,
+            )?;
+        }
+        Ok(QueryResult::affected(count, format!("SELECT {count}")))
+    }
+
+    fn exec_truncate(
+        &mut self,
+        tables: &[String],
+        restart_identity: bool,
+        cascade: bool,
+        txn: TxnId,
+        catalog: &Catalog,
+    ) -> Result<QueryResult> {
+        let mut targets: Vec<TableDef> = Vec::new();
+        for name in tables {
+            let table = catalog.table(name).cloned().ok_or_else(|| {
+                VaziError::new(
+                    ErrorCode::UndefinedTable,
+                    format!("table {name} does not exist"),
+                )
+            })?;
+            if catalog.is_partitioned(table.id) {
+                for part in catalog.partitions_of(table.id) {
+                    if part.child_table_id != 0 {
+                        if let Some(child) =
+                            catalog.tables.iter().find(|t| t.id == part.child_table_id)
+                        {
+                            targets.push(child.clone());
+                        }
+                    }
+                }
+            } else {
+                targets.push(table);
+            }
+        }
+        loop {
+            let mut added = false;
+            for other in &catalog.tables {
+                if targets.iter().any(|t| t.id == other.id) {
+                    continue;
+                }
+                for fk in &other.foreign_keys {
+                    if targets.iter().any(|t| t.id == fk.ref_table_id) {
+                        if !cascade {
+                            return Err(VaziError::new(
+                                ErrorCode::ConstraintViolation,
+                                format!(
+                                    "cannot truncate table {}: foreign key {} on {} references it (use TRUNCATE .. CASCADE)",
+                                    catalog
+                                        .table_by_id(fk.ref_table_id)
+                                        .map(|t| t.name.clone())
+                                        .unwrap_or_default(),
+                                    fk.name,
+                                    other.name
+                                ),
+                            ));
+                        }
+                        targets.push(other.clone());
+                        added = true;
+                        break;
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        // Row/statement DELETE triggers do not fire for TRUNCATE
+        // (Postgres semantics; there are no TRUNCATE triggers here).
+        for table in &targets {
+            let rows = self.db.engine.scan(txn, table.id)?;
+            for (row_id, record) in rows {
+                self.db
+                    .check_row_write_lock(txn, table.id, row_id, &table.name)?;
+                self.db.engine.delete(txn, table.id, row_id)?;
+                self.capture_change(table, ChangeOp::Delete, row_id, &record);
+            }
+        }
+        if restart_identity {
+            let ids: Vec<u64> = targets.iter().map(|t| t.id).collect();
+            let mut meta = self.db.meta.lock().unwrap();
+            let mut changed = false;
+            for seq in meta.catalog.sequences.iter_mut() {
+                if seq.owned_by.map(|(t, _)| ids.contains(&t)).unwrap_or(false) {
+                    seq.current = seq.start;
+                    seq.called = false;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.db.persist_meta(&meta)?;
+            }
+        }
+        Ok(QueryResult::message("TRUNCATE TABLE"))
+    }
+
     fn exec_alter(
         &mut self,
         name: &str,
@@ -2658,6 +3888,9 @@ impl Session {
         txn: TxnId,
         catalog: &Catalog,
     ) -> Result<QueryResult> {
+        if self.temp_table(name).is_some() {
+            return self.exec_alter_temp(name, action, txn, catalog);
+        }
         let table = catalog.table(name).ok_or_else(|| {
             VaziError::new(
                 ErrorCode::UndefinedTable,
@@ -2694,11 +3927,16 @@ impl Session {
                         "adding a unique column with a constant default to a multi-row table would duplicate keys",
                     ));
                 }
-                let def = self
-                    .db
-                    .mutate_catalog_msg(&format!("add column {name}.{}", new_col.name), |cat| {
-                        cat.add_column(name, new_col.clone())
-                    })?;
+                let identity_spec = spec.clone();
+                let table_id = table.id;
+                let def = self.db.mutate_catalog_msg(
+                    &format!("add column {name}.{}", new_col.name),
+                    |cat| {
+                        let def = cat.add_column(name, new_col.clone())?;
+                        apply_identity_options(cat, table_id, &[identity_spec])?;
+                        Ok(def)
+                    },
+                )?;
                 // Backfill default/identity/generated into existing rows
                 // (participates in txn).
                 if def.default.is_some()
@@ -2708,7 +3946,7 @@ impl Session {
                 {
                     for (row_id, mut rec) in existing {
                         if def.generated_expr.is_none() {
-                            let v = default_value_db(&self.db, name, &def)?;
+                            let v = default_value_db(&self.db, table, &def)?;
                             rec.fields.insert(def.field_id, value::coerce(v, &def)?);
                         }
                         self.compute_generated(table, &mut rec, &[])?;
@@ -2806,7 +4044,412 @@ impl Session {
                     "ALTER TABLE (identity kept; transform_required flagged in new schema revision, stored values not rewritten)",
                 ))
             }
+            action @ (AlterAction::AddConstraint(_)
+            | AlterAction::DropConstraint { .. }
+            | AlterAction::SetNotNull { .. }
+            | AlterAction::DropNotNull { .. }
+            | AlterAction::SetDefault { .. }
+            | AlterAction::DropDefault { .. }) => {
+                self.validate_alter_data(table, &action, txn, catalog)?;
+                let action_clone = action.clone();
+                let table_name = name.to_string();
+                self.db
+                    .mutate_catalog_msg(&format!("alter table {name}"), |cat| {
+                        apply_alter_constraint(cat, &table_name, &action_clone)
+                    })?;
+                Ok(QueryResult::message("ALTER TABLE"))
+            }
         }
+    }
+
+    /// Validate existing data before ADD CONSTRAINT / SET NOT NULL.
+    fn validate_alter_data(
+        &mut self,
+        table: &TableDef,
+        action: &AlterAction,
+        txn: TxnId,
+        catalog: &Catalog,
+    ) -> Result<()> {
+        let rows = self.db.engine.scan(txn, table.id)?;
+        match action {
+            AlterAction::SetNotNull { name: col } => {
+                let column = table.column(col).ok_or_else(|| {
+                    VaziError::new(
+                        ErrorCode::UndefinedColumn,
+                        format!("column {col} does not exist on {}", table.name),
+                    )
+                })?;
+                if rows
+                    .iter()
+                    .any(|(_, rec)| matches!(rec.get(column.field_id), None | Some(Value::Null)))
+                {
+                    return Err(VaziError::new(
+                        ErrorCode::ConstraintViolation,
+                        format!(
+                            "column {col} of relation {} contains null values",
+                            table.name
+                        ),
+                    ));
+                }
+            }
+            AlterAction::DropNotNull { name: col } => {
+                let column = table.column(col).ok_or_else(|| {
+                    VaziError::new(
+                        ErrorCode::UndefinedColumn,
+                        format!("column {col} does not exist on {}", table.name),
+                    )
+                })?;
+                if column.primary_key {
+                    return Err(VaziError::new(
+                        ErrorCode::ConstraintViolation,
+                        format!("column {col} is a primary key and cannot be nullable"),
+                    ));
+                }
+            }
+            AlterAction::SetDefault { name: col, .. } | AlterAction::DropDefault { name: col } => {
+                if table.column(col).is_none() {
+                    return Err(VaziError::new(
+                        ErrorCode::UndefinedColumn,
+                        format!("column {col} does not exist on {}", table.name),
+                    ));
+                }
+            }
+            AlterAction::AddConstraint(constraint) => match constraint {
+                parser::TableConstraint::Check { name: cname, expr } => {
+                    let mut refs = Vec::new();
+                    expr.column_refs(&mut refs);
+                    for (_, col) in refs {
+                        if table.column(&col).is_none() {
+                            return Err(VaziError::new(
+                                ErrorCode::UndefinedColumn,
+                                format!("column {col} does not exist on {}", table.name),
+                            ));
+                        }
+                    }
+                    for (_, rec) in &rows {
+                        let ctx = query::row_ctx(table, rec);
+                        let v = eval_resolved(
+                            &self.db,
+                            txn,
+                            catalog,
+                            expr,
+                            Some(&ctx),
+                            None,
+                            &[],
+                            self.pinned_revision,
+                            &Sources::new(),
+                        )?;
+                        if query::truthy(&v)? == Some(false) {
+                            return Err(VaziError::new(
+                                ErrorCode::ConstraintViolation,
+                                format!(
+                                    "check constraint {} is violated by existing data in {}",
+                                    cname.as_deref().unwrap_or("(unnamed)"),
+                                    table.name
+                                ),
+                            ));
+                        }
+                    }
+                }
+                parser::TableConstraint::PrimaryKey(cols)
+                | parser::TableConstraint::Unique(cols) => {
+                    let is_pk = matches!(constraint, parser::TableConstraint::PrimaryKey(_));
+                    if is_pk && table.pk_column().is_some() {
+                        return Err(VaziError::invalid(format!(
+                            "table {} already has a primary key",
+                            table.name
+                        )));
+                    }
+                    let mut field_ids = Vec::new();
+                    for col in cols {
+                        let column = table.column(col).ok_or_else(|| {
+                            VaziError::new(
+                                ErrorCode::UndefinedColumn,
+                                format!("column {col} does not exist on {}", table.name),
+                            )
+                        })?;
+                        field_ids.push(column.field_id);
+                    }
+                    let mut seen = std::collections::HashSet::new();
+                    for (_, rec) in &rows {
+                        let values: Vec<Value> = field_ids
+                            .iter()
+                            .map(|fid| rec.get(*fid).cloned().unwrap_or(Value::Null))
+                            .collect();
+                        if values.contains(&Value::Null) {
+                            if is_pk {
+                                return Err(VaziError::new(
+                                    ErrorCode::ConstraintViolation,
+                                    format!(
+                                        "primary key columns of {} contain null values",
+                                        table.name
+                                    ),
+                                ));
+                            }
+                            continue;
+                        }
+                        let mut key = Vec::new();
+                        for v in &values {
+                            let c = vazi_txn::canonical_key(v);
+                            key.extend_from_slice(&(c.len() as u32).to_le_bytes());
+                            key.extend_from_slice(&c);
+                        }
+                        if !seen.insert(key) {
+                            return Err(VaziError::new(
+                                ErrorCode::DuplicateKey,
+                                format!(
+                                    "could not create {} on {}: duplicate key ({})",
+                                    if is_pk {
+                                        "primary key"
+                                    } else {
+                                        "unique constraint"
+                                    },
+                                    table.name,
+                                    values
+                                        .iter()
+                                        .map(format_value)
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ),
+                            ));
+                        }
+                    }
+                }
+                parser::TableConstraint::ForeignKey {
+                    name: fk_name,
+                    columns: fk_cols,
+                    ref_table,
+                    ref_columns,
+                    ..
+                } => {
+                    // Structural validation (ref key etc.) happens in
+                    // add_foreign_key; here validate existing rows.
+                    let ref_def = catalog.table(ref_table).cloned().ok_or_else(|| {
+                        VaziError::new(
+                            ErrorCode::UndefinedTable,
+                            format!("referenced table {ref_table} does not exist"),
+                        )
+                    })?;
+                    let ref_cols: Vec<String> = if ref_columns.is_empty() {
+                        ref_def
+                            .pk_columns()
+                            .iter()
+                            .map(|c| c.name.clone())
+                            .collect()
+                    } else {
+                        ref_columns.clone()
+                    };
+                    let mut child_ids = Vec::new();
+                    for col in fk_cols {
+                        child_ids.push(
+                            table
+                                .column(col)
+                                .ok_or_else(|| {
+                                    VaziError::new(
+                                        ErrorCode::UndefinedColumn,
+                                        format!("column {col} does not exist on {}", table.name),
+                                    )
+                                })?
+                                .field_id,
+                        );
+                    }
+                    let mut ref_ids = Vec::new();
+                    for col in &ref_cols {
+                        ref_ids.push(
+                            ref_def
+                                .column(col)
+                                .ok_or_else(|| {
+                                    VaziError::new(
+                                        ErrorCode::UndefinedColumn,
+                                        format!("column {col} does not exist on {ref_table}"),
+                                    )
+                                })?
+                                .field_id,
+                        );
+                    }
+                    let parents = self.db.engine.scan(txn, ref_def.id)?;
+                    for (_, rec) in &rows {
+                        let values: Vec<Value> = child_ids
+                            .iter()
+                            .map(|fid| rec.get(*fid).cloned().unwrap_or(Value::Null))
+                            .collect();
+                        if values.contains(&Value::Null) {
+                            continue;
+                        }
+                        let found = parents.iter().any(|(_, parent)| {
+                            ref_ids.iter().zip(values.iter()).all(|(fid, v)| {
+                                parent
+                                    .get(*fid)
+                                    .map(|pv| vazi_txn::values_equal(pv, v))
+                                    .unwrap_or(false)
+                            })
+                        });
+                        if !found {
+                            return Err(VaziError::new(
+                                ErrorCode::ConstraintViolation,
+                                format!(
+                                    "foreign key constraint {} is violated by existing data in {}: key ({}) is not present in {}",
+                                    fk_name.as_deref().unwrap_or("(unnamed)"),
+                                    table.name,
+                                    values
+                                        .iter()
+                                        .map(format_value)
+                                        .collect::<Vec<_>>()
+                                        .join(", "),
+                                    ref_table
+                                ),
+                            ));
+                        }
+                    }
+                }
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// ALTER TABLE on a TEMP table: mutate an overlay clone, extract
+    /// the temp definition back into session state.
+    fn exec_alter_temp(
+        &mut self,
+        name: &str,
+        action: AlterAction,
+        txn: TxnId,
+        catalog: &Catalog,
+    ) -> Result<QueryResult> {
+        let pos = self
+            .temp_tables
+            .iter()
+            .position(|t| t.table.name.eq_ignore_ascii_case(name))
+            .unwrap();
+        let table = self.temp_tables[pos].table.clone();
+        let old_index_ids: Vec<u64> = self.temp_tables[pos].indexes.iter().map(|i| i.id).collect();
+        let mut overlay = catalog.clone();
+        let mut backfill: Option<ColumnDef> = None;
+        match &action {
+            AlterAction::AddColumn(spec) => {
+                let new_col = column_spec_to_new(spec)?;
+                let existing = self.db.engine.scan(txn, table.id)?;
+                if !new_col.nullable
+                    && new_col.default.is_none()
+                    && new_col.default_expr.is_none()
+                    && !existing.is_empty()
+                {
+                    return Err(VaziError::new(
+                        ErrorCode::ConstraintViolation,
+                        format!(
+                            "column {} of relation {name} contains null values",
+                            new_col.name
+                        ),
+                    ));
+                }
+                let def = overlay.add_column(name, new_col)?;
+                apply_identity_options(&mut overlay, table.id, std::slice::from_ref(spec))?;
+                backfill = Some(def);
+            }
+            AlterAction::RenameColumn { old, new } => {
+                overlay.rename_column(name, old, new)?;
+            }
+            AlterAction::DropColumn { name: col } => {
+                overlay.drop_column(name, col)?;
+            }
+            AlterAction::RenameTable { new } => {
+                if self.temp_table(new).is_some() {
+                    return Err(VaziError::invalid(format!("table {new} already exists")));
+                }
+                // Overlay rename would collide with a shadowed
+                // permanent table; rename the temp def directly.
+                let t = overlay
+                    .tables
+                    .iter_mut()
+                    .find(|t| t.id == table.id)
+                    .unwrap();
+                t.name = new.clone();
+            }
+            AlterAction::ChangeColumnType { name: col, ty } => {
+                overlay.change_column_type(name, col, ty.clone())?;
+            }
+            action @ (AlterAction::AddConstraint(_)
+            | AlterAction::DropConstraint { .. }
+            | AlterAction::SetNotNull { .. }
+            | AlterAction::DropNotNull { .. }
+            | AlterAction::SetDefault { .. }
+            | AlterAction::DropDefault { .. }) => {
+                self.validate_alter_data(&table, action, txn, catalog)?;
+                apply_alter_constraint(&mut overlay, name, action)?;
+            }
+        }
+        let new_table = overlay
+            .tables
+            .iter()
+            .find(|t| t.id == table.id)
+            .cloned()
+            .unwrap();
+        let new_indexes: Vec<vazi_catalog::IndexDef> = overlay
+            .indexes
+            .iter()
+            .filter(|i| i.table_id == table.id)
+            .cloned()
+            .collect();
+        {
+            let mut meta = self.db.meta.lock().unwrap();
+            meta.catalog.next_table_id = meta.catalog.next_table_id.max(overlay.next_table_id);
+            meta.catalog.next_field_id = meta.catalog.next_field_id.max(overlay.next_field_id);
+            meta.catalog.next_index_id = meta.catalog.next_index_id.max(overlay.next_index_id);
+            meta.catalog.next_canonical_id = meta
+                .catalog
+                .next_canonical_id
+                .max(overlay.next_canonical_id);
+            for mut seq in overlay
+                .sequences
+                .iter()
+                .filter(|s| s.owned_by.map(|(t, _)| t == table.id).unwrap_or(false))
+                .cloned()
+            {
+                if !seq.name.starts_with("__temp") {
+                    seq.name = format!("__temp{}_{}", table.id, seq.name);
+                }
+                meta.catalog.sequences.retain(|s| s.name != seq.name);
+                meta.catalog.sequences.push(seq);
+            }
+            self.db.persist_meta(&meta)?;
+        }
+        for id in &old_index_ids {
+            if !new_indexes.iter().any(|i| i.id == *id) {
+                self.db.engine.unregister_index(*id);
+            }
+        }
+        for idx in &new_indexes {
+            if idx.predicate_sql.is_none() && idx.expression_sql.is_none() {
+                self.db.engine.register_index(EngineIndex {
+                    id: idx.id,
+                    name: idx.name.clone(),
+                    table_id: idx.table_id,
+                    fields: idx.field_ids.clone(),
+                    unique: idx.unique,
+                });
+            }
+        }
+        self.temp_tables[pos].table = new_table.clone();
+        self.temp_tables[pos].indexes = new_indexes;
+        if let Some(def) = backfill {
+            if def.default.is_some()
+                || def.default_expr.is_some()
+                || def.identity
+                || def.generated_expr.is_some()
+            {
+                let existing = self.db.engine.scan(txn, table.id)?;
+                for (row_id, mut rec) in existing {
+                    if def.generated_expr.is_none() {
+                        let v = default_value_db(&self.db, &new_table, &def)?;
+                        rec.fields.insert(def.field_id, value::coerce(v, &def)?);
+                    }
+                    self.compute_generated(&new_table, &mut rec, &[])?;
+                    self.db.engine.update(txn, table.id, row_id, rec)?;
+                }
+            }
+        }
+        Ok(QueryResult::message("ALTER TABLE"))
     }
 
     /// Phase 6 write projection: session-revision row -> canonical stored
@@ -3045,11 +4688,32 @@ impl Session {
                     }
                     vazi_catalog::FkAction::Cascade => {
                         for (row_id, child_rec) in referencing {
+                            self.db
+                                .check_row_write_lock(txn, child.id, row_id, &child.name)?;
                             match &new_key {
                                 None => {
                                     // Recurse: deleting the child may itself
                                     // be referenced by grandchildren.
                                     let child_clone = child.clone();
+                                    if !self.fire_triggers(
+                                        &child_clone,
+                                        parser::TriggerTiming::Before,
+                                        parser::TriggerEvent::Delete,
+                                        Some(&child_rec),
+                                        None,
+                                        None,
+                                        txn,
+                                        catalog,
+                                        params,
+                                    )? {
+                                        return Err(VaziError::new(
+                                            ErrorCode::ConstraintViolation,
+                                            format!(
+                                                "BEFORE DELETE trigger RETURN NULL cannot skip foreign key cascade {} on {}",
+                                                fk.name, child.name
+                                            ),
+                                        ));
+                                    }
                                     self.enforce_fk_parent(
                                         &child_clone,
                                         &child_rec,
@@ -3066,6 +4730,17 @@ impl Session {
                                         row_id,
                                         &child_rec,
                                     );
+                                    self.fire_triggers(
+                                        &child_clone,
+                                        parser::TriggerTiming::After,
+                                        parser::TriggerEvent::Delete,
+                                        Some(&child_rec),
+                                        None,
+                                        None,
+                                        txn,
+                                        catalog,
+                                        params,
+                                    )?;
                                 }
                                 Some(new_key) => {
                                     let mut updated = child_rec.clone();
@@ -3073,6 +4748,32 @@ impl Session {
                                         updated.fields.insert(*fid, v.clone());
                                     }
                                     let child_clone = child.clone();
+                                    let fk_cols: Vec<String> = fk
+                                        .columns
+                                        .iter()
+                                        .filter_map(|fid| {
+                                            child.column_by_field(*fid).map(|c| c.name.clone())
+                                        })
+                                        .collect();
+                                    if !self.fire_triggers(
+                                        &child_clone,
+                                        parser::TriggerTiming::Before,
+                                        parser::TriggerEvent::Update,
+                                        Some(&child_rec),
+                                        Some(&mut updated),
+                                        Some(&fk_cols),
+                                        txn,
+                                        catalog,
+                                        params,
+                                    )? {
+                                        return Err(VaziError::new(
+                                            ErrorCode::ConstraintViolation,
+                                            format!(
+                                                "BEFORE UPDATE trigger RETURN NULL cannot skip foreign key cascade {} on {}",
+                                                fk.name, child.name
+                                            ),
+                                        ));
+                                    }
                                     self.enforce_fk_parent(
                                         &child_clone,
                                         &child_rec,
@@ -3094,13 +4795,34 @@ impl Session {
                                         row_id,
                                         &updated,
                                     );
+                                    self.fire_triggers(
+                                        &child_clone,
+                                        parser::TriggerTiming::After,
+                                        parser::TriggerEvent::Update,
+                                        Some(&child_rec),
+                                        Some(&mut updated.clone()),
+                                        Some(&fk_cols),
+                                        txn,
+                                        catalog,
+                                        params,
+                                    )?;
                                 }
                             }
                         }
                     }
-                    vazi_catalog::FkAction::SetNull => {
+                    vazi_catalog::FkAction::SetNull | vazi_catalog::FkAction::SetDefault => {
+                        // Compute the replacement tuple once.
+                        let mut replacement: Vec<Value> = Vec::new();
                         for fid in &fk.columns {
-                            if let Some(col) = child.columns.iter().find(|c| c.field_id == *fid) {
+                            let col = child
+                                .columns
+                                .iter()
+                                .find(|c| c.field_id == *fid)
+                                .cloned()
+                                .ok_or_else(|| {
+                                    VaziError::internal("fk column missing from child table")
+                                })?;
+                            if action == vazi_catalog::FkAction::SetNull {
                                 if !col.nullable {
                                     return Err(VaziError::new(
                                         ErrorCode::ConstraintViolation,
@@ -3110,17 +4832,140 @@ impl Session {
                                         ),
                                     ));
                                 }
+                                replacement.push(Value::Null);
+                            } else {
+                                // SET DEFAULT: column default (dynamic
+                                // defaults evaluate, like Postgres);
+                                // no default means NULL when nullable,
+                                // an error when NOT NULL.
+                                let has_default = col.default.is_some()
+                                    || col.default_expr.is_some()
+                                    || col.identity;
+                                if !has_default && !col.nullable {
+                                    return Err(VaziError::new(
+                                        ErrorCode::ConstraintViolation,
+                                        format!(
+                                            "cannot SET DEFAULT on column {} of {} for foreign key {}: column is NOT NULL and has no default",
+                                            col.name, child.name, fk.name
+                                        ),
+                                    ));
+                                }
+                                let v = default_value_db(&self.db, child, &col)?;
+                                replacement.push(value::coerce(v, &col)?);
                             }
                         }
-                        for (row_id, child_rec) in referencing {
-                            let mut updated = child_rec.clone();
-                            for fid in &fk.columns {
-                                updated.fields.insert(*fid, Value::Null);
+                        // Validate the default tuple against the
+                        // referenced table's final state: the parent
+                        // being deleted does not count; the parent's
+                        // new key on UPDATE does.
+                        if action == vazi_catalog::FkAction::SetDefault
+                            && replacement.iter().all(|v| *v != Value::Null)
+                        {
+                            let parents = self.db.engine.scan(txn, table.id)?;
+                            let matches_tuple = |rec: &Record, tuple: &[Value]| {
+                                fk.ref_columns.iter().zip(tuple.iter()).all(|(fid, v)| {
+                                    rec.get(*fid)
+                                        .map(|pv| vazi_txn::values_equal(pv, v))
+                                        .unwrap_or(false)
+                                })
+                            };
+                            let exists = parents.iter().any(|(_, rec)| {
+                                matches_tuple(rec, &replacement)
+                                    && !(new_key.is_none()
+                                        && replacement
+                                            .iter()
+                                            .zip(old_key.iter())
+                                            .all(|(a, b)| vazi_txn::values_equal(a, b)))
+                            }) || new_key
+                                .as_ref()
+                                .map(|nk| {
+                                    nk.iter()
+                                        .zip(replacement.iter())
+                                        .all(|(a, b)| vazi_txn::values_equal(a, b))
+                                })
+                                .unwrap_or(false);
+                            if !exists {
+                                return Err(VaziError::new(
+                                    ErrorCode::ConstraintViolation,
+                                    format!(
+                                        "SET DEFAULT for foreign key {} on {} would reference key ({}) which is not present in table {}",
+                                        fk.name,
+                                        child.name,
+                                        replacement
+                                            .iter()
+                                            .map(format_value)
+                                            .collect::<Vec<_>>()
+                                            .join(", "),
+                                        table.name
+                                    ),
+                                ));
                             }
+                        }
+                        let fk_cols: Vec<String> = fk
+                            .columns
+                            .iter()
+                            .filter_map(|fid| child.column_by_field(*fid).map(|c| c.name.clone()))
+                            .collect();
+                        for (row_id, child_rec) in referencing {
+                            self.db
+                                .check_row_write_lock(txn, child.id, row_id, &child.name)?;
+                            let mut updated = child_rec.clone();
+                            for (fid, v) in fk.columns.iter().zip(replacement.iter()) {
+                                updated.fields.insert(*fid, v.clone());
+                            }
+                            if !self.fire_triggers(
+                                child,
+                                parser::TriggerTiming::Before,
+                                parser::TriggerEvent::Update,
+                                Some(&child_rec),
+                                Some(&mut updated),
+                                Some(&fk_cols),
+                                txn,
+                                catalog,
+                                params,
+                            )? {
+                                return Err(VaziError::new(
+                                    ErrorCode::ConstraintViolation,
+                                    format!(
+                                        "BEFORE UPDATE trigger RETURN NULL cannot skip foreign key action {} on {}",
+                                        fk.name, child.name
+                                    ),
+                                ));
+                            }
+                            self.enforce_checks(child, &updated, txn, catalog, params)?;
+                            self.check_special_unique(
+                                child,
+                                catalog,
+                                &updated,
+                                Some(row_id),
+                                txn,
+                                params,
+                            )?;
+                            let child_clone = child.clone();
+                            self.enforce_fk_parent(
+                                &child_clone,
+                                &child_rec,
+                                Some(&updated),
+                                txn,
+                                catalog,
+                                params,
+                                depth + 1,
+                            )?;
                             self.db
                                 .engine
                                 .update(txn, child.id, row_id, updated.clone())?;
                             self.capture_change(child, ChangeOp::Update, row_id, &updated);
+                            self.fire_triggers(
+                                child,
+                                parser::TriggerTiming::After,
+                                parser::TriggerEvent::Update,
+                                Some(&child_rec),
+                                Some(&mut updated.clone()),
+                                Some(&fk_cols),
+                                txn,
+                                catalog,
+                                params,
+                            )?;
                         }
                     }
                 }
@@ -3204,31 +5049,59 @@ impl Session {
     fn exec_create_trigger(
         &mut self,
         name: &str,
+        replace: bool,
         timing: parser::TriggerTiming,
         event: parser::TriggerEvent,
+        update_columns: &[String],
+        for_each_statement: bool,
         table_name: &str,
         when: Option<Expr>,
         body: &[Statement],
         catalog: &Catalog,
     ) -> Result<QueryResult> {
         use parser::{TriggerEvent, TriggerTiming};
+        if self.temp_table(table_name).is_some() {
+            return Err(VaziError::invalid(
+                "triggers on TEMP tables are not supported",
+            ));
+        }
         let table = catalog.table(table_name).ok_or_else(|| {
             VaziError::new(
                 ErrorCode::UndefinedTable,
                 format!("table {table_name} does not exist"),
             )
         })?;
-        if catalog.trigger(name).is_some() {
+        if catalog.trigger(name).is_some() && !replace {
             return Err(VaziError::new(
                 ErrorCode::ConstraintViolation,
                 format!("trigger {name} already exists"),
             ));
         }
+        if !update_columns.is_empty() {
+            if event != TriggerEvent::Update {
+                return Err(VaziError::invalid(
+                    "UPDATE OF column list is only valid for UPDATE triggers",
+                ));
+            }
+            for col in update_columns {
+                if table.column(col).is_none() {
+                    return Err(VaziError::new(
+                        ErrorCode::UndefinedColumn,
+                        format!("column {col} does not exist on {table_name}"),
+                    ));
+                }
+            }
+        }
+        if for_each_statement && when.is_some() {
+            return Err(VaziError::invalid(
+                "WHEN is not supported for FOR EACH STATEMENT triggers",
+            ));
+        }
         // NEW exists for INSERT/UPDATE, OLD for UPDATE/DELETE; SET NEW
         // only in BEFORE INSERT/UPDATE. Validated at creation so a bad
         // trigger fails loudly here, not on first fire.
-        let has_new = event != TriggerEvent::Delete;
-        let has_old = event != TriggerEvent::Insert;
+        let has_new = !for_each_statement && event != TriggerEvent::Delete;
+        let has_old = !for_each_statement && event != TriggerEvent::Insert;
         let check_refs = |expr: &Expr| -> Result<()> {
             let mut refs = Vec::new();
             expr.column_refs(&mut refs);
@@ -3272,7 +5145,29 @@ impl Session {
         }
         for stmt in body {
             match stmt {
+                Statement::TriggerReturn { null, new } => {
+                    if for_each_statement && !null {
+                        return Err(VaziError::invalid(
+                            "statement triggers may only RETURN NULL (ends the body); RETURN NEW/OLD is row-trigger syntax",
+                        ));
+                    }
+                    if !null && *new && !has_new {
+                        return Err(VaziError::invalid(
+                            "RETURN NEW is not available in a DELETE trigger",
+                        ));
+                    }
+                    if !null && !*new && !has_old {
+                        return Err(VaziError::invalid(
+                            "RETURN OLD is not available in an INSERT trigger",
+                        ));
+                    }
+                }
                 Statement::TriggerSetNew { column, expr } => {
+                    if for_each_statement {
+                        return Err(VaziError::invalid(
+                            "SET NEW requires a FOR EACH ROW trigger",
+                        ));
+                    }
                     if timing != TriggerTiming::Before || !has_new {
                         return Err(VaziError::invalid(
                             "SET NEW.col = .. requires a BEFORE INSERT or BEFORE UPDATE trigger",
@@ -3304,18 +5199,28 @@ impl Session {
                 .map(statement_to_sql)
                 .collect::<Vec<_>>()
                 .join(";\n"),
+            for_each_statement,
+            update_columns: update_columns.to_vec(),
         };
+        // Validation above ran against the current catalog, so a
+        // failed CREATE OR REPLACE leaves the old trigger intact; the
+        // swap itself is one catalog mutation.
         self.db
             .mutate_catalog_msg(&format!("create trigger {name}"), |cat| {
+                if replace {
+                    let _ = cat.drop_trigger(name);
+                }
                 cat.create_trigger(def)
             })?;
         Ok(QueryResult::message("CREATE TRIGGER"))
     }
 
     /// Fire row triggers for one row image. BEFORE INSERT/UPDATE may
-    /// mutate `new` via SET NEW.col. Body statements run in the same
-    /// transaction (their writes roll back with it) and may themselves
-    /// fire triggers, up to a hard depth cap.
+    /// mutate `new` via SET NEW.col. Returns false when a BEFORE row
+    /// trigger executed RETURN NULL: the row operation is skipped
+    /// (Postgres semantics; later triggers for the row do not fire).
+    /// `set_columns` is the UPDATE SET list for UPDATE OF filtering
+    /// (None = not an update / all columns considered set).
     #[allow(clippy::too_many_arguments)]
     fn fire_triggers(
         &mut self,
@@ -3324,13 +5229,28 @@ impl Session {
         event: parser::TriggerEvent,
         old: Option<&Record>,
         new: Option<&mut Record>,
+        set_columns: Option<&[String]>,
         txn: TxnId,
         catalog: &Catalog,
         params: &[Value],
-    ) -> Result<()> {
-        let defs = catalog.triggers_for(table.id, timing.as_str(), event.as_str());
+    ) -> Result<bool> {
+        let defs: Vec<_> = catalog
+            .triggers_for(table.id, timing.as_str(), event.as_str())
+            .into_iter()
+            .filter(|d| !d.for_each_statement)
+            .filter(|d| {
+                d.update_columns.is_empty()
+                    || set_columns
+                        .map(|cols| {
+                            d.update_columns
+                                .iter()
+                                .any(|c| cols.iter().any(|s| s.eq_ignore_ascii_case(c)))
+                        })
+                        .unwrap_or(true)
+            })
+            .collect();
         if defs.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         const MAX_TRIGGER_DEPTH: usize = 16;
         if self.trigger_depth >= MAX_TRIGGER_DEPTH {
@@ -3341,9 +5261,52 @@ impl Session {
             )));
         }
         self.trigger_depth += 1;
-        let result = self.fire_triggers_inner(table, &defs, old, new, txn, catalog, params);
+        let result = self.fire_triggers_inner(table, &defs, old, new, txn, catalog, params, false);
         self.trigger_depth -= 1;
         result
+    }
+
+    /// Fire FOR EACH STATEMENT triggers once per statement (even when
+    /// zero rows are affected), Postgres semantics.
+    #[allow(clippy::too_many_arguments)]
+    fn fire_statement_triggers(
+        &mut self,
+        table: &TableDef,
+        timing: parser::TriggerTiming,
+        event: parser::TriggerEvent,
+        set_columns: Option<&[String]>,
+        txn: TxnId,
+        catalog: &Catalog,
+        params: &[Value],
+    ) -> Result<()> {
+        let defs: Vec<_> = catalog
+            .triggers_for(table.id, timing.as_str(), event.as_str())
+            .into_iter()
+            .filter(|d| d.for_each_statement)
+            .filter(|d| {
+                d.update_columns.is_empty()
+                    || set_columns
+                        .map(|cols| {
+                            d.update_columns
+                                .iter()
+                                .any(|c| cols.iter().any(|s| s.eq_ignore_ascii_case(c)))
+                        })
+                        .unwrap_or(true)
+            })
+            .collect();
+        if defs.is_empty() {
+            return Ok(());
+        }
+        const MAX_TRIGGER_DEPTH: usize = 16;
+        if self.trigger_depth >= MAX_TRIGGER_DEPTH {
+            return Err(VaziError::invalid(format!(
+                "trigger recursion depth exceeded ({MAX_TRIGGER_DEPTH})"
+            )));
+        }
+        self.trigger_depth += 1;
+        let result = self.fire_triggers_inner(table, &defs, None, None, txn, catalog, params, true);
+        self.trigger_depth -= 1;
+        result.map(|_| ())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3356,7 +5319,8 @@ impl Session {
         txn: TxnId,
         catalog: &Catalog,
         params: &[Value],
-    ) -> Result<()> {
+        statement_level: bool,
+    ) -> Result<bool> {
         for def in defs {
             if let Some(when_sql) = &def.when_sql {
                 let when = parser::parse_expr_only(when_sql)?;
@@ -3379,6 +5343,15 @@ impl Session {
             let body = parse_trigger_body(&def.body_sql)?;
             for stmt in body {
                 match stmt {
+                    Statement::TriggerReturn { null, .. } => {
+                        // RETURN ends this trigger's body. RETURN NULL
+                        // in a BEFORE row trigger skips the row
+                        // operation and stops later row triggers.
+                        if null && !statement_level && def.timing == "before" {
+                            return Ok(false);
+                        }
+                        break;
+                    }
                     Statement::TriggerSetNew { column, expr } => {
                         let ctx = trigger_ctx(table, old, new.as_deref());
                         let value = eval_resolved(
@@ -3423,7 +5396,7 @@ impl Session {
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Recompute GENERATED ALWAYS AS (...) STORED columns from the row.
@@ -3915,6 +5888,19 @@ impl Session {
                 .collect::<Result<Vec<_>>>()?,
             None => table.active_columns().into_iter().cloned().collect(),
         };
+        self.fire_statement_triggers(
+            table,
+            parser::TriggerTiming::Before,
+            parser::TriggerEvent::Insert,
+            None,
+            txn,
+            catalog,
+            params,
+        )?;
+        // Positions supplied as the DEFAULT placeholder: allowed even
+        // for GENERATED ALWAYS identity / generated columns (Postgres
+        // semantics), unlike explicit values.
+        let mut default_masks: Vec<Vec<bool>> = Vec::new();
         let value_rows: Vec<Vec<Value>> = if let Some(select) = select {
             let (result, _) = execute_select(
                 &self.db,
@@ -3929,26 +5915,37 @@ impl Session {
             let mut out = Vec::new();
             for row in &rows {
                 let mut values = Vec::new();
-                for expr in row {
-                    values.push(eval_resolved(
-                        &self.db,
-                        txn,
-                        catalog,
-                        expr,
-                        None,
-                        None,
-                        params,
-                        self.pinned_revision,
-                        &Sources::new(),
-                    )?);
+                let mut mask = Vec::new();
+                for (i, expr) in row.iter().enumerate() {
+                    mask.push(matches!(expr, Expr::Default));
+                    if matches!(expr, Expr::Default) {
+                        let col = target_columns
+                            .get(i)
+                            .ok_or_else(|| VaziError::invalid("DEFAULT without a target column"))?;
+                        values.push(default_value_db(&self.db, table, col)?);
+                    } else {
+                        values.push(eval_resolved(
+                            &self.db,
+                            txn,
+                            catalog,
+                            expr,
+                            None,
+                            None,
+                            params,
+                            self.pinned_revision,
+                            &Sources::new(),
+                        )?);
+                    }
                 }
                 out.push(values);
+                default_masks.push(mask);
             }
             out
         };
         let mut inserted = 0u64;
         let mut images: Vec<Record> = Vec::new();
-        for values in value_rows {
+        for (row_idx, values) in value_rows.into_iter().enumerate() {
+            let default_mask = default_masks.get(row_idx);
             if values.len() != target_columns.len() {
                 return Err(VaziError::invalid(format!(
                     "INSERT has {} expressions for {} target columns",
@@ -3957,18 +5954,26 @@ impl Session {
                 )));
             }
             let mut record = Record::new();
-            for (col, value) in target_columns.iter().zip(values) {
-                if col.generated_expr.is_some() {
+            for (pos, (col, value)) in target_columns.iter().zip(values).enumerate() {
+                let is_default = default_mask
+                    .and_then(|m| m.get(pos))
+                    .copied()
+                    .unwrap_or(false);
+                if col.generated_expr.is_some() && !is_default {
                     return Err(VaziError::invalid(format!(
                         "cannot insert into generated column {}",
                         col.name
                     )));
                 }
-                if col.identity && col.identity_always {
+                if col.identity && col.identity_always && !is_default {
                     return Err(VaziError::invalid(format!(
                         "cannot insert explicit value into GENERATED ALWAYS identity column {}",
                         col.name
                     )));
+                }
+                if col.generated_expr.is_some() {
+                    // DEFAULT placeholder: value computed below.
+                    continue;
                 }
                 record
                     .fields
@@ -3981,7 +5986,7 @@ impl Session {
                 if let std::collections::btree_map::Entry::Vacant(e) =
                     record.fields.entry(col.field_id)
                 {
-                    let v = default_value_db(&self.db, table_name, col)?;
+                    let v = default_value_db(&self.db, table, col)?;
                     e.insert(value::coerce(v, col)?);
                 }
             }
@@ -3990,16 +5995,20 @@ impl Session {
                 target_columns.iter().map(|c| c.field_id).collect();
             let mut record = self.project_write(table, record, &touched)?;
             // Phase C: BEFORE triggers may mutate NEW before constraints.
-            self.fire_triggers(
+            // RETURN NULL skips this row entirely.
+            if !self.fire_triggers(
                 table,
                 parser::TriggerTiming::Before,
                 parser::TriggerEvent::Insert,
                 None,
                 Some(&mut record),
+                None,
                 txn,
                 catalog,
                 params,
-            )?;
+            )? {
+                continue;
+            }
             self.enforce_checks(table, &record, txn, catalog, params)?;
             self.enforce_fk_child(table, &record, txn, catalog)?;
             if let Some(conflict) = &on_conflict {
@@ -4051,28 +6060,51 @@ impl Session {
                                         format!("column {name} does not exist on {table_name}"),
                                     )
                                 })?;
-                                if col.generated_expr.is_some()
-                                    || (col.identity && col.identity_always)
+                                if (col.generated_expr.is_some()
+                                    || (col.identity && col.identity_always))
+                                    && !matches!(expr, Expr::Default)
                                 {
                                     return Err(VaziError::invalid(format!(
                                         "cannot update generated/identity column {name}"
                                     )));
                                 }
-                                let v = eval_resolved(
-                                    &self.db,
-                                    txn,
-                                    catalog,
-                                    expr,
-                                    Some(&ctx),
-                                    None,
-                                    params,
-                                    self.pinned_revision,
-                                    &Sources::new(),
-                                )?;
+                                let v = if matches!(expr, Expr::Default) {
+                                    default_value_db(&self.db, table, col)?
+                                } else {
+                                    eval_resolved(
+                                        &self.db,
+                                        txn,
+                                        catalog,
+                                        expr,
+                                        Some(&ctx),
+                                        None,
+                                        params,
+                                        self.pinned_revision,
+                                        &Sources::new(),
+                                    )?
+                                };
                                 updated.fields.insert(col.field_id, value::coerce(v, col)?);
+                            }
+                            self.db
+                                .check_row_write_lock(txn, table.id, existing_id, table_name)?;
+                            let set_names: Vec<String> =
+                                sets.iter().map(|(n, _)| n.clone()).collect();
+                            if !self.fire_triggers(
+                                table,
+                                parser::TriggerTiming::Before,
+                                parser::TriggerEvent::Update,
+                                Some(&existing),
+                                Some(&mut updated),
+                                Some(&set_names),
+                                txn,
+                                catalog,
+                                params,
+                            )? {
+                                continue;
                             }
                             self.compute_generated(table, &mut updated, params)?;
                             self.enforce_checks(table, &updated, txn, catalog, params)?;
+                            self.enforce_fk_child(table, &updated, txn, catalog)?;
                             self.check_special_unique(
                                 table,
                                 catalog,
@@ -4086,6 +6118,17 @@ impl Session {
                                 .update(txn, table.id, existing_id, updated.clone())
                                 .map_err(|e| self.write_conflict_context(e, table))?;
                             self.capture_change(table, ChangeOp::Update, existing_id, &updated);
+                            self.fire_triggers(
+                                table,
+                                parser::TriggerTiming::After,
+                                parser::TriggerEvent::Update,
+                                Some(&existing),
+                                Some(&mut updated.clone()),
+                                Some(&set_names),
+                                txn,
+                                catalog,
+                                params,
+                            )?;
                             images.push(updated);
                             inserted += 1;
                             continue;
@@ -4106,6 +6149,17 @@ impl Session {
                 self.check_special_unique(&child, catalog, &child_record, None, txn, params)?;
                 let row_id = self.db.engine.insert(txn, child.id, child_record.clone())?;
                 self.capture_change(&child, ChangeOp::Insert, row_id, &child_record);
+                self.fire_triggers(
+                    table,
+                    parser::TriggerTiming::After,
+                    parser::TriggerEvent::Insert,
+                    None,
+                    Some(&mut record.clone()),
+                    None,
+                    txn,
+                    catalog,
+                    params,
+                )?;
                 images.push(record);
                 inserted += 1;
                 continue;
@@ -4119,6 +6173,7 @@ impl Session {
                 parser::TriggerEvent::Insert,
                 None,
                 Some(&mut record.clone()),
+                None,
                 txn,
                 catalog,
                 params,
@@ -4126,6 +6181,15 @@ impl Session {
             images.push(record);
             inserted += 1;
         }
+        self.fire_statement_triggers(
+            table,
+            parser::TriggerTiming::After,
+            parser::TriggerEvent::Insert,
+            None,
+            txn,
+            catalog,
+            params,
+        )?;
         match returning {
             Some(projections) => {
                 let (columns, rows) =
@@ -4144,9 +6208,11 @@ impl Session {
         }
     }
 
-    fn scan_for_write(
+    #[allow(clippy::too_many_arguments)]
+    fn scan_for_write_alias(
         &self,
         table: &TableDef,
+        alias: Option<&str>,
         where_: &Option<Expr>,
         txn: TxnId,
         catalog: &Catalog,
@@ -4161,15 +6227,19 @@ impl Session {
             projections: vec![parser::Projection::Star(None)],
             from: parser::TableRef {
                 name: table.name.clone(),
-                alias: table.name.clone(),
+                alias: alias.unwrap_or(&table.name).to_string(),
+                func_args: None,
+                column_aliases: Vec::new(),
             },
             joins: Vec::new(),
             where_: where_.clone(),
             group_by: Vec::new(),
+            grouping_sets: None,
             having: None,
             order_by: Vec::new(),
             limit: None,
             offset: None,
+            locking: None,
             as_of_revision: None,
             as_of_timestamp_micros: None,
         };
@@ -4200,16 +6270,160 @@ impl Session {
         Ok(out)
     }
 
+    /// Materialise UPDATE .. FROM / DELETE .. USING sources as row
+    /// contexts (alias-qualified). Cartesian combinations are built by
+    /// the caller; first match wins (documented).
+    fn materialize_join_sources(
+        &mut self,
+        refs: &[parser::TableRef],
+        txn: TxnId,
+        catalog: &Catalog,
+        params: &[Value],
+    ) -> Result<Vec<Vec<query::CtxRow>>> {
+        let mut out = Vec::new();
+        for r in refs {
+            let select = SelectStmt {
+                ctes: Vec::new(),
+                unions: Vec::new(),
+                distinct: false,
+                projections: vec![parser::Projection::Star(None)],
+                from: r.clone(),
+                joins: Vec::new(),
+                where_: None,
+                group_by: Vec::new(),
+                grouping_sets: None,
+                having: None,
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+                locking: None,
+                as_of_revision: None,
+                as_of_timestamp_micros: None,
+            };
+            let (result, _) = execute_select(
+                &self.db,
+                txn,
+                catalog,
+                &select,
+                params,
+                self.pinned_revision,
+            )?;
+            let rows = result
+                .rows
+                .into_iter()
+                .map(|row| query::CtxRow {
+                    cols: result
+                        .columns
+                        .iter()
+                        .zip(row)
+                        .map(|(name, value)| query::ColVal {
+                            qualifier: r.alias.clone(),
+                            name: name.clone(),
+                            value,
+                        })
+                        .collect(),
+                })
+                .collect();
+            out.push(rows);
+        }
+        Ok(out)
+    }
+
+    /// First combination of FROM/USING rows (cartesian, in order) whose
+    /// combined context with `target` satisfies `where_` (or the first
+    /// combination when there is no WHERE). None = no match.
+    #[allow(clippy::too_many_arguments)]
+    fn first_join_match(
+        &mut self,
+        target: &query::CtxRow,
+        sources: &[Vec<query::CtxRow>],
+        where_: &Option<Expr>,
+        txn: TxnId,
+        catalog: &Catalog,
+        params: &[Value],
+    ) -> Result<Option<query::CtxRow>> {
+        fn combos(
+            sources: &[Vec<query::CtxRow>],
+            idx: usize,
+            current: &mut Vec<query::ColVal>,
+            out: &mut Vec<Vec<query::ColVal>>,
+        ) -> Result<()> {
+            if idx == sources.len() {
+                out.push(current.clone());
+                if out.len() > 1_000_000 {
+                    return Err(VaziError::invalid(
+                        "UPDATE FROM / DELETE USING combination count too large",
+                    ));
+                }
+                return Ok(());
+            }
+            for row in &sources[idx] {
+                let mark = current.len();
+                current.extend(row.cols.clone());
+                combos(sources, idx + 1, current, out)?;
+                current.truncate(mark);
+            }
+            Ok(())
+        }
+        let mut all = Vec::new();
+        combos(sources, 0, &mut Vec::new(), &mut all)?;
+        for extra in all {
+            let mut combined = target.clone();
+            combined.cols.extend(extra);
+            match where_ {
+                None => return Ok(Some(combined)),
+                Some(w) => {
+                    let v = eval_resolved(
+                        &self.db,
+                        txn,
+                        catalog,
+                        w,
+                        Some(&combined),
+                        None,
+                        params,
+                        self.pinned_revision,
+                        &Sources::new(),
+                    )?;
+                    if query::truthy(&v)? == Some(true) {
+                        return Ok(Some(combined));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn exec_update(
         &mut self,
         table_name: &str,
+        alias: Option<String>,
         sets: Vec<(String, Expr)>,
+        from: Vec<parser::TableRef>,
         where_: Option<Expr>,
         returning: Option<Vec<parser::Projection>>,
         txn: TxnId,
         catalog: &Catalog,
         params: &[Value],
+    ) -> Result<QueryResult> {
+        self.exec_update_inner(
+            table_name, alias, sets, from, where_, returning, txn, catalog, params, true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_update_inner(
+        &mut self,
+        table_name: &str,
+        alias: Option<String>,
+        sets: Vec<(String, Expr)>,
+        from: Vec<parser::TableRef>,
+        where_: Option<Expr>,
+        returning: Option<Vec<parser::Projection>>,
+        txn: TxnId,
+        catalog: &Catalog,
+        params: &[Value],
+        statement_triggers: bool,
     ) -> Result<QueryResult> {
         let table = catalog.table(table_name).ok_or_else(|| {
             VaziError::new(
@@ -4217,7 +6431,24 @@ impl Session {
                 format!("table {table_name} does not exist"),
             )
         })?;
+        let set_names: Vec<String> = sets.iter().map(|(n, _)| n.clone()).collect();
+        if statement_triggers {
+            self.fire_statement_triggers(
+                table,
+                parser::TriggerTiming::Before,
+                parser::TriggerEvent::Update,
+                Some(&set_names),
+                txn,
+                catalog,
+                params,
+            )?;
+        }
         if catalog.is_partitioned(table.id) {
+            if !from.is_empty() {
+                return Err(VaziError::invalid(
+                    "UPDATE .. FROM on a partitioned table is not supported",
+                ));
+            }
             let mut total = 0u64;
             let mut all_rows = Vec::new();
             let mut columns = Vec::new();
@@ -4231,18 +6462,32 @@ impl Session {
                     .find(|t| t.id == part.child_table_id)
                     .unwrap()
                     .clone();
-                let r = self.exec_update(
+                let r = self.exec_update_inner(
                     &child.name,
+                    alias.clone(),
                     sets.clone(),
+                    Vec::new(),
                     where_.clone(),
                     returning.clone(),
                     txn,
                     catalog,
                     params,
+                    false,
                 )?;
                 total += r.rows_affected;
                 columns = r.columns;
                 all_rows.extend(r.rows);
+            }
+            if statement_triggers {
+                self.fire_statement_triggers(
+                    table,
+                    parser::TriggerTiming::After,
+                    parser::TriggerEvent::Update,
+                    Some(&set_names),
+                    txn,
+                    catalog,
+                    params,
+                )?;
             }
             return Ok(QueryResult {
                 columns,
@@ -4253,19 +6498,21 @@ impl Session {
         }
         let set_columns: Vec<ColumnDef> = sets
             .iter()
-            .map(|(name, _)| {
+            .map(|(name, expr)| {
                 let col = table.column(name).cloned().ok_or_else(|| {
                     VaziError::new(
                         ErrorCode::UndefinedColumn,
                         format!("column {name} does not exist on {table_name}"),
                     )
                 })?;
-                if col.generated_expr.is_some() {
+                // SET col = DEFAULT is allowed for generated/identity
+                // columns (regenerates the value), explicit values not.
+                if col.generated_expr.is_some() && !matches!(expr, Expr::Default) {
                     return Err(VaziError::invalid(format!(
                         "cannot update generated column {name}"
                     )));
                 }
-                if col.identity && col.identity_always {
+                if col.identity && col.identity_always && !matches!(expr, Expr::Default) {
                     return Err(VaziError::invalid(format!(
                         "cannot update GENERATED ALWAYS identity column {name}"
                     )));
@@ -4273,10 +6520,21 @@ impl Session {
                 Ok(col)
             })
             .collect::<Result<Vec<_>>>()?;
-        let rows = self.scan_for_write(table, &where_, txn, catalog, params)?;
+        let from_sources = if from.is_empty() {
+            Vec::new()
+        } else {
+            self.materialize_join_sources(&from, txn, catalog, params)?
+        };
+        // With FROM, WHERE may reference the joined tables, so the
+        // target scan is unfiltered and matching happens per row.
+        let rows = if from.is_empty() {
+            self.scan_for_write_alias(table, alias.as_deref(), &where_, txn, catalog, params)?
+        } else {
+            self.scan_for_write_alias(table, alias.as_deref(), &None, txn, catalog, params)?
+        };
         let plan = TablePlan {
             table: table.clone(),
-            alias: table.name.clone(),
+            alias: alias.clone().unwrap_or_else(|| table.name.clone()),
             index: None,
             pushed: Vec::new(),
             needed: table.active_columns().into_iter().cloned().collect(),
@@ -4287,19 +6545,40 @@ impl Session {
         let mut images: Vec<Record> = Vec::new();
         for (row_id, old_record) in rows {
             let mut record = old_record.clone();
-            let ctx = materialize(&plan, &record);
-            for (col, (_, expr)) in set_columns.iter().zip(&sets) {
-                let v = eval_resolved(
-                    &self.db,
+            let target_ctx = materialize(&plan, &record);
+            let ctx = if from.is_empty() {
+                target_ctx
+            } else {
+                match self.first_join_match(
+                    &target_ctx,
+                    &from_sources,
+                    &where_,
                     txn,
                     catalog,
-                    expr,
-                    Some(&ctx),
-                    None,
                     params,
-                    self.pinned_revision,
-                    &Sources::new(),
-                )?;
+                )? {
+                    Some(combined) => combined,
+                    None => continue,
+                }
+            };
+            self.db
+                .check_row_write_lock(txn, table.id, row_id, table_name)?;
+            for (col, (_, expr)) in set_columns.iter().zip(&sets) {
+                let v = if matches!(expr, Expr::Default) {
+                    default_value_db(&self.db, table, col)?
+                } else {
+                    eval_resolved(
+                        &self.db,
+                        txn,
+                        catalog,
+                        expr,
+                        Some(&ctx),
+                        None,
+                        params,
+                        self.pinned_revision,
+                        &Sources::new(),
+                    )?
+                };
                 record.fields.insert(col.field_id, value::coerce(v, col)?);
             }
             for col in table.active_columns() {
@@ -4312,16 +6591,19 @@ impl Session {
             let touched: HashSet<vazi_core::FieldId> =
                 set_columns.iter().map(|c| c.field_id).collect();
             let mut record = self.project_write(table, record, &touched)?;
-            self.fire_triggers(
+            if !self.fire_triggers(
                 table,
                 parser::TriggerTiming::Before,
                 parser::TriggerEvent::Update,
                 Some(&old_record),
                 Some(&mut record),
+                Some(&set_names),
                 txn,
                 catalog,
                 params,
-            )?;
+            )? {
+                continue;
+            }
             self.enforce_checks(table, &record, txn, catalog, params)?;
             self.enforce_fk_child(table, &record, txn, catalog)?;
             self.check_special_unique(table, catalog, &record, Some(row_id), txn, params)?;
@@ -4339,12 +6621,24 @@ impl Session {
                 parser::TriggerEvent::Update,
                 Some(&old_record),
                 Some(&mut record.clone()),
+                Some(&set_names),
                 txn,
                 catalog,
                 params,
             )?;
             images.push(record);
             updated += 1;
+        }
+        if statement_triggers {
+            self.fire_statement_triggers(
+                table,
+                parser::TriggerTiming::After,
+                parser::TriggerEvent::Update,
+                Some(&set_names),
+                txn,
+                catalog,
+                params,
+            )?;
         }
         match returning {
             Some(projections) => {
@@ -4361,14 +6655,35 @@ impl Session {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exec_delete(
         &mut self,
         table_name: &str,
+        alias: Option<String>,
+        using: Vec<parser::TableRef>,
         where_: Option<Expr>,
         returning: Option<Vec<parser::Projection>>,
         txn: TxnId,
         catalog: &Catalog,
         params: &[Value],
+    ) -> Result<QueryResult> {
+        self.exec_delete_inner(
+            table_name, alias, using, where_, returning, txn, catalog, params, true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_delete_inner(
+        &mut self,
+        table_name: &str,
+        alias: Option<String>,
+        using: Vec<parser::TableRef>,
+        where_: Option<Expr>,
+        returning: Option<Vec<parser::Projection>>,
+        txn: TxnId,
+        catalog: &Catalog,
+        params: &[Value],
+        statement_triggers: bool,
     ) -> Result<QueryResult> {
         let table = catalog.table(table_name).ok_or_else(|| {
             VaziError::new(
@@ -4376,7 +6691,23 @@ impl Session {
                 format!("table {table_name} does not exist"),
             )
         })?;
+        if statement_triggers {
+            self.fire_statement_triggers(
+                table,
+                parser::TriggerTiming::Before,
+                parser::TriggerEvent::Delete,
+                None,
+                txn,
+                catalog,
+                params,
+            )?;
+        }
         if catalog.is_partitioned(table.id) {
+            if !using.is_empty() {
+                return Err(VaziError::invalid(
+                    "DELETE .. USING on a partitioned table is not supported",
+                ));
+            }
             let mut total = 0u64;
             let mut all_rows = Vec::new();
             let mut columns = Vec::new();
@@ -4390,17 +6721,31 @@ impl Session {
                     .find(|t| t.id == part.child_table_id)
                     .unwrap()
                     .clone();
-                let r = self.exec_delete(
+                let r = self.exec_delete_inner(
                     &child.name,
+                    alias.clone(),
+                    Vec::new(),
                     where_.clone(),
                     returning.clone(),
                     txn,
                     catalog,
                     params,
+                    false,
                 )?;
                 total += r.rows_affected;
                 columns = r.columns;
                 all_rows.extend(r.rows);
+            }
+            if statement_triggers {
+                self.fire_statement_triggers(
+                    table,
+                    parser::TriggerTiming::After,
+                    parser::TriggerEvent::Delete,
+                    None,
+                    txn,
+                    catalog,
+                    params,
+                )?;
             }
             return Ok(QueryResult {
                 columns,
@@ -4421,7 +6766,25 @@ impl Session {
                 compat::check_write(&compat, table.id, &table.name, rev, &touched)?;
             }
         }
-        let rows = self.scan_for_write(table, &where_, txn, catalog, params)?;
+        let using_sources = if using.is_empty() {
+            Vec::new()
+        } else {
+            self.materialize_join_sources(&using, txn, catalog, params)?
+        };
+        let rows = if using.is_empty() {
+            self.scan_for_write_alias(table, alias.as_deref(), &where_, txn, catalog, params)?
+        } else {
+            self.scan_for_write_alias(table, alias.as_deref(), &None, txn, catalog, params)?
+        };
+        let plan = TablePlan {
+            table: table.clone(),
+            alias: alias.clone().unwrap_or_else(|| table.name.clone()),
+            index: None,
+            pushed: Vec::new(),
+            needed: table.active_columns().into_iter().cloned().collect(),
+            pruned: Vec::new(),
+            source: None,
+        };
         let mut deleted = 0u64;
         let mut images: Vec<Record> = Vec::new();
         for (row_id, record) in rows {
@@ -4436,16 +6799,30 @@ impl Session {
             if !still_there {
                 continue;
             }
-            self.fire_triggers(
+            if !using.is_empty() {
+                let target_ctx = materialize(&plan, &record);
+                if self
+                    .first_join_match(&target_ctx, &using_sources, &where_, txn, catalog, params)?
+                    .is_none()
+                {
+                    continue;
+                }
+            }
+            self.db
+                .check_row_write_lock(txn, table.id, row_id, table_name)?;
+            if !self.fire_triggers(
                 table,
                 parser::TriggerTiming::Before,
                 parser::TriggerEvent::Delete,
                 Some(&record),
                 None,
+                None,
                 txn,
                 catalog,
                 params,
-            )?;
+            )? {
+                continue;
+            }
             self.enforce_fk_parent(table, &record, None, txn, catalog, params, 0)?;
             self.db
                 .engine
@@ -4458,12 +6835,24 @@ impl Session {
                 parser::TriggerEvent::Delete,
                 Some(&record),
                 None,
+                None,
                 txn,
                 catalog,
                 params,
             )?;
             images.push(record);
             deleted += 1;
+        }
+        if statement_triggers {
+            self.fire_statement_triggers(
+                table,
+                parser::TriggerTiming::After,
+                parser::TriggerEvent::Delete,
+                None,
+                txn,
+                catalog,
+                params,
+            )?;
         }
         match returning {
             Some(projections) => {
@@ -4560,6 +6949,21 @@ fn parse_trigger_body(body_sql: &str) -> Result<Vec<Statement>> {
                 column: column.trim().to_string(),
                 expr: parser::parse_expr_only(expr_sql.trim())?,
             });
+        } else if lower == "return null" {
+            out.push(Statement::TriggerReturn {
+                null: true,
+                new: false,
+            });
+        } else if lower == "return new" {
+            out.push(Statement::TriggerReturn {
+                null: false,
+                new: true,
+            });
+        } else if lower == "return old" {
+            out.push(Statement::TriggerReturn {
+                null: false,
+                new: false,
+            });
         } else {
             out.extend(parse_all(trimmed)?);
         }
@@ -4585,6 +6989,8 @@ fn statement_to_sql(stmt: &Statement) -> String {
             let mut out = format!("INSERT INTO {table}{cols} ");
             if let Some(select) = select {
                 out.push_str(&select_to_sql(select));
+            } else if columns.as_ref().map(|c| c.is_empty()).unwrap_or(false) {
+                out.push_str("DEFAULT VALUES");
             } else {
                 out.push_str("VALUES ");
                 out.push_str(
@@ -4634,17 +7040,43 @@ fn statement_to_sql(stmt: &Statement) -> String {
         }
         Statement::Update {
             table,
+            alias,
             sets,
+            from,
             where_,
             returning,
         } => {
-            let mut out = format!(
-                "UPDATE {table} SET {}",
+            let mut out = format!("UPDATE {table}");
+            if let Some(alias) = alias {
+                out.push_str(&format!(" AS {alias}"));
+            }
+            out.push_str(&format!(
+                " SET {}",
                 sets.iter()
                     .map(|(col, expr)| format!("{col} = {}", expr_string(expr)))
                     .collect::<Vec<_>>()
                     .join(", ")
-            );
+            ));
+            if !from.is_empty() {
+                out.push_str(&format!(
+                    " FROM {}",
+                    from.iter()
+                        .map(|t| match &t.func_args {
+                            Some(args) => format!(
+                                "{}({}) AS {}",
+                                t.name,
+                                args.iter().map(expr_string).collect::<Vec<_>>().join(", "),
+                                t.alias
+                            ),
+                            None if t.alias != t.name => {
+                                format!("{} AS {}", t.name, t.alias)
+                            }
+                            None => t.name.clone(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
             if let Some(where_) = where_ {
                 out.push_str(&format!(" WHERE {}", expr_string(where_)));
             }
@@ -4655,10 +7087,36 @@ fn statement_to_sql(stmt: &Statement) -> String {
         }
         Statement::Delete {
             table,
+            alias,
+            using,
             where_,
             returning,
         } => {
             let mut out = format!("DELETE FROM {table}");
+            if let Some(alias) = alias {
+                out.push_str(&format!(" AS {alias}"));
+            }
+            if !using.is_empty() {
+                out.push_str(&format!(
+                    " USING {}",
+                    using
+                        .iter()
+                        .map(|t| match &t.func_args {
+                            Some(args) => format!(
+                                "{}({}) AS {}",
+                                t.name,
+                                args.iter().map(expr_string).collect::<Vec<_>>().join(", "),
+                                t.alias
+                            ),
+                            None if t.alias != t.name => {
+                                format!("{} AS {}", t.name, t.alias)
+                            }
+                            None => t.name.clone(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
             if let Some(where_) = where_ {
                 out.push_str(&format!(" WHERE {}", expr_string(where_)));
             }
@@ -4666,6 +7124,15 @@ fn statement_to_sql(stmt: &Statement) -> String {
                 out.push_str(&format!(" RETURNING {}", projections_to_sql(returning)));
             }
             out
+        }
+        Statement::TriggerReturn { null, new } => {
+            if *null {
+                "RETURN NULL".to_string()
+            } else if *new {
+                "RETURN NEW".to_string()
+            } else {
+                "RETURN OLD".to_string()
+            }
         }
         Statement::Select(select) => select_to_sql(select),
         Statement::TriggerSetNew { column, expr } => {
@@ -4694,29 +7161,78 @@ fn projections_to_sql(projections: &[parser::Projection]) -> String {
 fn statement_exprs(stmt: &Statement) -> Vec<&Expr> {
     let mut out = Vec::new();
     match stmt {
-        Statement::Insert { rows, select, .. } => {
+        Statement::Insert {
+            rows,
+            select,
+            returning,
+            on_conflict,
+            ..
+        } => {
             for row in rows {
                 out.extend(row.iter());
             }
             if let Some(select) = select {
                 select_exprs(select, &mut out);
             }
+            if let Some(parser::OnConflict::DoUpdate { sets, where_, .. }) = on_conflict {
+                out.extend(sets.iter().map(|(_, e)| e));
+                if let Some(w) = where_ {
+                    out.push(w);
+                }
+            }
+            if let Some(returning) = returning {
+                for proj in returning {
+                    if let parser::Projection::Expr(e, _) = proj {
+                        out.push(e);
+                    }
+                }
+            }
         }
         Statement::Update {
             sets,
-            where_: Some(w),
+            from,
+            where_,
+            returning,
             ..
         } => {
             out.extend(sets.iter().map(|(_, e)| e));
-            out.push(w);
-        }
-        Statement::Update { sets, .. } => {
-            out.extend(sets.iter().map(|(_, e)| e));
+            for t in from {
+                if let Some(args) = &t.func_args {
+                    out.extend(args.iter());
+                }
+            }
+            if let Some(w) = where_ {
+                out.push(w);
+            }
+            if let Some(returning) = returning {
+                for proj in returning {
+                    if let parser::Projection::Expr(e, _) = proj {
+                        out.push(e);
+                    }
+                }
+            }
         }
         Statement::Delete {
-            where_: Some(w), ..
+            using,
+            where_,
+            returning,
+            ..
         } => {
-            out.push(w);
+            for t in using {
+                if let Some(args) = &t.func_args {
+                    out.extend(args.iter());
+                }
+            }
+            if let Some(w) = where_ {
+                out.push(w);
+            }
+            if let Some(returning) = returning {
+                for proj in returning {
+                    if let parser::Projection::Expr(e, _) = proj {
+                        out.push(e);
+                    }
+                }
+            }
         }
         Statement::Select(select) => select_exprs(select, &mut out),
         _ => {}
@@ -4740,8 +7256,18 @@ fn select_exprs<'a>(select: &'a SelectStmt, out: &mut Vec<&'a Expr>) {
     if let Some(h) = &select.having {
         out.push(h);
     }
-    out.extend(select.order_by.iter().map(|(e, _)| e));
-    for (_, part) in &select.unions {
+    out.extend(select.order_by.iter().map(|(e, _, _)| e));
+    if let Some(sets) = &select.grouping_sets {
+        for set in sets {
+            out.extend(set.iter());
+        }
+    }
+    for t in std::iter::once(&select.from).chain(select.joins.iter().map(|j| &j.table)) {
+        if let Some(args) = &t.func_args {
+            out.extend(args.iter());
+        }
+    }
+    for (_, _, part) in &select.unions {
         select_exprs(part, out);
     }
     for cte in &select.ctes {
@@ -4806,10 +7332,12 @@ fn substitute_new_old_expr(
             expr,
             pattern,
             negated,
+            ilike,
         } => Expr::Like {
             expr: Box::new(substitute_new_old_expr(expr, table, old, new)),
             pattern: Box::new(substitute_new_old_expr(pattern, table, old, new)),
             negated: *negated,
+            ilike: *ilike,
         },
         Expr::Between {
             expr,
@@ -4822,14 +7350,98 @@ fn substitute_new_old_expr(
             hi: Box::new(substitute_new_old_expr(hi, table, old, new)),
             negated: *negated,
         },
-        Expr::Func { name, args, star } => Expr::Func {
+        Expr::Func {
+            name,
+            args,
+            star,
+            distinct,
+            filter,
+            agg_order,
+        } => Expr::Func {
             name: name.clone(),
             args: args
                 .iter()
                 .map(|e| substitute_new_old_expr(e, table, old, new))
                 .collect(),
             star: *star,
+            distinct: *distinct,
+            filter: filter
+                .as_ref()
+                .map(|f| Box::new(substitute_new_old_expr(f, table, old, new))),
+            agg_order: agg_order
+                .iter()
+                .map(|(e, asc, nf)| (substitute_new_old_expr(e, table, old, new), *asc, *nf))
+                .collect(),
         },
+        Expr::IsDistinct {
+            expr,
+            other,
+            negated,
+        } => Expr::IsDistinct {
+            expr: Box::new(substitute_new_old_expr(expr, table, old, new)),
+            other: Box::new(substitute_new_old_expr(other, table, old, new)),
+            negated: *negated,
+        },
+        Expr::IsBool {
+            expr,
+            kind,
+            negated,
+        } => Expr::IsBool {
+            expr: Box::new(substitute_new_old_expr(expr, table, old, new)),
+            kind: *kind,
+            negated: *negated,
+        },
+        Expr::AnyAll {
+            expr,
+            op,
+            array,
+            all,
+        } => Expr::AnyAll {
+            expr: Box::new(substitute_new_old_expr(expr, table, old, new)),
+            op: *op,
+            array: Box::new(substitute_new_old_expr(array, table, old, new)),
+            all: *all,
+        },
+        Expr::Subscript { expr, index } => Expr::Subscript {
+            expr: Box::new(substitute_new_old_expr(expr, table, old, new)),
+            index: Box::new(substitute_new_old_expr(index, table, old, new)),
+        },
+        Expr::Case {
+            operand,
+            whens,
+            else_,
+        } => Expr::Case {
+            operand: operand
+                .as_ref()
+                .map(|e| Box::new(substitute_new_old_expr(e, table, old, new))),
+            whens: whens
+                .iter()
+                .map(|(a, b)| {
+                    (
+                        substitute_new_old_expr(a, table, old, new),
+                        substitute_new_old_expr(b, table, old, new),
+                    )
+                })
+                .collect(),
+            else_: else_
+                .as_ref()
+                .map(|e| Box::new(substitute_new_old_expr(e, table, old, new))),
+        },
+        Expr::Subquery(select) => {
+            Expr::Subquery(Box::new(substitute_new_old_select(select, table, old, new)))
+        }
+        Expr::InSubquery {
+            expr,
+            select,
+            negated,
+        } => Expr::InSubquery {
+            expr: Box::new(substitute_new_old_expr(expr, table, old, new)),
+            select: Box::new(substitute_new_old_select(select, table, old, new)),
+            negated: *negated,
+        },
+        Expr::Exists(select) => {
+            Expr::Exists(Box::new(substitute_new_old_select(select, table, old, new)))
+        }
         Expr::JsonOp {
             expr,
             path,
@@ -4855,6 +7467,7 @@ fn substitute_new_old_expr(
             star,
             partition_by,
             order_by,
+            frame,
         } => Expr::Window {
             name: name.clone(),
             args: args
@@ -4868,11 +7481,26 @@ fn substitute_new_old_expr(
                 .collect(),
             order_by: order_by
                 .iter()
-                .map(|(e, asc)| (substitute_new_old_expr(e, table, old, new), *asc))
+                .map(|(e, asc, nf)| (substitute_new_old_expr(e, table, old, new), *asc, *nf))
                 .collect(),
+            frame: frame.as_ref().map(|frame| {
+                let bound = |b: &parser::FrameBound| match b {
+                    parser::FrameBound::Preceding(e) => parser::FrameBound::Preceding(Box::new(
+                        substitute_new_old_expr(e, table, old, new),
+                    )),
+                    parser::FrameBound::Following(e) => parser::FrameBound::Following(Box::new(
+                        substitute_new_old_expr(e, table, old, new),
+                    )),
+                    other => other.clone(),
+                };
+                parser::WindowFrame {
+                    kind: frame.kind,
+                    start: bound(&frame.start),
+                    end: bound(&frame.end),
+                    exclusion: frame.exclusion,
+                }
+            }),
         },
-        // Subqueries inside a trigger body keep NEW/OLD unresolved
-        // (documented limit); top-level body expressions are covered.
         other => other.clone(),
     }
 }
@@ -4884,9 +7512,19 @@ fn substitute_new_old_select(
     new: Option<&Record>,
 ) -> SelectStmt {
     let mut out = select.clone();
+    for cte in &mut out.ctes {
+        cte.select = substitute_new_old_select(&cte.select, table, old, new);
+    }
     for proj in &mut out.projections {
         if let parser::Projection::Expr(e, _) = proj {
             *e = substitute_new_old_expr(e, table, old, new);
+        }
+    }
+    for t in std::iter::once(&mut out.from).chain(out.joins.iter_mut().map(|j| &mut j.table)) {
+        if let Some(args) = &mut t.func_args {
+            for arg in args.iter_mut() {
+                *arg = substitute_new_old_expr(arg, table, old, new);
+            }
         }
     }
     for join in &mut out.joins {
@@ -4894,6 +7532,25 @@ fn substitute_new_old_select(
     }
     if let Some(w) = &mut out.where_ {
         *w = substitute_new_old_expr(w, table, old, new);
+    }
+    for g in &mut out.group_by {
+        *g = substitute_new_old_expr(g, table, old, new);
+    }
+    if let Some(sets) = &mut out.grouping_sets {
+        for set in sets.iter_mut() {
+            for g in set.iter_mut() {
+                *g = substitute_new_old_expr(g, table, old, new);
+            }
+        }
+    }
+    if let Some(h) = &mut out.having {
+        *h = substitute_new_old_expr(h, table, old, new);
+    }
+    for (e, _, _) in &mut out.order_by {
+        *e = substitute_new_old_expr(e, table, old, new);
+    }
+    for (_, _, part) in &mut out.unions {
+        *part = substitute_new_old_select(part, table, old, new);
     }
     out
 }
@@ -4945,28 +7602,420 @@ fn substitute_new_old_statement(
         },
         Statement::Update {
             table: t,
+            alias,
             sets,
+            from,
             where_,
             returning,
         } => Statement::Update {
             table: t,
+            alias,
             sets: sets
                 .into_iter()
                 .map(|(c, e)| (c, substitute_new_old_expr(&e, table, old, new)))
                 .collect(),
+            from: from
+                .into_iter()
+                .map(|mut t| {
+                    if let Some(args) = &mut t.func_args {
+                        for arg in args.iter_mut() {
+                            *arg = substitute_new_old_expr(arg, table, old, new);
+                        }
+                    }
+                    t
+                })
+                .collect(),
             where_: where_.map(|w| substitute_new_old_expr(&w, table, old, new)),
-            returning,
+            returning: returning.map(|projs| {
+                projs
+                    .into_iter()
+                    .map(|p| match p {
+                        parser::Projection::Expr(e, a) => parser::Projection::Expr(
+                            substitute_new_old_expr(&e, table, old, new),
+                            a,
+                        ),
+                        other => other,
+                    })
+                    .collect()
+            }),
         },
         Statement::Delete {
             table: t,
+            alias,
+            using,
             where_,
             returning,
         } => Statement::Delete {
             table: t,
+            alias,
+            using: using
+                .into_iter()
+                .map(|mut t| {
+                    if let Some(args) = &mut t.func_args {
+                        for arg in args.iter_mut() {
+                            *arg = substitute_new_old_expr(arg, table, old, new);
+                        }
+                    }
+                    t
+                })
+                .collect(),
             where_: where_.map(|w| substitute_new_old_expr(&w, table, old, new)),
-            returning,
+            returning: returning.map(|projs| {
+                projs
+                    .into_iter()
+                    .map(|p| match p {
+                        parser::Projection::Expr(e, a) => parser::Projection::Expr(
+                            substitute_new_old_expr(&e, table, old, new),
+                            a,
+                        ),
+                        other => other,
+                    })
+                    .collect()
+            }),
         },
         other => other,
+    }
+}
+
+/// Apply identity START WITH / INCREMENT BY to the owned sequence
+/// created with the table/column.
+fn apply_identity_options(cat: &mut Catalog, table_id: u64, columns: &[ColumnSpec]) -> Result<()> {
+    for spec in columns {
+        if !spec.identity {
+            continue;
+        }
+        let Some(seq) = cat.sequences.iter_mut().find(|s| {
+            s.owned_by.map(|(t, _)| t == table_id).unwrap_or(false)
+                && s.name.ends_with(&format!("_{}_seq", spec.name))
+        }) else {
+            continue;
+        };
+        if let Some(start) = spec.identity_start {
+            seq.start = start;
+            seq.current = start;
+            seq.called = false;
+        }
+        if let Some(inc) = spec.identity_increment {
+            seq.increment = inc;
+        }
+        if seq.increment < 0 {
+            seq.min_value = i64::MIN;
+            if spec.identity_start.is_none() {
+                seq.start = -1;
+                seq.current = -1;
+            }
+            seq.max_value = seq.start.max(-1);
+        } else {
+            seq.min_value = seq.start.min(1);
+            seq.max_value = i64::MAX;
+        }
+    }
+    Ok(())
+}
+
+/// CTAS column type inference from the first non-NULL value.
+/// OBJECT/LocalDate cannot be distinguished from JSON/DATE values, so
+/// they infer as JSON/DATE (documented).
+fn infer_sql_type(v: &Value) -> vazi_catalog::SqlType {
+    use vazi_catalog::SqlType;
+    match v {
+        Value::Bool(_) => SqlType::Bool,
+        Value::Int16(_) => SqlType::Int16,
+        Value::Int32(_) => SqlType::Int32,
+        Value::Int64(_) => SqlType::Int64,
+        Value::UInt64(_) => SqlType::UInt64,
+        Value::Float32(_) => SqlType::Float32,
+        Value::Float64(_) => SqlType::Float64,
+        Value::Decimal(d) => SqlType::Decimal {
+            precision: 38,
+            scale: d.scale,
+        },
+        Value::Text(_) | Value::Enum(_) => SqlType::Text,
+        Value::Binary(_) => SqlType::Binary,
+        Value::Uuid(_) => SqlType::Uuid,
+        Value::Json(_) => SqlType::Json,
+        Value::Date(_) => SqlType::Date,
+        Value::Time(_) => SqlType::Time,
+        Value::Timestamp(_) => SqlType::Timestamp,
+        Value::Timestamptz(_) => SqlType::Timestamptz,
+        Value::Interval(_) => SqlType::Interval,
+        Value::Money(m) => SqlType::Money {
+            currency: String::from_utf8_lossy(&m.currency).into_owned(),
+        },
+        Value::Percentage(_) => SqlType::Percentage,
+        Value::Email(_) => SqlType::Email,
+        Value::Phone(_) => SqlType::Phone,
+        Value::Geo(_) => SqlType::Geo,
+        Value::Length(q) => SqlType::Length(q.unit.clone()),
+        Value::Weight(q) => SqlType::Weight(q.unit.clone()),
+        Value::Temperature(q) => SqlType::Temperature(q.unit.clone()),
+        Value::Duration(q) => SqlType::Duration(q.unit.clone()),
+        Value::Array(items) => SqlType::Array(Box::new(
+            items
+                .iter()
+                .find(|i| **i != Value::Null)
+                .map(infer_sql_type)
+                .unwrap_or(SqlType::Text),
+        )),
+        Value::Null => SqlType::Text,
+    }
+}
+
+fn default_storage(
+    expr: &Expr,
+    col_name: &str,
+    ty: &vazi_catalog::SqlType,
+) -> Result<(Option<Value>, Option<String>)> {
+    let spec_like = ColumnSpec {
+        name: col_name.to_string(),
+        ty: ty.clone(),
+        nullable: true,
+        primary_key: false,
+        unique: false,
+        default: Some(expr.clone()),
+        references: None,
+        check: None,
+        generated: None,
+        identity: false,
+        identity_always: false,
+        identity_start: None,
+        identity_increment: None,
+    };
+    let new = column_spec_to_new(&spec_like)?;
+    Ok((new.default, new.default_expr))
+}
+
+/// Catalog-level application of ADD/DROP CONSTRAINT and column
+/// NOT NULL / DEFAULT changes. Data validation happens before this
+/// (validate_alter_data); structural errors surface here.
+fn apply_alter_constraint(cat: &mut Catalog, table_name: &str, action: &AlterAction) -> Result<()> {
+    match action {
+        AlterAction::AddConstraint(constraint) => match constraint {
+            parser::TableConstraint::PrimaryKey(cols) => {
+                let table = cat.table(table_name).cloned().ok_or_else(|| {
+                    VaziError::new(
+                        ErrorCode::UndefinedTable,
+                        format!("table {table_name} does not exist"),
+                    )
+                })?;
+                if table.pk_column().is_some() {
+                    return Err(VaziError::invalid(format!(
+                        "table {table_name} already has a primary key"
+                    )));
+                }
+                let idx_name = format!("pk_{table_name}");
+                cat.create_index_multi(&idx_name, table_name, cols, true)?;
+                let table = cat.table_mut(table_name).unwrap();
+                for col in table.columns.iter_mut() {
+                    if cols.iter().any(|c| c.eq_ignore_ascii_case(&col.name)) {
+                        col.primary_key = true;
+                        col.nullable = false;
+                    }
+                }
+                Ok(())
+            }
+            parser::TableConstraint::Unique(cols) => {
+                let idx_name = format!("uq_{table_name}_{}", cols.join("_"));
+                cat.create_index_multi(&idx_name, table_name, cols, true)?;
+                if cols.len() == 1 {
+                    let table = cat.table_mut(table_name).unwrap();
+                    for col in table.columns.iter_mut() {
+                        if col.name.eq_ignore_ascii_case(&cols[0]) {
+                            col.unique = true;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            parser::TableConstraint::ForeignKey {
+                name,
+                columns,
+                ref_table,
+                ref_columns,
+                on_delete,
+                on_update,
+            } => {
+                cat.add_foreign_key(
+                    table_name,
+                    name.clone(),
+                    columns,
+                    ref_table,
+                    ref_columns,
+                    *on_delete,
+                    *on_update,
+                )?;
+                Ok(())
+            }
+            parser::TableConstraint::Check { name, expr } => {
+                cat.add_check(table_name, name.clone(), expr_string(expr))?;
+                Ok(())
+            }
+        },
+        AlterAction::DropConstraint { name, if_exists } => {
+            let table = cat.table_mut(table_name).ok_or_else(|| {
+                VaziError::new(
+                    ErrorCode::UndefinedTable,
+                    format!("table {table_name} does not exist"),
+                )
+            })?;
+            if let Some(pos) = table
+                .checks
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(name))
+            {
+                table.checks.remove(pos);
+                return Ok(());
+            }
+            if let Some(pos) = table
+                .foreign_keys
+                .iter()
+                .position(|f| f.name.eq_ignore_ascii_case(name))
+            {
+                table.foreign_keys.remove(pos);
+                return Ok(());
+            }
+            // Primary-key / unique constraints are backed by indexes
+            // named pk_<table> / uq_<table>_<cols> (or a unique index
+            // name given directly).
+            let table_id = table.id;
+            if let Some(pos) = cat.indexes.iter().position(|i| {
+                i.table_id == table_id && i.unique && i.name.eq_ignore_ascii_case(name)
+            }) {
+                let idx = cat.indexes.remove(pos);
+                let table = cat.table_mut(table_name).unwrap();
+                for col in table.columns.iter_mut() {
+                    if idx.field_ids.contains(&col.field_id) {
+                        if idx.name.eq_ignore_ascii_case(&format!("pk_{table_name}")) {
+                            col.primary_key = false;
+                        }
+                        if idx.field_ids.len() == 1 {
+                            col.unique = false;
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            if name.eq_ignore_ascii_case(&format!("pk_{table_name}")) {
+                // Single-column PKs created with the table are backed by
+                // an index named pk_<table>_<col>; remove it as well as
+                // clearing the column flags.
+                let pk_fields: Vec<vazi_core::FieldId> = cat
+                    .table(table_name)
+                    .map(|t| t.pk_columns().iter().map(|c| c.field_id).collect())
+                    .unwrap_or_default();
+                if !pk_fields.is_empty() {
+                    cat.indexes.retain(|i| {
+                        !(i.table_id == table_id
+                            && i.unique
+                            && i.field_ids == pk_fields
+                            && i.name
+                                .to_ascii_lowercase()
+                                .starts_with(&format!("pk_{}", table_name.to_ascii_lowercase())))
+                    });
+                    let table = cat.table_mut(table_name).unwrap();
+                    for col in table.columns.iter_mut() {
+                        col.primary_key = false;
+                    }
+                    return Ok(());
+                }
+            }
+            if *if_exists {
+                return Ok(());
+            }
+            Err(VaziError::invalid(format!(
+                "constraint {name} does not exist on {table_name}"
+            )))
+        }
+        AlterAction::SetNotNull { name: col } => {
+            let table = cat.table_mut(table_name).ok_or_else(|| {
+                VaziError::new(
+                    ErrorCode::UndefinedTable,
+                    format!("table {table_name} does not exist"),
+                )
+            })?;
+            let column = table
+                .columns
+                .iter_mut()
+                .find(|c| c.name.eq_ignore_ascii_case(col) && !c.dropped)
+                .ok_or_else(|| {
+                    VaziError::new(
+                        ErrorCode::UndefinedColumn,
+                        format!("column {col} does not exist on {table_name}"),
+                    )
+                })?;
+            column.nullable = false;
+            Ok(())
+        }
+        AlterAction::DropNotNull { name: col } => {
+            let table = cat.table_mut(table_name).ok_or_else(|| {
+                VaziError::new(
+                    ErrorCode::UndefinedTable,
+                    format!("table {table_name} does not exist"),
+                )
+            })?;
+            let column = table
+                .columns
+                .iter_mut()
+                .find(|c| c.name.eq_ignore_ascii_case(col) && !c.dropped)
+                .ok_or_else(|| {
+                    VaziError::new(
+                        ErrorCode::UndefinedColumn,
+                        format!("column {col} does not exist on {table_name}"),
+                    )
+                })?;
+            if column.primary_key {
+                return Err(VaziError::new(
+                    ErrorCode::ConstraintViolation,
+                    format!("column {col} is a primary key and cannot be nullable"),
+                ));
+            }
+            column.nullable = true;
+            Ok(())
+        }
+        AlterAction::SetDefault { name: col, default } => {
+            let ty = cat
+                .table(table_name)
+                .and_then(|t| t.column(col))
+                .map(|c| c.ty.clone())
+                .ok_or_else(|| {
+                    VaziError::new(
+                        ErrorCode::UndefinedColumn,
+                        format!("column {col} does not exist on {table_name}"),
+                    )
+                })?;
+            let (default_value, default_expr) = default_storage(default, col, &ty)?;
+            let table = cat.table_mut(table_name).unwrap();
+            let column = table
+                .columns
+                .iter_mut()
+                .find(|c| c.name.eq_ignore_ascii_case(col) && !c.dropped)
+                .unwrap();
+            column.default = default_value;
+            column.default_expr = default_expr;
+            Ok(())
+        }
+        AlterAction::DropDefault { name: col } => {
+            let table = cat.table_mut(table_name).ok_or_else(|| {
+                VaziError::new(
+                    ErrorCode::UndefinedTable,
+                    format!("table {table_name} does not exist"),
+                )
+            })?;
+            let column = table
+                .columns
+                .iter_mut()
+                .find(|c| c.name.eq_ignore_ascii_case(col) && !c.dropped)
+                .ok_or_else(|| {
+                    VaziError::new(
+                        ErrorCode::UndefinedColumn,
+                        format!("column {col} does not exist on {table_name}"),
+                    )
+                })?;
+            column.default = None;
+            column.default_expr = None;
+            Ok(())
+        }
+        _ => Err(VaziError::internal("apply_alter_constraint: wrong action")),
     }
 }
 
@@ -5031,9 +8080,17 @@ fn column_spec_to_new(spec: &ColumnSpec) -> Result<NewColumn> {
 /// Default for a column being filled on write, including identity
 /// sequences and DEFAULT nextval('seq') (both advance the sequence;
 /// values are not reclaimed on rollback, like PostgreSQL).
-fn default_value_db(db: &VaziDb, table_name: &str, col: &ColumnDef) -> Result<Value> {
+fn default_value_db(db: &VaziDb, table: &TableDef, col: &ColumnDef) -> Result<Value> {
     if col.identity {
-        let seq = format!("{table_name}_{}_seq", col.name);
+        let seq = {
+            let meta = db.meta.lock().unwrap();
+            meta.catalog
+                .sequences
+                .iter()
+                .find(|s| s.owned_by == Some((table.id, col.field_id)))
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| format!("{}_{}_seq", table.name, col.name))
+        };
         return Ok(Value::Int64(db.nextval(&seq)?));
     }
     if let Some(expr) = &col.default_expr {

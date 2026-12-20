@@ -3,7 +3,10 @@
 //! sorting, DISTINCT, LIMIT/OFFSET, and EXPLAIN plan rendering with
 //! measured execution statistics.
 
-use crate::parser::{BinaryOp, Expr, JoinKind, Projection, SelectStmt, UnaryOp};
+use crate::parser::{
+    BinaryOp, BoolTest, Expr, FrameBound, FrameExclusion, FrameKind, JoinKind, LockMode, LockWait,
+    Projection, SelectStmt, SetOp, UnaryOp,
+};
 use crate::value::{
     compare_values, format_value, gen_uuid, json_extract_value, like_match, now_timestamp,
     parse_json_path, JsonStep,
@@ -85,6 +88,19 @@ pub struct ExecStats {
     pub parallel_note: Option<String>,
 }
 
+pub fn order_item_string(expr: &Expr, asc: bool, nulls_first: Option<bool>) -> String {
+    let mut out = expr_string(expr);
+    if !asc {
+        out.push_str(" DESC");
+    }
+    match nulls_first {
+        Some(true) => out.push_str(" NULLS FIRST"),
+        Some(false) => out.push_str(" NULLS LAST"),
+        None => {}
+    }
+    out
+}
+
 pub fn expr_string(expr: &Expr) -> String {
     match expr {
         Expr::Literal(v) => match v {
@@ -102,6 +118,7 @@ pub fn expr_string(expr: &Expr) -> String {
             other => format_value(other),
         },
         Expr::Param(i) => format!("${}", i + 1),
+        Expr::Default => "DEFAULT".to_string(),
         Expr::Column { qualifier, name } => match qualifier {
             Some(q) => format!("{q}.{name}"),
             None => name.clone(),
@@ -109,6 +126,7 @@ pub fn expr_string(expr: &Expr) -> String {
         Expr::Unary { op, expr } => match op {
             UnaryOp::Neg => format!("(-{})", expr_string(expr)),
             UnaryOp::Not => format!("(NOT {})", expr_string(expr)),
+            UnaryOp::BitNot => format!("(~{})", expr_string(expr)),
         },
         Expr::Binary { op, left, right } => {
             let sym = match op {
@@ -126,6 +144,12 @@ pub fn expr_string(expr: &Expr) -> String {
                 BinaryOp::Div => "/",
                 BinaryOp::Mod => "%",
                 BinaryOp::Concat => "||",
+                BinaryOp::BitAnd => "&",
+                BinaryOp::BitOr => "|",
+                BinaryOp::BitXor => "#",
+                BinaryOp::Shl => "<<",
+                BinaryOp::Shr => ">>",
+                BinaryOp::Power => "^",
             };
             format!("({} {sym} {})", expr_string(left), expr_string(right))
         }
@@ -150,12 +174,61 @@ pub fn expr_string(expr: &Expr) -> String {
             expr,
             pattern,
             negated,
+            ilike,
         } => format!(
-            "({} {}LIKE {})",
+            "({} {}{} {})",
             expr_string(expr),
             if *negated { "NOT " } else { "" },
+            if *ilike { "ILIKE" } else { "LIKE" },
             expr_string(pattern)
         ),
+        Expr::IsDistinct {
+            expr,
+            other,
+            negated,
+        } => format!(
+            "({} IS {}DISTINCT FROM {})",
+            expr_string(expr),
+            if *negated { "NOT " } else { "" },
+            expr_string(other)
+        ),
+        Expr::IsBool {
+            expr,
+            kind,
+            negated,
+        } => format!(
+            "({} IS {}{})",
+            expr_string(expr),
+            if *negated { "NOT " } else { "" },
+            match kind {
+                BoolTest::True => "TRUE",
+                BoolTest::False => "FALSE",
+                BoolTest::Unknown => "UNKNOWN",
+            }
+        ),
+        Expr::AnyAll {
+            expr,
+            op,
+            array,
+            all,
+        } => format!(
+            "({} {} {} ({}))",
+            expr_string(expr),
+            match op {
+                BinaryOp::Eq => "=",
+                BinaryOp::Ne => "<>",
+                BinaryOp::Lt => "<",
+                BinaryOp::Le => "<=",
+                BinaryOp::Gt => ">",
+                BinaryOp::Ge => ">=",
+                _ => "?",
+            },
+            if *all { "ALL" } else { "ANY" },
+            expr_string(array)
+        ),
+        Expr::Subscript { expr, index } => {
+            format!("{}[{}]", expr_string(expr), expr_string(index))
+        }
         Expr::Between {
             expr,
             lo,
@@ -168,15 +241,39 @@ pub fn expr_string(expr: &Expr) -> String {
             expr_string(lo),
             expr_string(hi)
         ),
-        Expr::Func { name, args, star } => {
-            if *star {
+        Expr::Func {
+            name,
+            args,
+            star,
+            distinct,
+            filter,
+            agg_order,
+        } => {
+            let mut out = if *star {
                 format!("{name}(*)")
             } else {
                 format!(
-                    "{name}({})",
-                    args.iter().map(expr_string).collect::<Vec<_>>().join(", ")
+                    "{name}({}{}{})",
+                    if *distinct { "DISTINCT " } else { "" },
+                    args.iter().map(expr_string).collect::<Vec<_>>().join(", "),
+                    if agg_order.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " ORDER BY {}",
+                            agg_order
+                                .iter()
+                                .map(|(e, asc, nf)| order_item_string(e, *asc, *nf))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    }
                 )
+            };
+            if let Some(filter) = filter {
+                out.push_str(&format!(" FILTER (WHERE {})", expr_string(filter)));
             }
+            out
         }
         Expr::Subquery(select) => format!("({})", select_to_sql(select)),
         Expr::InSubquery {
@@ -211,6 +308,7 @@ pub fn expr_string(expr: &Expr) -> String {
             star,
             partition_by,
             order_by,
+            frame,
         } => {
             let mut over = String::new();
             if !partition_by.is_empty() {
@@ -231,14 +329,38 @@ pub fn expr_string(expr: &Expr) -> String {
                     "ORDER BY {}",
                     order_by
                         .iter()
-                        .map(|(e, asc)| format!(
-                            "{}{}",
-                            expr_string(e),
-                            if *asc { "" } else { " DESC" }
-                        ))
+                        .map(|(e, asc, nf)| order_item_string(e, *asc, *nf))
                         .collect::<Vec<_>>()
                         .join(", ")
                 ));
+            }
+            if let Some(frame) = frame {
+                if !over.is_empty() {
+                    over.push(' ');
+                }
+                let bound = |b: &FrameBound| match b {
+                    FrameBound::UnboundedPreceding => "UNBOUNDED PRECEDING".to_string(),
+                    FrameBound::UnboundedFollowing => "UNBOUNDED FOLLOWING".to_string(),
+                    FrameBound::CurrentRow => "CURRENT ROW".to_string(),
+                    FrameBound::Preceding(e) => format!("{} PRECEDING", expr_string(e)),
+                    FrameBound::Following(e) => format!("{} FOLLOWING", expr_string(e)),
+                };
+                over.push_str(&format!(
+                    "{} BETWEEN {} AND {}",
+                    match frame.kind {
+                        FrameKind::Rows => "ROWS",
+                        FrameKind::Range => "RANGE",
+                        FrameKind::Groups => "GROUPS",
+                    },
+                    bound(&frame.start),
+                    bound(&frame.end)
+                ));
+                match frame.exclusion {
+                    FrameExclusion::NoOthers => {}
+                    FrameExclusion::CurrentRow => over.push_str(" EXCLUDE CURRENT ROW"),
+                    FrameExclusion::Group => over.push_str(" EXCLUDE GROUP"),
+                    FrameExclusion::Ties => over.push_str(" EXCLUDE TIES"),
+                }
             }
             if *star {
                 format!("{name}(*) OVER ({over})")
@@ -325,29 +447,40 @@ pub fn select_to_sql(select: &SelectStmt) -> String {
             .join(", "),
     );
     if !select.from.name.is_empty() {
-        out.push_str(&format!(" FROM {}", select.from.name));
-        if select.from.alias != select.from.name {
-            out.push_str(&format!(" AS {}", select.from.alias));
-        }
+        out.push_str(&format!(" FROM {}", table_ref_string(&select.from)));
         for join in &select.joins {
             out.push_str(&format!(
-                " {} JOIN {}",
+                " {}{} JOIN {}",
+                if join.natural { "NATURAL " } else { "" },
                 match join.kind {
                     JoinKind::Inner => "INNER",
                     JoinKind::Left => "LEFT",
+                    JoinKind::Right => "RIGHT",
+                    JoinKind::Full => "FULL",
+                    JoinKind::Cross => "CROSS",
                 },
-                join.table.name
+                table_ref_string(&join.table)
             ));
-            if join.table.alias != join.table.name {
-                out.push_str(&format!(" AS {}", join.table.alias));
+            if !join.natural && join.kind != JoinKind::Cross {
+                out.push_str(&format!(" ON {}", expr_string(&join.on)));
             }
-            out.push_str(&format!(" ON {}", expr_string(&join.on)));
         }
     }
     if let Some(w) = &select.where_ {
         out.push_str(&format!(" WHERE {}", expr_string(w)));
     }
-    if !select.group_by.is_empty() {
+    if let Some(sets) = &select.grouping_sets {
+        out.push_str(&format!(
+            " GROUP BY GROUPING SETS ({})",
+            sets.iter()
+                .map(|set| format!(
+                    "({})",
+                    set.iter().map(expr_string).collect::<Vec<_>>().join(", ")
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    } else if !select.group_by.is_empty() {
         out.push_str(&format!(
             " GROUP BY {}",
             select
@@ -361,8 +494,16 @@ pub fn select_to_sql(select: &SelectStmt) -> String {
     if let Some(h) = &select.having {
         out.push_str(&format!(" HAVING {}", expr_string(h)));
     }
-    for (all, part) in &select.unions {
-        out.push_str(if *all { " UNION ALL " } else { " UNION " });
+    for (op, all, part) in &select.unions {
+        out.push_str(&format!(
+            " {}{} ",
+            match op {
+                SetOp::Union => "UNION",
+                SetOp::Intersect => "INTERSECT",
+                SetOp::Except => "EXCEPT",
+            },
+            if *all { " ALL" } else { "" }
+        ));
         out.push_str(&select_to_sql(part));
     }
     if !select.order_by.is_empty() {
@@ -371,7 +512,7 @@ pub fn select_to_sql(select: &SelectStmt) -> String {
             select
                 .order_by
                 .iter()
-                .map(|(e, asc)| format!("{}{}", expr_string(e), if *asc { "" } else { " DESC" }))
+                .map(|(e, asc, nf)| order_item_string(e, *asc, *nf))
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
@@ -381,6 +522,36 @@ pub fn select_to_sql(select: &SelectStmt) -> String {
     }
     if let Some(offset) = &select.offset {
         out.push_str(&format!(" OFFSET {}", expr_string(offset)));
+    }
+    if let Some(locking) = &select.locking {
+        out.push_str(match locking.mode {
+            LockMode::Update => " FOR UPDATE",
+            LockMode::Share => " FOR SHARE",
+        });
+        if !locking.of.is_empty() {
+            out.push_str(&format!(" OF {}", locking.of.join(", ")));
+        }
+        if locking.wait == LockWait::SkipLocked {
+            out.push_str(" SKIP LOCKED");
+        }
+    }
+    out
+}
+
+fn table_ref_string(t: &crate::parser::TableRef) -> String {
+    let mut out = match &t.func_args {
+        Some(args) => format!(
+            "{}({})",
+            t.name,
+            args.iter().map(expr_string).collect::<Vec<_>>().join(", ")
+        ),
+        None => t.name.clone(),
+    };
+    if t.alias != t.name {
+        out.push_str(&format!(" AS {}", t.alias));
+    }
+    if !t.column_aliases.is_empty() {
+        out.push_str(&format!("({})", t.column_aliases.join(", ")));
     }
     out
 }
@@ -407,6 +578,9 @@ pub fn eval(
     crate::phase_f::check_execution_guard()?;
     match expr {
         Expr::Literal(v) => Ok(v.clone()),
+        Expr::Default => Err(VaziError::invalid(
+            "DEFAULT is only allowed as an INSERT value or UPDATE assignment",
+        )),
         Expr::Param(i) => params
             .get(*i)
             .cloned()
@@ -426,6 +600,16 @@ pub fn eval(
                 UnaryOp::Not => match truthy(&v)? {
                     Some(b) => Ok(Value::Bool(!b)),
                     None => Ok(Value::Null),
+                },
+                UnaryOp::BitNot => match v {
+                    Value::Null => Ok(Value::Null),
+                    Value::Int16(x) => Ok(Value::Int64(!(x as i64))),
+                    Value::Int32(x) => Ok(Value::Int64(!(x as i64))),
+                    Value::Int64(x) => Ok(Value::Int64(!x)),
+                    other => Err(VaziError::new(
+                        ErrorCode::TypeMismatch,
+                        format!("~ needs an integer, got {other:?}"),
+                    )),
                 },
                 UnaryOp::Neg => match v {
                     Value::Null => Ok(Value::Null),
@@ -489,13 +673,135 @@ pub fn eval(
             expr,
             pattern,
             negated,
+            ilike,
         } => {
             let v = eval(expr, row, group, params)?;
             let p = eval(pattern, row, group, params)?;
             match (&v, &p) {
                 (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
-                _ => Ok(Value::Bool(
-                    like_match(&format_value(&v), &format_value(&p)) != *negated,
+                _ => {
+                    let (text, pat) = (format_value(&v), format_value(&p));
+                    let matched = if *ilike {
+                        like_match(&text.to_lowercase(), &pat.to_lowercase())
+                    } else {
+                        like_match(&text, &pat)
+                    };
+                    Ok(Value::Bool(matched != *negated))
+                }
+            }
+        }
+        Expr::IsDistinct {
+            expr,
+            other,
+            negated,
+        } => {
+            let a = eval(expr, row, group, params)?;
+            let b = eval(other, row, group, params)?;
+            let distinct = match (&a, &b) {
+                (Value::Null, Value::Null) => false,
+                (Value::Null, _) | (_, Value::Null) => true,
+                _ => compare_values(&a, &b)? != Some(Ordering::Equal),
+            };
+            Ok(Value::Bool(distinct != *negated))
+        }
+        Expr::IsBool {
+            expr,
+            kind,
+            negated,
+        } => {
+            let v = eval(expr, row, group, params)?;
+            let result = match kind {
+                BoolTest::True => v == Value::Bool(true),
+                BoolTest::False => v == Value::Bool(false),
+                BoolTest::Unknown => v == Value::Null,
+            };
+            Ok(Value::Bool(result != *negated))
+        }
+        Expr::AnyAll {
+            expr,
+            op,
+            array,
+            all,
+        } => {
+            let needle = eval(expr, row, group, params)?;
+            let arr = eval(array, row, group, params)?;
+            let items = match &arr {
+                Value::Null => return Ok(Value::Null),
+                Value::Array(items) => items,
+                other => {
+                    return Err(VaziError::new(
+                        ErrorCode::TypeMismatch,
+                        format!(
+                            "{} needs an array on the right, got {other:?}",
+                            if *all { "ALL" } else { "ANY" }
+                        ),
+                    ))
+                }
+            };
+            // Postgres NULL semantics: ANY is true on first match, else
+            // NULL if any comparison was NULL, else false (empty: false);
+            // ALL is false on first non-match, else NULL if any NULL,
+            // else true (empty: true).
+            let mut saw_null = false;
+            for item in items {
+                let ord = compare_values(&needle, item)?;
+                let matched = match ord {
+                    None => {
+                        saw_null = true;
+                        None
+                    }
+                    Some(o) => Some(match op {
+                        BinaryOp::Eq => o == Ordering::Equal,
+                        BinaryOp::Ne => o != Ordering::Equal,
+                        BinaryOp::Lt => o == Ordering::Less,
+                        BinaryOp::Le => o != Ordering::Greater,
+                        BinaryOp::Gt => o == Ordering::Greater,
+                        BinaryOp::Ge => o != Ordering::Less,
+                        _ => {
+                            return Err(VaziError::invalid(
+                                "ANY/ALL only supports comparison operators",
+                            ))
+                        }
+                    }),
+                };
+                match (all, matched) {
+                    (false, Some(true)) => return Ok(Value::Bool(true)),
+                    (true, Some(false)) => return Ok(Value::Bool(false)),
+                    _ => {}
+                }
+            }
+            if saw_null {
+                Ok(Value::Null)
+            } else {
+                Ok(Value::Bool(*all))
+            }
+        }
+        Expr::Subscript { expr, index } => {
+            let arr = eval(expr, row, group, params)?;
+            let idx = eval(index, row, group, params)?;
+            match (&arr, &idx) {
+                (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                (Value::Array(items), _) => {
+                    let i = match idx {
+                        Value::Int16(x) => x as i64,
+                        Value::Int32(x) => x as i64,
+                        Value::Int64(x) => x,
+                        other => {
+                            return Err(VaziError::new(
+                                ErrorCode::TypeMismatch,
+                                format!("array subscript must be an integer, got {other:?}"),
+                            ))
+                        }
+                    };
+                    if i < 1 || i as usize > items.len() {
+                        Ok(Value::Null)
+                    } else {
+                        Ok(items[(i - 1) as usize].clone())
+                    }
+                }
+                (other, _) => Err(VaziError::new(
+                    ErrorCode::TypeMismatch,
+                    format!("subscript needs an array, got {other:?}"),
                 )),
             }
         }
@@ -517,7 +823,24 @@ pub fn eval(
                 _ => Ok(Value::Null),
             }
         }
-        Expr::Func { name, args, star } => eval_func(name, args, *star, row, group, params),
+        Expr::Func {
+            name,
+            args,
+            star,
+            distinct,
+            filter,
+            agg_order,
+        } => eval_func_opts(
+            name,
+            args,
+            *star,
+            *distinct,
+            filter.as_deref(),
+            agg_order,
+            row,
+            group,
+            params,
+        ),
         Expr::JsonOp {
             expr,
             path,
@@ -753,7 +1076,79 @@ fn eval_binary(
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
             arithmetic(op, &l, &r)
         }
+        BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr => {
+            let int = |v: &Value| -> Result<Option<i64>> {
+                Ok(match v {
+                    Value::Null => None,
+                    Value::Int16(x) => Some(*x as i64),
+                    Value::Int32(x) => Some(*x as i64),
+                    Value::Int64(x) => Some(*x),
+                    other => {
+                        return Err(VaziError::new(
+                            ErrorCode::TypeMismatch,
+                            format!("bitwise operators need integers, got {other:?}"),
+                        ))
+                    }
+                })
+            };
+            match (int(&l)?, int(&r)?) {
+                (Some(a), Some(b)) => {
+                    let out = match op {
+                        BinaryOp::BitAnd => a & b,
+                        BinaryOp::BitOr => a | b,
+                        BinaryOp::BitXor => a ^ b,
+                        BinaryOp::Shl | BinaryOp::Shr => {
+                            if !(0..64).contains(&b) {
+                                return Err(VaziError::invalid(format!(
+                                    "shift count {b} out of range 0..64"
+                                )));
+                            }
+                            if op == BinaryOp::Shl {
+                                a << b
+                            } else {
+                                a >> b
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    Ok(Value::Int64(out))
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+        BinaryOp::Power => power_values(&l, &r),
         BinaryOp::And | BinaryOp::Or => unreachable!(),
+    }
+}
+
+/// `a ^ b` / power(a, b): integer^non-negative-integer stays exact
+/// Int64 (overflow is an error, never silent wrap); anything else is
+/// Float64 (Postgres returns double for ^ on floats).
+pub fn power_values(l: &Value, r: &Value) -> Result<Value> {
+    if *l == Value::Null || *r == Value::Null {
+        return Ok(Value::Null);
+    }
+    let int = |v: &Value| match v {
+        Value::Int16(x) => Some(*x as i64),
+        Value::Int32(x) => Some(*x as i64),
+        Value::Int64(x) => Some(*x),
+        _ => None,
+    };
+    if let (Some(base), Some(exp)) = (int(l), int(r)) {
+        if exp >= 0 {
+            if let Ok(e) = u32::try_from(exp) {
+                return base.checked_pow(e).map(Value::Int64).ok_or_else(|| {
+                    VaziError::invalid("integer overflow in power; cast to DOUBLE for float power")
+                });
+            }
+        }
+    }
+    match (vazi_txn::as_f64(l), vazi_txn::as_f64(r)) {
+        (Some(a), Some(b)) => Ok(Value::Float64(a.powf(b))),
+        _ => Err(VaziError::new(
+            ErrorCode::TypeMismatch,
+            format!("power needs numbers, got {l:?} ^ {r:?}"),
+        )),
     }
 }
 
@@ -1030,10 +1425,37 @@ fn arithmetic(op: BinaryOp, l: &Value, r: &Value) -> Result<Value> {
     Ok(Value::Float64(out))
 }
 
-fn eval_func(
+thread_local! {
+    /// Authenticated session identity for current_user(); set by the
+    /// session executor around each statement. None = embedded local
+    /// access, reported as 'vazi'.
+    static CURRENT_USER: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub fn set_current_user(user: Option<String>) {
+    CURRENT_USER.with(|c| *c.borrow_mut() = user);
+}
+
+pub fn eval_func(
     name: &str,
     args: &[Expr],
     star: bool,
+    row: Option<&CtxRow>,
+    group: Option<&[CtxRow]>,
+    params: &[Value],
+) -> Result<Value> {
+    eval_func_opts(name, args, star, false, None, &[], row, group, params)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_func_opts(
+    name: &str,
+    args: &[Expr],
+    star: bool,
+    distinct: bool,
+    filter: Option<&Expr>,
+    agg_order: &[(Expr, bool, Option<bool>)],
     row: Option<&CtxRow>,
     group: Option<&[CtxRow]>,
     params: &[Value],
@@ -1054,23 +1476,106 @@ fn eval_func(
         return Err(VaziError::internal("corrupt deferred aggregate error"));
     }
     match name {
-        "count" | "sum" | "avg" | "min" | "max" => {
+        "count" | "sum" | "avg" | "min" | "max" | "string_agg" | "array_agg" | "group_concat"
+        | "bool_and" | "bool_or" | "every" | "stddev" | "stddev_pop" | "stddev_samp"
+        | "variance" | "var_pop" | "var_samp" => {
             let group = group.ok_or_else(|| {
                 VaziError::invalid(format!("aggregate {name}() used outside aggregation"))
             })?;
-            if name == "count" && star {
-                return Ok(Value::Int64(group.len() as i64));
-            }
-            if args.len() != 1 {
-                return Err(VaziError::invalid(format!("{name}() takes one argument")));
-            }
-            let mut values = Vec::new();
+            // FILTER (WHERE ..) then aggregate ORDER BY then DISTINCT,
+            // in Postgres order of application for the input rows.
+            let mut rows: Vec<CtxRow> = Vec::new();
             for r in group {
-                let v = eval(&args[0], Some(r), None, params)?;
-                if v != Value::Null {
-                    values.push(v);
+                if let Some(filter) = filter {
+                    if truthy(&eval(filter, Some(r), None, params)?)? != Some(true) {
+                        continue;
+                    }
                 }
+                rows.push(r.clone());
             }
+            if !agg_order.is_empty() {
+                let mut keyed: Vec<(Vec<Value>, CtxRow)> = Vec::with_capacity(rows.len());
+                for r in rows {
+                    let mut keys = Vec::with_capacity(agg_order.len());
+                    for (e, _, _) in agg_order {
+                        keys.push(eval(e, Some(&r), None, params)?);
+                    }
+                    keyed.push((keys, r));
+                }
+                let mut sort_err: Option<VaziError> = None;
+                keyed.sort_by(|a, b| {
+                    if sort_err.is_some() {
+                        return Ordering::Equal;
+                    }
+                    for (i, (_, asc, nf)) in agg_order.iter().enumerate() {
+                        match compare_for_sort(&a.0[i], &b.0[i], *asc, *nf) {
+                            Ok(Ordering::Equal) => continue,
+                            Ok(ord) => return ord,
+                            Err(e) => {
+                                sort_err = Some(e);
+                                return Ordering::Equal;
+                            }
+                        }
+                    }
+                    Ordering::Equal
+                });
+                if let Some(e) = sort_err {
+                    return Err(e);
+                }
+                rows = keyed.into_iter().map(|(_, r)| r).collect();
+            }
+            if distinct && !star {
+                let mut seen: Vec<Vec<Value>> = Vec::new();
+                let mut kept: Vec<CtxRow> = Vec::new();
+                for r in rows {
+                    let mut tuple = Vec::with_capacity(args.len());
+                    for arg in args {
+                        tuple.push(eval(arg, Some(&r), None, params)?);
+                    }
+                    let dup = seen.iter().any(|t| {
+                        t.len() == tuple.len()
+                            && t.iter().zip(&tuple).all(|(a, b)| {
+                                (a == &Value::Null && b == &Value::Null)
+                                    || compare_values(a, b).ok().flatten() == Some(Ordering::Equal)
+                            })
+                    });
+                    if !dup {
+                        seen.push(tuple);
+                        kept.push(r);
+                    }
+                }
+                rows = kept;
+            }
+            if name == "count" && star {
+                return Ok(Value::Int64(rows.len() as i64));
+            }
+            let arity_ok = match name {
+                "string_agg" => args.len() == 2,
+                "group_concat" => args.len() == 1 || args.len() == 2,
+                _ => args.len() == 1,
+            };
+            if !arity_ok {
+                return Err(VaziError::invalid(format!(
+                    "{name}() called with {} argument(s)",
+                    args.len()
+                )));
+            }
+            // (value, delimiter) pairs; delimiter only for string aggs.
+            let mut pairs: Vec<(Value, Option<Value>)> = Vec::new();
+            for r in &rows {
+                let v = eval(&args[0], Some(r), None, params)?;
+                let delim = if args.len() == 2 {
+                    Some(eval(&args[1], Some(r), None, params)?)
+                } else {
+                    None
+                };
+                pairs.push((v, delim));
+            }
+            let values: Vec<Value> = pairs
+                .iter()
+                .filter(|(v, _)| *v != Value::Null)
+                .map(|(v, _)| v.clone())
+                .collect();
             match name {
                 "count" => Ok(Value::Int64(values.len() as i64)),
                 "sum" => {
@@ -1084,6 +1589,7 @@ fn eval_func(
                     Ok(acc)
                 }
                 "avg" => {
+                    // AVG returns DOUBLE (documented; CAST for exact).
                     if values.is_empty() {
                         return Ok(Value::Null);
                     }
@@ -1117,7 +1623,91 @@ fn eval_func(
                     }
                     Ok(best)
                 }
-                _ => unreachable!(),
+                "string_agg" | "group_concat" => {
+                    // NULL inputs ignored; NULL result when none remain.
+                    // string_agg: NULL delimiter on a kept row makes the
+                    // whole result NULL (Postgres). group_concat defaults
+                    // to ',' and a NULL delimiter also yields NULL.
+                    let mut parts: Vec<String> = Vec::new();
+                    let mut delim: Option<String> = None;
+                    for (v, d) in &pairs {
+                        if *v == Value::Null {
+                            continue;
+                        }
+                        match d {
+                            Some(Value::Null) => return Ok(Value::Null),
+                            Some(dv) => delim = Some(format_value(dv)),
+                            None => {}
+                        }
+                        parts.push(format_value(v));
+                    }
+                    if parts.is_empty() {
+                        return Ok(Value::Null);
+                    }
+                    Ok(Value::Text(parts.join(delim.as_deref().unwrap_or(","))))
+                }
+                "array_agg" => {
+                    // Postgres: NULLs are included; empty input -> NULL.
+                    if pairs.is_empty() {
+                        return Ok(Value::Null);
+                    }
+                    Ok(Value::Array(pairs.into_iter().map(|(v, _)| v).collect()))
+                }
+                "bool_and" | "bool_or" | "every" => {
+                    if values.is_empty() {
+                        return Ok(Value::Null);
+                    }
+                    let mut result = name != "bool_or";
+                    for v in &values {
+                        match v {
+                            Value::Bool(b) => {
+                                if name == "bool_or" {
+                                    result |= *b;
+                                } else {
+                                    result &= *b;
+                                }
+                            }
+                            other => {
+                                return Err(VaziError::new(
+                                    ErrorCode::TypeMismatch,
+                                    format!("{name} of non-boolean {other:?}"),
+                                ))
+                            }
+                        }
+                    }
+                    Ok(Value::Bool(result))
+                }
+                _ => {
+                    // stddev/variance family, Float64 result.
+                    let population = matches!(name, "stddev_pop" | "var_pop");
+                    let nums: Vec<f64> = values
+                        .iter()
+                        .map(|v| {
+                            vazi_txn::as_f64(v).ok_or_else(|| {
+                                VaziError::new(
+                                    ErrorCode::TypeMismatch,
+                                    format!("{name} of non-numeric {v:?}"),
+                                )
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let n = nums.len();
+                    if n == 0 || (!population && n < 2) {
+                        return Ok(Value::Null);
+                    }
+                    let mean = nums.iter().sum::<f64>() / n as f64;
+                    let ss: f64 = nums.iter().map(|x| (x - mean) * (x - mean)).sum();
+                    let var = if population {
+                        ss / n as f64
+                    } else {
+                        ss / (n - 1) as f64
+                    };
+                    Ok(Value::Float64(if name.starts_with("stddev") {
+                        var.sqrt()
+                    } else {
+                        var
+                    }))
+                }
             }
         }
         "nextval" | "currval" => {
@@ -1432,8 +2022,885 @@ fn eval_func(
             }
             Ok(Value::Null)
         }
+        "current_date" => {
+            let now = now_timestamp().0;
+            Ok(Value::Date(vazi_types::Date(
+                now.div_euclid(86_400_000_000) as i32,
+            )))
+        }
+        "current_time" | "localtime" => {
+            let now = now_timestamp().0;
+            Ok(Value::Time(vazi_types::Time(
+                now.rem_euclid(86_400_000_000),
+            )))
+        }
+        "localtimestamp" => Ok(Value::Timestamp(now_timestamp())),
+        "current_user" | "session_user" | "user" => {
+            Ok(Value::Text(CURRENT_USER.with(|c| {
+                c.borrow().clone().unwrap_or_else(|| "vazi".to_string())
+            })))
+        }
+        "generate_series" | "unnest" => Err(VaziError::invalid(format!(
+            "{name}() is a set-returning function: use it in FROM, e.g. SELECT * FROM {name}(...)"
+        ))),
+        "round" | "floor" | "ceil" | "ceiling" | "trunc" | "sign" | "sqrt" | "exp" | "ln"
+        | "log" | "log10" | "power" | "pow" => {
+            let vals: Vec<Value> = args
+                .iter()
+                .map(|a| eval(a, row, group, params))
+                .collect::<Result<Vec<_>>>()?;
+            if vals.contains(&Value::Null) {
+                return Ok(Value::Null);
+            }
+            let num = |v: &Value| -> Result<f64> {
+                vazi_txn::as_f64(v).ok_or_else(|| {
+                    VaziError::new(
+                        ErrorCode::TypeMismatch,
+                        format!("{name} of non-numeric {v:?}"),
+                    )
+                })
+            };
+            match name {
+                "power" | "pow" => {
+                    if vals.len() != 2 {
+                        return Err(VaziError::invalid("power(base, exponent)"));
+                    }
+                    power_values(&vals[0], &vals[1])
+                }
+                "log" if vals.len() == 2 => {
+                    let (base, x) = (num(&vals[0])?, num(&vals[1])?);
+                    if x <= 0.0 || base <= 0.0 || base == 1.0 {
+                        return Err(VaziError::invalid(
+                            "log(base, x) needs x > 0 and base > 0, base != 1",
+                        ));
+                    }
+                    Ok(Value::Float64(x.log(base)))
+                }
+                "round" if vals.len() == 2 => {
+                    // Exact decimal rounding when input is decimal/int;
+                    // float input rounds in float (documented).
+                    let places = match &vals[1] {
+                        Value::Int64(n) => *n,
+                        Value::Int32(n) => *n as i64,
+                        other => {
+                            return Err(VaziError::new(
+                                ErrorCode::TypeMismatch,
+                                format!("round places must be integer, got {other:?}"),
+                            ))
+                        }
+                    };
+                    match &vals[0] {
+                        Value::Decimal(d) => {
+                            if places < 0 {
+                                // Round left of the decimal point
+                                // (Postgres numeric semantics).
+                                let whole = round_decimal(*d, 0);
+                                let div = 10i128.pow((-places).min(30) as u32);
+                                let mut q = whole.scaled / div;
+                                if (whole.scaled % div).abs() * 2 >= div {
+                                    q += if whole.scaled < 0 { -1 } else { 1 };
+                                }
+                                Ok(Value::Decimal(Decimal {
+                                    scaled: q * div,
+                                    scale: 0,
+                                }))
+                            } else {
+                                let target = places.clamp(0, 30) as u8;
+                                Ok(Value::Decimal(round_decimal(*d, target)))
+                            }
+                        }
+                        Value::Int64(n) if places < 0 => {
+                            let div = 10i128.pow((-places).min(18) as u32);
+                            let v = *n as i128;
+                            let mut q = v / div;
+                            if (v % div).abs() * 2 >= div {
+                                q += if v < 0 { -1 } else { 1 };
+                            }
+                            Ok(Value::Int64((q * div) as i64))
+                        }
+                        Value::Int64(_) | Value::Int32(_) | Value::Int16(_) => Ok(vals[0].clone()),
+                        other => {
+                            let x = num(other)?;
+                            let f = 10f64.powi(places as i32);
+                            Ok(Value::Float64((x * f).round() / f))
+                        }
+                    }
+                }
+                _ => {
+                    if vals.len() != 1 {
+                        return Err(VaziError::invalid(format!("{name}() takes one argument")));
+                    }
+                    match (name, &vals[0]) {
+                        ("round", Value::Decimal(d)) => Ok(Value::Decimal(round_decimal(*d, 0))),
+                        ("floor", Value::Decimal(d)) => Ok(Value::Decimal(Decimal {
+                            scaled: d.scaled.div_euclid(10i128.pow(d.scale as u32)),
+                            scale: 0,
+                        })),
+                        ("ceil" | "ceiling", Value::Decimal(d)) => {
+                            let div = 10i128.pow(d.scale as u32);
+                            Ok(Value::Decimal(Decimal {
+                                scaled: d.scaled.div_euclid(div)
+                                    + if d.scaled.rem_euclid(div) > 0 { 1 } else { 0 },
+                                scale: 0,
+                            }))
+                        }
+                        ("trunc", Value::Decimal(d)) => Ok(Value::Decimal(Decimal {
+                            scaled: d.scaled / 10i128.pow(d.scale as u32),
+                            scale: 0,
+                        })),
+                        _ => {
+                            let x = num(&vals[0])?;
+                            let out = match name {
+                                "round" => x.round(),
+                                "floor" => x.floor(),
+                                "ceil" | "ceiling" => x.ceil(),
+                                "trunc" => x.trunc(),
+                                "sign" => {
+                                    if x > 0.0 {
+                                        1.0
+                                    } else if x < 0.0 {
+                                        -1.0
+                                    } else {
+                                        0.0
+                                    }
+                                }
+                                "sqrt" => {
+                                    if x < 0.0 {
+                                        return Err(VaziError::invalid(
+                                            "sqrt of a negative number",
+                                        ));
+                                    }
+                                    x.sqrt()
+                                }
+                                "exp" => x.exp(),
+                                "ln" => {
+                                    if x <= 0.0 {
+                                        return Err(VaziError::invalid("ln of non-positive"));
+                                    }
+                                    x.ln()
+                                }
+                                "log" | "log10" => {
+                                    if x <= 0.0 {
+                                        return Err(VaziError::invalid("log of non-positive"));
+                                    }
+                                    x.log10()
+                                }
+                                _ => unreachable!(),
+                            };
+                            // Integral results of round/floor/ceil/trunc on
+                            // integer input stay integer.
+                            if matches!(name, "round" | "floor" | "ceil" | "ceiling" | "trunc")
+                                && matches!(
+                                    vals[0],
+                                    Value::Int64(_) | Value::Int32(_) | Value::Int16(_)
+                                )
+                            {
+                                Ok(vals[0].clone())
+                            } else {
+                                Ok(Value::Float64(out))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "replace" | "left" | "right" | "split_part" | "repeat" | "reverse" | "initcap"
+        | "position" | "trim_both" | "trim_leading" | "trim_trailing" | "lpad" | "rpad"
+        | "starts_with" => {
+            let vals: Vec<Value> = args
+                .iter()
+                .map(|a| eval(a, row, group, params))
+                .collect::<Result<Vec<_>>>()?;
+            if vals.contains(&Value::Null) {
+                return Ok(Value::Null);
+            }
+            let text = |v: &Value| format_value(v);
+            let int = |v: &Value| -> Result<i64> {
+                match v {
+                    Value::Int64(n) => Ok(*n),
+                    Value::Int32(n) => Ok(*n as i64),
+                    Value::Int16(n) => Ok(*n as i64),
+                    other => Err(VaziError::new(
+                        ErrorCode::TypeMismatch,
+                        format!("{name} count must be integer, got {other:?}"),
+                    )),
+                }
+            };
+            let arity = |n: usize| -> Result<()> {
+                if vals.len() == n {
+                    Ok(())
+                } else {
+                    Err(VaziError::invalid(format!(
+                        "{name}() takes {n} argument(s)"
+                    )))
+                }
+            };
+            match name {
+                "replace" => {
+                    arity(3)?;
+                    Ok(Value::Text(
+                        text(&vals[0]).replace(&text(&vals[1]), &text(&vals[2])),
+                    ))
+                }
+                "left" | "right" => {
+                    arity(2)?;
+                    let chars: Vec<char> = text(&vals[0]).chars().collect();
+                    let n = int(&vals[1])?;
+                    // Postgres: negative n drops |n| chars from the
+                    // opposite end.
+                    let out: String = if name == "left" {
+                        if n >= 0 {
+                            chars.iter().take(n as usize).collect()
+                        } else {
+                            let keep = chars.len().saturating_sub((-n) as usize);
+                            chars.iter().take(keep).collect()
+                        }
+                    } else if n >= 0 {
+                        let skip = chars.len().saturating_sub(n as usize);
+                        chars.iter().skip(skip).collect()
+                    } else {
+                        let skip = ((-n) as usize).min(chars.len());
+                        chars.iter().skip(skip).collect()
+                    };
+                    Ok(Value::Text(out))
+                }
+                "split_part" => {
+                    arity(3)?;
+                    let (s, delim, n) = (text(&vals[0]), text(&vals[1]), int(&vals[2])?);
+                    if n == 0 {
+                        return Err(VaziError::invalid("split_part field must not be zero"));
+                    }
+                    if delim.is_empty() {
+                        return Ok(Value::Text(if n == 1 || n == -1 {
+                            s
+                        } else {
+                            String::new()
+                        }));
+                    }
+                    let parts: Vec<&str> = s.split(&delim).collect();
+                    let idx = if n > 0 {
+                        (n - 1) as usize
+                    } else {
+                        match parts.len().checked_sub((-n) as usize) {
+                            Some(i) => i,
+                            None => return Ok(Value::Text(String::new())),
+                        }
+                    };
+                    Ok(Value::Text(
+                        parts.get(idx).map(|p| p.to_string()).unwrap_or_default(),
+                    ))
+                }
+                "repeat" => {
+                    arity(2)?;
+                    let n = int(&vals[1])?;
+                    if n < 0 {
+                        return Ok(Value::Text(String::new()));
+                    }
+                    let s = text(&vals[0]);
+                    if s.len().saturating_mul(n as usize) > 10_000_000 {
+                        return Err(VaziError::invalid("repeat result too large"));
+                    }
+                    Ok(Value::Text(s.repeat(n as usize)))
+                }
+                "reverse" => {
+                    arity(1)?;
+                    Ok(Value::Text(text(&vals[0]).chars().rev().collect()))
+                }
+                "initcap" => {
+                    arity(1)?;
+                    let mut out = String::new();
+                    let mut word_start = true;
+                    for c in text(&vals[0]).chars() {
+                        if c.is_alphanumeric() {
+                            if word_start {
+                                out.extend(c.to_uppercase());
+                            } else {
+                                out.extend(c.to_lowercase());
+                            }
+                            word_start = false;
+                        } else {
+                            out.push(c);
+                            word_start = true;
+                        }
+                    }
+                    Ok(Value::Text(out))
+                }
+                "position" => {
+                    arity(2)?;
+                    // position(haystack, needle) internal order.
+                    let (hay, needle) = (text(&vals[0]), text(&vals[1]));
+                    if needle.is_empty() {
+                        return Ok(Value::Int64(1));
+                    }
+                    match hay.find(&needle) {
+                        Some(byte_idx) => {
+                            Ok(Value::Int64(hay[..byte_idx].chars().count() as i64 + 1))
+                        }
+                        None => Ok(Value::Int64(0)),
+                    }
+                }
+                "starts_with" => {
+                    arity(2)?;
+                    Ok(Value::Bool(text(&vals[0]).starts_with(&text(&vals[1]))))
+                }
+                "lpad" | "rpad" => {
+                    if vals.len() < 2 || vals.len() > 3 {
+                        return Err(VaziError::invalid(format!("{name}(text, length[, fill])")));
+                    }
+                    let s = text(&vals[0]);
+                    let len = int(&vals[1])?;
+                    if len <= 0 {
+                        return Ok(Value::Text(String::new()));
+                    }
+                    let len = len as usize;
+                    let chars: Vec<char> = s.chars().collect();
+                    if chars.len() >= len {
+                        return Ok(Value::Text(chars.iter().take(len).collect()));
+                    }
+                    let fill = if vals.len() == 3 {
+                        text(&vals[2])
+                    } else {
+                        " ".to_string()
+                    };
+                    if fill.is_empty() {
+                        return Ok(Value::Text(s));
+                    }
+                    let need = len - chars.len();
+                    let fill_chars: Vec<char> = fill.chars().collect();
+                    let pad: String = (0..need)
+                        .map(|i| fill_chars[i % fill_chars.len()])
+                        .collect();
+                    Ok(Value::Text(if name == "lpad" {
+                        format!("{pad}{s}")
+                    } else {
+                        format!("{s}{pad}")
+                    }))
+                }
+                _ => {
+                    // trim_both / trim_leading / trim_trailing(text[, chars])
+                    if vals.is_empty() || vals.len() > 2 {
+                        return Err(VaziError::invalid("trim(text[, chars])"));
+                    }
+                    let s = text(&vals[0]);
+                    let set: Vec<char> = if vals.len() == 2 {
+                        text(&vals[1]).chars().collect()
+                    } else {
+                        vec![' ']
+                    };
+                    let pred = |c: char| set.contains(&c);
+                    Ok(Value::Text(match name {
+                        "trim_both" => s.trim_matches(pred).to_string(),
+                        "trim_leading" => s.trim_start_matches(pred).to_string(),
+                        _ => s.trim_end_matches(pred).to_string(),
+                    }))
+                }
+            }
+        }
+        "date_trunc" | "extract" | "date_part" | "age" => {
+            let vals: Vec<Value> = args
+                .iter()
+                .map(|a| eval(a, row, group, params))
+                .collect::<Result<Vec<_>>>()?;
+            if vals.contains(&Value::Null) {
+                return Ok(Value::Null);
+            }
+            match name {
+                "age" => {
+                    if vals.is_empty() || vals.len() > 2 {
+                        return Err(VaziError::invalid("age(end[, start])"));
+                    }
+                    let (end, start) = if vals.len() == 2 {
+                        (vals[0].clone(), vals[1].clone())
+                    } else {
+                        (Value::Timestamp(now_timestamp()), vals[0].clone())
+                    };
+                    age_interval(&end, &start)
+                }
+                _ => {
+                    if vals.len() != 2 {
+                        return Err(VaziError::invalid(format!("{name}(field, timestamp)")));
+                    }
+                    let field = format_value(&vals[0]).to_ascii_lowercase();
+                    if name == "date_trunc" {
+                        date_trunc(&field, &vals[1])
+                    } else {
+                        extract_field(&field, &vals[1])
+                    }
+                }
+            }
+        }
+        "encode" | "decode" => {
+            if args.len() != 2 {
+                return Err(VaziError::invalid(format!("{name}(data, 'base64'|'hex')")));
+            }
+            let data = eval(&args[0], row, group, params)?;
+            let fmt = eval(&args[1], row, group, params)?;
+            if data == Value::Null || fmt == Value::Null {
+                return Ok(Value::Null);
+            }
+            let fmt = format_value(&fmt).to_ascii_lowercase();
+            match name {
+                "encode" => {
+                    let bytes = match &data {
+                        Value::Binary(b) => b.clone(),
+                        Value::Text(s) => s.as_bytes().to_vec(),
+                        other => {
+                            return Err(VaziError::new(
+                                ErrorCode::TypeMismatch,
+                                format!("encode needs binary data, got {other:?}"),
+                            ))
+                        }
+                    };
+                    Ok(Value::Text(match fmt.as_str() {
+                        "base64" => base64_encode(&bytes),
+                        "hex" => bytes.iter().map(|b| format!("{b:02x}")).collect(),
+                        other => {
+                            return Err(VaziError::invalid(format!(
+                                "unsupported encode format {other} (base64, hex)"
+                            )))
+                        }
+                    }))
+                }
+                _ => {
+                    let text = format_value(&data);
+                    let bytes = match fmt.as_str() {
+                        "base64" => base64_decode(&text)?,
+                        "hex" => {
+                            let t = text.trim();
+                            if !t.len().is_multiple_of(2) {
+                                return Err(VaziError::invalid("hex input has odd length"));
+                            }
+                            let mut out = Vec::with_capacity(t.len() / 2);
+                            let bytes = t.as_bytes();
+                            for i in (0..bytes.len()).step_by(2) {
+                                let pair = std::str::from_utf8(&bytes[i..i + 2])
+                                    .map_err(|_| VaziError::invalid("invalid hex input"))?;
+                                out.push(
+                                    u8::from_str_radix(pair, 16)
+                                        .map_err(|_| VaziError::invalid("invalid hex input"))?,
+                                );
+                            }
+                            out
+                        }
+                        other => {
+                            return Err(VaziError::invalid(format!(
+                                "unsupported decode format {other} (base64, hex)"
+                            )))
+                        }
+                    };
+                    Ok(Value::Binary(bytes))
+                }
+            }
+        }
+        "array_append" | "array_prepend" | "array_cat" | "array_to_string" | "string_to_array" => {
+            let vals: Vec<Value> = args
+                .iter()
+                .map(|a| eval(a, row, group, params))
+                .collect::<Result<Vec<_>>>()?;
+            match name {
+                "array_append" | "array_prepend" => {
+                    if vals.len() != 2 {
+                        return Err(VaziError::invalid(format!("{name}(array, element)")));
+                    }
+                    let (arr, elem) = if name == "array_append" {
+                        (&vals[0], &vals[1])
+                    } else {
+                        (&vals[1], &vals[0])
+                    };
+                    match arr {
+                        Value::Null => Ok(Value::Array(vec![elem.clone()])),
+                        Value::Array(items) => {
+                            let mut out = items.clone();
+                            if name == "array_append" {
+                                out.push(elem.clone());
+                            } else {
+                                out.insert(0, elem.clone());
+                            }
+                            Ok(Value::Array(out))
+                        }
+                        other => Err(VaziError::new(
+                            ErrorCode::TypeMismatch,
+                            format!("{name} needs an array, got {other:?}"),
+                        )),
+                    }
+                }
+                "array_cat" => {
+                    if vals.len() != 2 {
+                        return Err(VaziError::invalid("array_cat(array, array)"));
+                    }
+                    match (&vals[0], &vals[1]) {
+                        (Value::Null, Value::Null) => Ok(Value::Null),
+                        (Value::Null, b) => Ok(b.clone()),
+                        (a, Value::Null) => Ok(a.clone()),
+                        (Value::Array(a), Value::Array(b)) => {
+                            let mut out = a.clone();
+                            out.extend(b.clone());
+                            Ok(Value::Array(out))
+                        }
+                        (a, b) => Err(VaziError::new(
+                            ErrorCode::TypeMismatch,
+                            format!("array_cat needs arrays, got {a:?} and {b:?}"),
+                        )),
+                    }
+                }
+                "array_to_string" => {
+                    if vals.len() < 2 || vals.len() > 3 {
+                        return Err(VaziError::invalid(
+                            "array_to_string(array, delimiter[, null_string])",
+                        ));
+                    }
+                    match (&vals[0], &vals[1]) {
+                        (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                        (Value::Array(items), delim) => {
+                            let null_str = if vals.len() == 3 && vals[2] != Value::Null {
+                                Some(format_value(&vals[2]))
+                            } else {
+                                None
+                            };
+                            let parts: Vec<String> = items
+                                .iter()
+                                .filter_map(|v| match v {
+                                    Value::Null => null_str.clone(),
+                                    other => Some(format_value(other)),
+                                })
+                                .collect();
+                            Ok(Value::Text(parts.join(&format_value(delim))))
+                        }
+                        (other, _) => Err(VaziError::new(
+                            ErrorCode::TypeMismatch,
+                            format!("array_to_string needs an array, got {other:?}"),
+                        )),
+                    }
+                }
+                _ => {
+                    // string_to_array(text, delimiter[, null_string])
+                    if vals.len() < 2 || vals.len() > 3 {
+                        return Err(VaziError::invalid(
+                            "string_to_array(text, delimiter[, null_string])",
+                        ));
+                    }
+                    match (&vals[0], &vals[1]) {
+                        (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                        (text, delim) => {
+                            let (text, delim) = (format_value(text), format_value(delim));
+                            let null_str = if vals.len() == 3 && vals[2] != Value::Null {
+                                Some(format_value(&vals[2]))
+                            } else {
+                                None
+                            };
+                            let parts: Vec<Value> = if delim.is_empty() {
+                                text.chars().map(|c| Value::Text(c.to_string())).collect()
+                            } else {
+                                text.split(&delim)
+                                    .map(|p| {
+                                        if Some(p) == null_str.as_deref() {
+                                            Value::Null
+                                        } else {
+                                            Value::Text(p.to_string())
+                                        }
+                                    })
+                                    .collect()
+                            };
+                            Ok(Value::Array(parts))
+                        }
+                    }
+                }
+            }
+        }
         other => Err(VaziError::invalid(format!("unknown function {other}()"))),
     }
+}
+
+/// Sort comparison for one ORDER BY key: NULLs last for ASC, first for
+/// DESC (Postgres default), overridable with NULLS FIRST/LAST.
+pub fn compare_for_sort(
+    a: &Value,
+    b: &Value,
+    asc: bool,
+    nulls_first: Option<bool>,
+) -> Result<Ordering> {
+    let nf = nulls_first.unwrap_or(!asc);
+    match (a == &Value::Null, b == &Value::Null) {
+        (true, true) => Ok(Ordering::Equal),
+        (true, false) => Ok(if nf {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        }),
+        (false, true) => Ok(if nf {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        }),
+        (false, false) => {
+            let ord = compare_values(a, b)?.unwrap_or(Ordering::Equal);
+            Ok(if asc { ord } else { ord.reverse() })
+        }
+    }
+}
+
+fn round_decimal(d: Decimal, target_scale: u8) -> Decimal {
+    if d.scale <= target_scale {
+        return Decimal {
+            scaled: d.scaled * 10i128.pow((target_scale - d.scale) as u32),
+            scale: target_scale,
+        };
+    }
+    let div = 10i128.pow((d.scale - target_scale) as u32);
+    let mut q = d.scaled / div;
+    let r = (d.scaled % div).abs();
+    if r * 2 >= div {
+        q += if d.scaled < 0 { -1 } else { 1 };
+    }
+    Decimal {
+        scaled: q,
+        scale: target_scale,
+    }
+}
+
+fn date_parts(v: &Value) -> Result<(i32, u32, u32, i64)> {
+    // (year, month, day, micros within day)
+    match v {
+        Value::Date(d) => {
+            let (y, m, day) = d.to_ymd();
+            Ok((y, m, day, 0))
+        }
+        Value::Timestamp(t) => {
+            let days = t.0.div_euclid(86_400_000_000);
+            let rem = t.0.rem_euclid(86_400_000_000);
+            let (y, m, day) = vazi_types::Date(days as i32).to_ymd();
+            Ok((y, m, day, rem))
+        }
+        Value::Timestamptz(t) => {
+            let local = t.micros_utc + t.offset_minutes as i64 * 60_000_000;
+            let days = local.div_euclid(86_400_000_000);
+            let rem = local.rem_euclid(86_400_000_000);
+            let (y, m, day) = vazi_types::Date(days as i32).to_ymd();
+            Ok((y, m, day, rem))
+        }
+        Value::Time(t) => Ok((1970, 1, 1, t.0)),
+        other => Err(VaziError::new(
+            ErrorCode::TypeMismatch,
+            format!("expected date/timestamp, got {other:?}"),
+        )),
+    }
+}
+
+fn date_trunc(field: &str, v: &Value) -> Result<Value> {
+    let (y, m, day, micros) = date_parts(v)?;
+    let (mut y, mut m, mut day, mut micros) = (y, m, day, micros);
+    match field {
+        "microseconds" => {}
+        "milliseconds" => micros = micros / 1_000 * 1_000,
+        "second" | "seconds" => micros = micros / 1_000_000 * 1_000_000,
+        "minute" | "minutes" => micros = micros / 60_000_000 * 60_000_000,
+        "hour" | "hours" => micros = micros / 3_600_000_000 * 3_600_000_000,
+        "day" | "days" => micros = 0,
+        "week" | "weeks" => {
+            // Monday of the containing week.
+            micros = 0;
+            let d = vazi_types::Date::from_ymd(y, m, day)?;
+            // 1970-01-01 was Thursday; dow Mon=0..Sun=6.
+            let dow = (d.0 + 3).rem_euclid(7);
+            let monday = vazi_types::Date(d.0 - dow);
+            let (yy, mm, dd) = monday.to_ymd();
+            y = yy;
+            m = mm;
+            day = dd;
+        }
+        "month" | "months" => {
+            day = 1;
+            micros = 0;
+        }
+        "quarter" => {
+            m = ((m - 1) / 3) * 3 + 1;
+            day = 1;
+            micros = 0;
+        }
+        "year" | "years" => {
+            m = 1;
+            day = 1;
+            micros = 0;
+        }
+        other => {
+            return Err(VaziError::invalid(format!(
+                "unsupported date_trunc unit {other} (microseconds..year)"
+            )))
+        }
+    }
+    let date = vazi_types::Date::from_ymd(y, m, day)?;
+    match v {
+        Value::Date(_) => Ok(Value::Date(date)),
+        _ => Ok(Value::Timestamp(Timestamp(
+            date.0 as i64 * 86_400_000_000 + micros,
+        ))),
+    }
+}
+
+fn extract_field(field: &str, v: &Value) -> Result<Value> {
+    let (y, m, day, micros) = date_parts(v)?;
+    let secs = micros / 1_000_000;
+    let out: f64 = match field {
+        "year" => y as f64,
+        "month" => m as f64,
+        "day" => day as f64,
+        "quarter" => ((m - 1) / 3 + 1) as f64,
+        "hour" => (secs / 3600) as f64,
+        "minute" => ((secs % 3600) / 60) as f64,
+        "second" => (micros % 60_000_000) as f64 / 1_000_000.0,
+        "milliseconds" => (micros % 60_000_000) as f64 / 1_000.0,
+        "microseconds" => (micros % 60_000_000) as f64,
+        "dow" => {
+            let d = vazi_types::Date::from_ymd(y, m, day)?;
+            // Sunday=0 .. Saturday=6; epoch day 0 was Thursday.
+            (d.0 + 4).rem_euclid(7) as f64
+        }
+        "isodow" => {
+            let d = vazi_types::Date::from_ymd(y, m, day)?;
+            ((d.0 + 3).rem_euclid(7) + 1) as f64
+        }
+        "doy" => {
+            let d = vazi_types::Date::from_ymd(y, m, day)?;
+            let jan1 = vazi_types::Date::from_ymd(y, 1, 1)?;
+            (d.0 - jan1.0 + 1) as f64
+        }
+        "week" => {
+            // ISO week number.
+            let d = vazi_types::Date::from_ymd(y, m, day)?;
+            let dow = (d.0 + 3).rem_euclid(7); // Mon=0
+            let thursday = vazi_types::Date(d.0 - dow + 3);
+            let (iso_year, _, _) = thursday.to_ymd();
+            let jan1 = vazi_types::Date::from_ymd(iso_year, 1, 1)?;
+            let jan1_dow = (jan1.0 + 3).rem_euclid(7);
+            let first_thursday = jan1.0 - jan1_dow + 3;
+            let first_thursday = if first_thursday < jan1.0 {
+                first_thursday + 7
+            } else {
+                first_thursday
+            };
+            ((thursday.0 - first_thursday) / 7 + 1) as f64
+        }
+        "epoch" => match v {
+            Value::Timestamp(t) => t.0 as f64 / 1_000_000.0,
+            Value::Timestamptz(t) => t.micros_utc as f64 / 1_000_000.0,
+            Value::Date(d) => d.0 as f64 * 86_400.0,
+            _ => {
+                return Err(VaziError::invalid(
+                    "extract(epoch) needs a timestamp or date",
+                ))
+            }
+        },
+        other => {
+            return Err(VaziError::invalid(format!(
+                "unsupported extract field {other}"
+            )))
+        }
+    };
+    if out.fract() == 0.0 && out.abs() < 9.0e15 {
+        Ok(Value::Int64(out as i64))
+    } else {
+        Ok(Value::Float64(out))
+    }
+}
+
+/// age(end, start): symbolic years/months/days interval, Postgres-style
+/// borrowing (months borrow 30-day... actually the length of the start
+/// month; we use the start month's length).
+fn age_interval(end: &Value, start: &Value) -> Result<Value> {
+    let (ey, em, ed, emicros) = date_parts(end)?;
+    let (sy, sm, sd, smicros) = date_parts(start)?;
+    let mut years = ey - sy;
+    let mut months = em as i32 - sm as i32;
+    let mut days = ed as i32 - sd as i32;
+    let mut micros = emicros - smicros;
+    if micros < 0 {
+        micros += 86_400_000_000;
+        days -= 1;
+    }
+    if days < 0 {
+        // Borrow the length of the month preceding the end month.
+        let (py, pm) = if em == 1 { (ey - 1, 12) } else { (ey, em - 1) };
+        let month_len = {
+            let first = vazi_types::Date::from_ymd(py, pm, 1)?;
+            let (ny, nm) = if pm == 12 { (py + 1, 1) } else { (py, pm + 1) };
+            let next = vazi_types::Date::from_ymd(ny, nm, 1)?;
+            next.0 - first.0
+        };
+        days += month_len;
+        months -= 1;
+    }
+    if months < 0 {
+        months += 12;
+        years -= 1;
+    }
+    Ok(Value::Interval(Interval {
+        months: years * 12 + months,
+        micros: days as i64 * 86_400_000_000 + micros,
+    }))
+}
+
+const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(B64[(n >> 18) as usize & 63] as char);
+        out.push(B64[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            B64[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn base64_decode(text: &str) -> Result<Vec<u8>> {
+    let clean: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !clean.len().is_multiple_of(4) {
+        return Err(VaziError::invalid("invalid base64 input length"));
+    }
+    let val = |b: u8| -> Result<u32> {
+        match b {
+            b'A'..=b'Z' => Ok((b - b'A') as u32),
+            b'a'..=b'z' => Ok((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Ok((b - b'0' + 52) as u32),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(VaziError::invalid("invalid base64 character")),
+        }
+    };
+    let mut out = Vec::new();
+    for (i, chunk) in clean.chunks(4).enumerate() {
+        let last = (i + 1) * 4 == clean.len();
+        let pad = chunk.iter().filter(|b| **b == b'=').count();
+        if pad > 0 && (!last || pad > 2) {
+            return Err(VaziError::invalid("invalid base64 padding"));
+        }
+        let mut n: u32 = 0;
+        for (j, b) in chunk.iter().enumerate() {
+            n |= if *b == b'=' { 0 } else { val(*b)? } << (18 - 6 * j);
+        }
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(n as u8);
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1544,6 +3011,194 @@ fn const_value(expr: &Expr, params: &[Value]) -> Option<Value> {
     }
 }
 
+/// generate_series / unnest in FROM. Arguments are evaluated once with
+/// no row context (no LATERAL): column references error clearly.
+fn materialize_from_function(
+    r: &crate::parser::TableRef,
+    func_args: &[Expr],
+    params: &[Value],
+) -> Result<Materialized> {
+    let mut vals = Vec::with_capacity(func_args.len());
+    for arg in func_args {
+        let mut refs_out = Vec::new();
+        arg.column_refs(&mut refs_out);
+        if !refs_out.is_empty() {
+            return Err(VaziError::invalid(format!(
+                "{}() in FROM cannot reference columns (LATERAL is not supported)",
+                r.name
+            )));
+        }
+        vals.push(eval(arg, None, None, params)?);
+    }
+    let (default_cols, rows): (Vec<String>, Vec<Vec<Value>>) = match r.name.as_str() {
+        "generate_series" => {
+            if vals.len() < 2 || vals.len() > 3 {
+                return Err(VaziError::invalid("generate_series(start, stop[, step])"));
+            }
+            if vals.contains(&Value::Null) {
+                return Ok(Materialized {
+                    columns: vec!["generate_series".into()],
+                    rows: Vec::new(),
+                    label: "Function".into(),
+                });
+            }
+            let int = |v: &Value| match v {
+                Value::Int64(n) => Some(*n),
+                Value::Int32(n) => Some(*n as i64),
+                Value::Int16(n) => Some(*n as i64),
+                _ => None,
+            };
+            let rows: Vec<Vec<Value>> = if let (Some(start), Some(stop)) =
+                (int(&vals[0]), int(&vals[1]))
+            {
+                let step = if vals.len() == 3 {
+                    int(&vals[2]).ok_or_else(|| {
+                        VaziError::invalid("generate_series step must be an integer")
+                    })?
+                } else {
+                    // Postgres default step is +1 (empty when start > stop).
+                    1
+                };
+                if step == 0 {
+                    return Err(VaziError::invalid("generate_series step must not be zero"));
+                }
+                let mut out = Vec::new();
+                let mut cur = start;
+                loop {
+                    if (step > 0 && cur > stop) || (step < 0 && cur < stop) {
+                        break;
+                    }
+                    out.push(vec![Value::Int64(cur)]);
+                    if out.len() > 1_000_000 {
+                        return Err(VaziError::invalid(
+                            "generate_series result too large (over 1,000,000 rows)",
+                        ));
+                    }
+                    match cur.checked_add(step) {
+                        Some(next) => cur = next,
+                        None => break,
+                    }
+                }
+                out
+            } else {
+                // Timestamp/date series with an interval step.
+                let to_micros = |v: &Value| -> Result<(i64, bool)> {
+                    match v {
+                        Value::Timestamp(t) => Ok((t.0, false)),
+                        Value::Date(d) => Ok((d.0 as i64 * 86_400_000_000, true)),
+                        other => Err(VaziError::new(
+                            ErrorCode::TypeMismatch,
+                            format!("generate_series needs integers or timestamps, got {other:?}"),
+                        )),
+                    }
+                };
+                let (start, start_is_date) = to_micros(&vals[0])?;
+                let (stop, _) = to_micros(&vals[1])?;
+                if vals.len() != 3 {
+                    return Err(VaziError::invalid(
+                        "generate_series over timestamps needs an interval step",
+                    ));
+                }
+                let step = match &vals[2] {
+                    Value::Interval(iv) => iv.micros + iv.months as i64 * 30 * 86_400_000_000,
+                    other => {
+                        return Err(VaziError::new(
+                            ErrorCode::TypeMismatch,
+                            format!("generate_series step must be an interval, got {other:?}"),
+                        ))
+                    }
+                };
+                if step == 0 {
+                    return Err(VaziError::invalid("generate_series step must not be zero"));
+                }
+                let mut out = Vec::new();
+                let mut cur = start;
+                loop {
+                    if (step > 0 && cur > stop) || (step < 0 && cur < stop) {
+                        break;
+                    }
+                    out.push(vec![if start_is_date {
+                        Value::Date(vazi_types::Date(cur.div_euclid(86_400_000_000) as i32))
+                    } else {
+                        Value::Timestamp(Timestamp(cur))
+                    }]);
+                    if out.len() > 1_000_000 {
+                        return Err(VaziError::invalid(
+                            "generate_series result too large (over 1,000,000 rows)",
+                        ));
+                    }
+                    match cur.checked_add(step) {
+                        Some(next) => cur = next,
+                        None => break,
+                    }
+                }
+                out
+            };
+            (vec!["generate_series".to_string()], rows)
+        }
+        "unnest" => {
+            if vals.is_empty() {
+                return Err(VaziError::invalid("unnest(array[, array...])"));
+            }
+            let mut arrays: Vec<Vec<Value>> = Vec::new();
+            for v in &vals {
+                match v {
+                    Value::Array(items) => arrays.push(items.clone()),
+                    Value::Null => arrays.push(Vec::new()),
+                    other => {
+                        return Err(VaziError::new(
+                            ErrorCode::TypeMismatch,
+                            format!("unnest needs arrays, got {other:?}"),
+                        ))
+                    }
+                }
+            }
+            let len = arrays.iter().map(|a| a.len()).max().unwrap_or(0);
+            let rows: Vec<Vec<Value>> = (0..len)
+                .map(|i| {
+                    arrays
+                        .iter()
+                        .map(|a| a.get(i).cloned().unwrap_or(Value::Null))
+                        .collect()
+                })
+                .collect();
+            let cols = (0..arrays.len())
+                .map(|i| {
+                    if i == 0 {
+                        "unnest".to_string()
+                    } else {
+                        format!("unnest_{}", i + 1)
+                    }
+                })
+                .collect();
+            (cols, rows)
+        }
+        other => {
+            return Err(VaziError::invalid(format!(
+                "function {other}() cannot be used in FROM (supported: generate_series, unnest)"
+            )))
+        }
+    };
+    let columns = if r.column_aliases.is_empty() {
+        default_cols
+    } else {
+        if r.column_aliases.len() != default_cols.len() {
+            return Err(VaziError::invalid(format!(
+                "{}() returns {} column(s) but {} aliases were given",
+                r.name,
+                default_cols.len(),
+                r.column_aliases.len()
+            )));
+        }
+        r.column_aliases.clone()
+    };
+    Ok(Materialized {
+        columns,
+        rows,
+        label: "Function".into(),
+    })
+}
+
 pub fn build_plans(
     catalog: &Catalog,
     select: &SelectStmt,
@@ -1572,6 +3227,12 @@ pub fn build_plans_with_sources(
                 rows: vec![Vec::new()],
                 label: "Result".into(),
             }));
+            continue;
+        }
+        if let Some(func_args) = &r.func_args {
+            let source = materialize_from_function(r, func_args, params)?;
+            tables.push((r.alias.clone(), synthetic_table(&r.name, &source.columns)));
+            plan_sources.push(Some(source));
             continue;
         }
         if let Some(source) = sources
@@ -1624,7 +3285,7 @@ pub fn build_plans_with_sources(
     if let Some(h) = &select.having {
         all_exprs.push(h);
     }
-    for (e, _) in &select.order_by {
+    for (e, _, _) in &select.order_by {
         all_exprs.push(e);
     }
     // Phase D developer-experience fix: validate column references at plan
@@ -1671,8 +3332,19 @@ pub fn build_plans_with_sources(
                     shallow_refs(lo, out);
                     shallow_refs(hi, out);
                 }
-                Expr::Func { args, .. } => {
+                Expr::Func {
+                    args,
+                    filter,
+                    agg_order,
+                    ..
+                } => {
                     for a in args {
+                        shallow_refs(a, out);
+                    }
+                    if let Some(f) = filter {
+                        shallow_refs(f, out);
+                    }
+                    for (a, _, _) in agg_order {
                         shallow_refs(a, out);
                     }
                 }
@@ -1684,13 +3356,24 @@ pub fn build_plans_with_sources(
                     args,
                     partition_by,
                     order_by,
+                    frame,
                     ..
                 } => {
                     for a in args.iter().chain(partition_by) {
                         shallow_refs(a, out);
                     }
-                    for (a, _) in order_by {
+                    for (a, _, _) in order_by {
                         shallow_refs(a, out);
+                    }
+                    if let Some(frame) = frame {
+                        for bound in [&frame.start, &frame.end] {
+                            match bound {
+                                FrameBound::Preceding(e) | FrameBound::Following(e) => {
+                                    shallow_refs(e, out)
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
                 Expr::ArrayLiteral(items) => {
@@ -1715,7 +3398,23 @@ pub fn build_plans_with_sources(
                     }
                 }
                 Expr::InSubquery { expr, .. } => shallow_refs(expr, out),
-                Expr::Subquery(_) | Expr::Exists(_) | Expr::Literal(_) | Expr::Param(_) => {}
+                Expr::IsDistinct { expr, other, .. }
+                | Expr::AnyAll {
+                    expr, array: other, ..
+                } => {
+                    shallow_refs(expr, out);
+                    shallow_refs(other, out);
+                }
+                Expr::IsBool { expr, .. } => shallow_refs(expr, out),
+                Expr::Subscript { expr, index } => {
+                    shallow_refs(expr, out);
+                    shallow_refs(index, out);
+                }
+                Expr::Subquery(_)
+                | Expr::Exists(_)
+                | Expr::Literal(_)
+                | Expr::Param(_)
+                | Expr::Default => {}
             }
         }
         let check = |expr: &Expr, allow_alias: bool| -> Result<()> {
@@ -1777,7 +3476,7 @@ pub fn build_plans_with_sources(
         if let Some(h) = &select.having {
             check(h, true)?;
         }
-        for (e, _) in &select.order_by {
+        for (e, _, _) in &select.order_by {
             check(e, true)?;
         }
     }
@@ -1950,7 +3649,9 @@ pub fn build_plans_with_sources(
         let index = best.map(|(_, idx, bounds, desc)| (idx, bounds, desc));
 
         let active = table.active_columns();
-        let need_all = star_all || star_aliases.iter().any(|a| a.eq_ignore_ascii_case(alias));
+        let need_all = star_all
+            || star_aliases.iter().any(|a| a.eq_ignore_ascii_case(alias))
+            || select.joins.iter().any(|j| j.natural);
         let needed: Vec<ColumnDef> = if need_all {
             active.iter().map(|c| (*c).clone()).collect()
         } else {
@@ -2431,7 +4132,7 @@ pub(crate) fn project_unit(
         }
     }
     let mut keys = Vec::new();
-    for (expr, _) in &select.order_by {
+    for (expr, _, _) in &select.order_by {
         let key = match expr {
             Expr::Literal(Value::Int64(n)) if *n >= 1 && (*n as usize) <= out_row.len() => {
                 out_row[*n as usize - 1].clone()
@@ -2520,10 +4221,25 @@ fn expr_has_subquery(expr: &Expr) -> bool {
         Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists(_) => true,
         Expr::Unary { expr, .. }
         | Expr::IsNull { expr, .. }
+        | Expr::IsBool { expr, .. }
         | Expr::Cast { expr, .. }
         | Expr::Collate { expr, .. }
         | Expr::AtTimeZone { expr, .. } => expr_has_subquery(expr),
-        Expr::Binary { left, right, .. } => expr_has_subquery(left) || expr_has_subquery(right),
+        Expr::Binary { left, right, .. }
+        | Expr::IsDistinct {
+            expr: left,
+            other: right,
+            ..
+        }
+        | Expr::AnyAll {
+            expr: left,
+            array: right,
+            ..
+        }
+        | Expr::Subscript {
+            expr: left,
+            index: right,
+        } => expr_has_subquery(left) || expr_has_subquery(right),
         Expr::In { expr, list, .. } => {
             expr_has_subquery(expr) || list.iter().any(expr_has_subquery)
         }
@@ -2531,7 +4247,17 @@ fn expr_has_subquery(expr: &Expr) -> bool {
         Expr::Between { expr, lo, hi, .. } => {
             expr_has_subquery(expr) || expr_has_subquery(lo) || expr_has_subquery(hi)
         }
-        Expr::Func { args, .. } | Expr::ArrayLiteral(args) => args.iter().any(expr_has_subquery),
+        Expr::Func {
+            args,
+            filter,
+            agg_order,
+            ..
+        } => {
+            args.iter().any(expr_has_subquery)
+                || filter.as_deref().map(expr_has_subquery).unwrap_or(false)
+                || agg_order.iter().any(|(e, _, _)| expr_has_subquery(e))
+        }
+        Expr::ArrayLiteral(args) => args.iter().any(expr_has_subquery),
         Expr::Window {
             args,
             partition_by,
@@ -2540,7 +4266,7 @@ fn expr_has_subquery(expr: &Expr) -> bool {
         } => {
             args.iter().any(expr_has_subquery)
                 || partition_by.iter().any(expr_has_subquery)
-                || order_by.iter().any(|(e, _)| expr_has_subquery(e))
+                || order_by.iter().any(|(e, _, _)| expr_has_subquery(e))
         }
         Expr::JsonOp { expr, path, .. } => expr_has_subquery(expr) || expr_has_subquery(path),
         Expr::Case {
@@ -2554,7 +4280,7 @@ fn expr_has_subquery(expr: &Expr) -> bool {
                     .any(|(a, b)| expr_has_subquery(a) || expr_has_subquery(b))
                 || else_.as_deref().map(expr_has_subquery).unwrap_or(false)
         }
-        Expr::Literal(_) | Expr::Param(_) | Expr::Column { .. } => false,
+        Expr::Literal(_) | Expr::Param(_) | Expr::Column { .. } | Expr::Default => false,
     }
 }
 
@@ -2691,10 +4417,12 @@ pub fn resolve_subqueries(
             expr,
             pattern,
             negated,
+            ilike,
         } => Expr::Like {
             expr: Box::new(rec(expr)?),
             pattern: Box::new(rec(pattern)?),
             negated: *negated,
+            ilike: *ilike,
         },
         Expr::Between {
             expr,
@@ -2707,10 +4435,95 @@ pub fn resolve_subqueries(
             hi: Box::new(rec(hi)?),
             negated: *negated,
         },
-        Expr::Func { name, args, star } => Expr::Func {
+        Expr::Func {
+            name,
+            args,
+            star,
+            distinct,
+            filter,
+            agg_order,
+        } => Expr::Func {
             name: name.clone(),
             args: args.iter().map(&rec).collect::<Result<Vec<_>>>()?,
             star: *star,
+            distinct: *distinct,
+            filter: match filter {
+                Some(f) => Some(Box::new(rec(f)?)),
+                None => None,
+            },
+            agg_order: agg_order
+                .iter()
+                .map(|(e, asc, nf)| Ok((rec(e)?, *asc, *nf)))
+                .collect::<Result<Vec<_>>>()?,
+        },
+        Expr::IsDistinct {
+            expr,
+            other,
+            negated,
+        } => Expr::IsDistinct {
+            expr: Box::new(rec(expr)?),
+            other: Box::new(rec(other)?),
+            negated: *negated,
+        },
+        Expr::IsBool {
+            expr,
+            kind,
+            negated,
+        } => Expr::IsBool {
+            expr: Box::new(rec(expr)?),
+            kind: *kind,
+            negated: *negated,
+        },
+        Expr::AnyAll {
+            expr,
+            op,
+            array,
+            all,
+        } => Expr::AnyAll {
+            expr: Box::new(rec(expr)?),
+            op: *op,
+            array: Box::new(rec(array)?),
+            all: *all,
+        },
+        Expr::Subscript { expr, index } => Expr::Subscript {
+            expr: Box::new(rec(expr)?),
+            index: Box::new(rec(index)?),
+        },
+        Expr::Case {
+            operand,
+            whens,
+            else_,
+        } => Expr::Case {
+            operand: match operand {
+                Some(e) => Some(Box::new(rec(e)?)),
+                None => None,
+            },
+            whens: whens
+                .iter()
+                .map(|(a, b)| Ok((rec(a)?, rec(b)?)))
+                .collect::<Result<Vec<_>>>()?,
+            else_: match else_ {
+                Some(e) => Some(Box::new(rec(e)?)),
+                None => None,
+            },
+        },
+        Expr::Window {
+            name,
+            args,
+            star,
+            partition_by,
+            order_by,
+            frame,
+        } => Expr::Window {
+            name: name.clone(),
+            args: args.iter().map(&rec).collect::<Result<Vec<_>>>()?,
+            star: *star,
+            partition_by: partition_by.iter().map(&rec).collect::<Result<Vec<_>>>()?,
+            order_by: order_by
+                .iter()
+                .map(|(e, asc, nf)| Ok((rec(e)?, *asc, *nf)))
+                .collect::<Result<Vec<_>>>()?,
+            frame: frame.clone(),
         },
         Expr::JsonOp {
             expr,
@@ -2817,10 +4630,12 @@ fn substitute_outer(
                 expr,
                 pattern,
                 negated,
+                ilike,
             } => Expr::Like {
                 expr: Box::new(subst_expr(expr, outer, own_columns, own_aliases)),
                 pattern: Box::new(subst_expr(pattern, outer, own_columns, own_aliases)),
                 negated: *negated,
+                ilike: *ilike,
             },
             Expr::Between {
                 expr,
@@ -2833,13 +4648,106 @@ fn substitute_outer(
                 hi: Box::new(subst_expr(hi, outer, own_columns, own_aliases)),
                 negated: *negated,
             },
-            Expr::Func { name, args, star } => Expr::Func {
+            Expr::Func {
+                name,
+                args,
+                star,
+                distinct,
+                filter,
+                agg_order,
+            } => Expr::Func {
                 name: name.clone(),
                 args: args
                     .iter()
                     .map(|e| subst_expr(e, outer, own_columns, own_aliases))
                     .collect(),
                 star: *star,
+                distinct: *distinct,
+                filter: filter
+                    .as_ref()
+                    .map(|f| Box::new(subst_expr(f, outer, own_columns, own_aliases))),
+                agg_order: agg_order
+                    .iter()
+                    .map(|(e, asc, nf)| (subst_expr(e, outer, own_columns, own_aliases), *asc, *nf))
+                    .collect(),
+            },
+            Expr::IsDistinct {
+                expr,
+                other,
+                negated,
+            } => Expr::IsDistinct {
+                expr: Box::new(subst_expr(expr, outer, own_columns, own_aliases)),
+                other: Box::new(subst_expr(other, outer, own_columns, own_aliases)),
+                negated: *negated,
+            },
+            Expr::IsBool {
+                expr,
+                kind,
+                negated,
+            } => Expr::IsBool {
+                expr: Box::new(subst_expr(expr, outer, own_columns, own_aliases)),
+                kind: *kind,
+                negated: *negated,
+            },
+            Expr::AnyAll {
+                expr,
+                op,
+                array,
+                all,
+            } => Expr::AnyAll {
+                expr: Box::new(subst_expr(expr, outer, own_columns, own_aliases)),
+                op: *op,
+                array: Box::new(subst_expr(array, outer, own_columns, own_aliases)),
+                all: *all,
+            },
+            Expr::Subscript { expr, index } => Expr::Subscript {
+                expr: Box::new(subst_expr(expr, outer, own_columns, own_aliases)),
+                index: Box::new(subst_expr(index, outer, own_columns, own_aliases)),
+            },
+            Expr::Case {
+                operand,
+                whens,
+                else_,
+            } => Expr::Case {
+                operand: operand
+                    .as_ref()
+                    .map(|e| Box::new(subst_expr(e, outer, own_columns, own_aliases))),
+                whens: whens
+                    .iter()
+                    .map(|(a, b)| {
+                        (
+                            subst_expr(a, outer, own_columns, own_aliases),
+                            subst_expr(b, outer, own_columns, own_aliases),
+                        )
+                    })
+                    .collect(),
+                else_: else_
+                    .as_ref()
+                    .map(|e| Box::new(subst_expr(e, outer, own_columns, own_aliases))),
+            },
+            Expr::Window {
+                name,
+                args,
+                star,
+                partition_by,
+                order_by,
+                frame,
+            } => Expr::Window {
+                name: name.clone(),
+                args: args
+                    .iter()
+                    .map(|e| subst_expr(e, outer, own_columns, own_aliases))
+                    .collect(),
+                star: *star,
+                partition_by: partition_by
+                    .iter()
+                    .map(|e| subst_expr(e, outer, own_columns, own_aliases))
+                    .collect(),
+                order_by: order_by
+                    .iter()
+                    .map(|(e, asc, nf)| (subst_expr(e, outer, own_columns, own_aliases), *asc, *nf))
+                    .collect(),
+                frame: frame.clone(),
             },
             Expr::JsonOp {
                 expr,
@@ -2891,27 +4799,6 @@ fn substitute_outer(
                 )),
                 negated: *negated,
             },
-            Expr::Case {
-                operand,
-                whens,
-                else_,
-            } => Expr::Case {
-                operand: operand
-                    .as_ref()
-                    .map(|e| Box::new(subst_expr(e, outer, own_columns, own_aliases))),
-                whens: whens
-                    .iter()
-                    .map(|(a, b)| {
-                        (
-                            subst_expr(a, outer, own_columns, own_aliases),
-                            subst_expr(b, outer, own_columns, own_aliases),
-                        )
-                    })
-                    .collect(),
-                else_: else_
-                    .as_ref()
-                    .map(|e| Box::new(subst_expr(e, outer, own_columns, own_aliases))),
-            },
             other => other.clone(),
         }
     }
@@ -2944,7 +4831,7 @@ fn substitute_outer(
         out.order_by = out
             .order_by
             .iter()
-            .map(|(e, asc)| (subst_expr(e, outer, own_columns, own_aliases), *asc))
+            .map(|(e, asc, nf)| (subst_expr(e, outer, own_columns, own_aliases), *asc, *nf))
             .collect();
         out
     }
@@ -2978,7 +4865,13 @@ fn execute_recursive_cte(
             cte.name
         )));
     }
-    let (all, recursive_part) = &body.unions[0];
+    let (op, all, recursive_part) = &body.unions[0];
+    if *op != SetOp::Union {
+        return Err(VaziError::invalid(format!(
+            "recursive CTE {} must use UNION or UNION ALL, not INTERSECT/EXCEPT",
+            cte.name
+        )));
+    }
     let mut anchor = body.clone();
     anchor.unions = Vec::new();
     anchor.ctes = Vec::new();
@@ -3082,12 +4975,43 @@ fn collect_windows(select: &SelectStmt) -> Vec<Expr> {
             }
             Expr::Unary { expr, .. }
             | Expr::IsNull { expr, .. }
+            | Expr::IsBool { expr, .. }
             | Expr::Cast { expr, .. }
             | Expr::Collate { expr, .. }
             | Expr::AtTimeZone { expr, .. } => walk(expr, out),
-            Expr::Binary { left, right, .. } => {
+            Expr::Binary { left, right, .. }
+            | Expr::IsDistinct {
+                expr: left,
+                other: right,
+                ..
+            }
+            | Expr::AnyAll {
+                expr: left,
+                array: right,
+                ..
+            }
+            | Expr::Subscript {
+                expr: left,
+                index: right,
+            } => {
                 walk(left, out);
                 walk(right, out);
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_,
+            } => {
+                if let Some(e) = operand {
+                    walk(e, out);
+                }
+                for (a, b) in whens {
+                    walk(a, out);
+                    walk(b, out);
+                }
+                if let Some(e) = else_ {
+                    walk(e, out);
+                }
             }
             Expr::In { expr, list, .. } => {
                 walk(expr, out);
@@ -3104,7 +5028,23 @@ fn collect_windows(select: &SelectStmt) -> Vec<Expr> {
                 walk(lo, out);
                 walk(hi, out);
             }
-            Expr::Func { args, .. } | Expr::ArrayLiteral(args) => {
+            Expr::Func {
+                args,
+                filter,
+                agg_order,
+                ..
+            } => {
+                for e in args {
+                    walk(e, out);
+                }
+                if let Some(f) = filter {
+                    walk(f, out);
+                }
+                for (e, _, _) in agg_order {
+                    walk(e, out);
+                }
+            }
+            Expr::ArrayLiteral(args) => {
                 for e in args {
                     walk(e, out);
                 }
@@ -3122,7 +5062,7 @@ fn collect_windows(select: &SelectStmt) -> Vec<Expr> {
             walk(e, &mut out);
         }
     }
-    for (e, _) in &select.order_by {
+    for (e, _, _) in &select.order_by {
         walk(e, &mut out);
     }
     out
@@ -3162,10 +5102,61 @@ fn substitute_windows(expr: &Expr, values: &HashMap<String, Value>) -> Expr {
             expr,
             pattern,
             negated,
+            ilike,
         } => Expr::Like {
             expr: Box::new(substitute_windows(expr, values)),
             pattern: Box::new(substitute_windows(pattern, values)),
             negated: *negated,
+            ilike: *ilike,
+        },
+        Expr::IsDistinct {
+            expr,
+            other,
+            negated,
+        } => Expr::IsDistinct {
+            expr: Box::new(substitute_windows(expr, values)),
+            other: Box::new(substitute_windows(other, values)),
+            negated: *negated,
+        },
+        Expr::IsBool {
+            expr,
+            kind,
+            negated,
+        } => Expr::IsBool {
+            expr: Box::new(substitute_windows(expr, values)),
+            kind: *kind,
+            negated: *negated,
+        },
+        Expr::AnyAll {
+            expr,
+            op,
+            array,
+            all,
+        } => Expr::AnyAll {
+            expr: Box::new(substitute_windows(expr, values)),
+            op: *op,
+            array: Box::new(substitute_windows(array, values)),
+            all: *all,
+        },
+        Expr::Subscript { expr, index } => Expr::Subscript {
+            expr: Box::new(substitute_windows(expr, values)),
+            index: Box::new(substitute_windows(index, values)),
+        },
+        Expr::Case {
+            operand,
+            whens,
+            else_,
+        } => Expr::Case {
+            operand: operand
+                .as_ref()
+                .map(|e| Box::new(substitute_windows(e, values))),
+            whens: whens
+                .iter()
+                .map(|(a, b)| (substitute_windows(a, values), substitute_windows(b, values)))
+                .collect(),
+            else_: else_
+                .as_ref()
+                .map(|e| Box::new(substitute_windows(e, values))),
         },
         Expr::Between {
             expr,
@@ -3178,10 +5169,25 @@ fn substitute_windows(expr: &Expr, values: &HashMap<String, Value>) -> Expr {
             hi: Box::new(substitute_windows(hi, values)),
             negated: *negated,
         },
-        Expr::Func { name, args, star } => Expr::Func {
+        Expr::Func {
+            name,
+            args,
+            star,
+            distinct,
+            filter,
+            agg_order,
+        } => Expr::Func {
             name: name.clone(),
             args: args.iter().map(|e| substitute_windows(e, values)).collect(),
             star: *star,
+            distinct: *distinct,
+            filter: filter
+                .as_ref()
+                .map(|f| Box::new(substitute_windows(f, values))),
+            agg_order: agg_order
+                .iter()
+                .map(|(e, asc, nf)| (substitute_windows(e, values), *asc, *nf))
+                .collect(),
         },
         Expr::JsonOp {
             expr,
@@ -3208,36 +5214,15 @@ fn substitute_windows(expr: &Expr, values: &HashMap<String, Value>) -> Expr {
 
 /// Compare two window ORDER BY key vectors with per-key direction.
 /// NULLs sort last for ASC, first for DESC (Postgres default).
-fn compare_window_keys(a: &[Value], b: &[Value], dirs: &[bool]) -> Result<Ordering> {
+fn compare_window_keys_nf(
+    a: &[Value],
+    b: &[Value],
+    dirs: &[bool],
+    nulls_first: &[Option<bool>],
+) -> Result<Ordering> {
     for (i, asc) in dirs.iter().enumerate() {
-        let (x, y) = (&a[i], &b[i]);
-        let ord = match (x == &Value::Null, y == &Value::Null) {
-            (true, true) => Ordering::Equal,
-            (true, false) => {
-                if *asc {
-                    Ordering::Greater
-                } else {
-                    Ordering::Less
-                }
-            }
-            (false, true) => {
-                if *asc {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                }
-            }
-            (false, false) => match compare_values(x, y)? {
-                Some(o) => {
-                    if *asc {
-                        o
-                    } else {
-                        o.reverse()
-                    }
-                }
-                None => Ordering::Equal,
-            },
-        };
+        let nf = nulls_first.get(i).copied().flatten();
+        let ord = compare_for_sort(&a[i], &b[i], *asc, nf)?;
         if ord != Ordering::Equal {
             return Ok(ord);
         }
@@ -3252,11 +5237,41 @@ fn compare_window_keys(a: &[Value], b: &[Value], dirs: &[bool]) -> Result<Orderi
 ///
 /// Supported: ROW_NUMBER, RANK, DENSE_RANK, LAG/LEAD(expr[, offset[,
 /// default]]), NTILE(n), FIRST_VALUE/LAST_VALUE, and aggregates
-/// COUNT/SUM/AVG/MIN/MAX as window functions. Aggregate frame is the
-/// Postgres default: whole partition without OVER ORDER BY; with ORDER
-/// BY, RANGE UNBOUNDED PRECEDING .. CURRENT ROW including peers (rows
-/// whose ORDER BY keys are equal). Explicit frames are rejected by the
-/// parser, never silently ignored.
+/// aggregates as window functions. Default frame is the Postgres
+/// default: whole partition without OVER ORDER BY; with ORDER BY,
+/// RANGE UNBOUNDED PRECEDING .. CURRENT ROW including peers.
+/// Explicit ROWS/RANGE/GROUPS frames with EXCLUDE are honoured.
+#[allow(clippy::too_many_arguments)]
+fn nth_value_arg(
+    db: &VaziDb,
+    txn: TxnId,
+    catalog: &Catalog,
+    expr: &Expr,
+    unit: &(CtxRow, Option<Vec<CtxRow>>),
+    params: &[Value],
+    pinned_revision: Option<RevisionId>,
+    sources: &Sources,
+) -> Result<usize> {
+    let v = eval_resolved(
+        db,
+        txn,
+        catalog,
+        expr,
+        Some(&unit.0),
+        unit.1.as_deref(),
+        params,
+        pinned_revision,
+        sources,
+    )?;
+    match v {
+        Value::Int64(x) if x > 0 => Ok(x as usize),
+        Value::Int32(x) if x > 0 => Ok(x as usize),
+        other => Err(VaziError::invalid(format!(
+            "nth_value() position must be a positive integer, got {other:?}"
+        ))),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_windows(
     db: &VaziDb,
@@ -3276,6 +5291,7 @@ fn compute_windows(
             star,
             partition_by,
             order_by,
+            frame,
         } = window
         else {
             continue;
@@ -3306,14 +5322,15 @@ fn compute_windows(
             });
             partitions[idx].push(i);
         }
-        let dirs: Vec<bool> = order_by.iter().map(|(_, asc)| *asc).collect();
+        let dirs: Vec<bool> = order_by.iter().map(|(_, asc, _)| *asc).collect();
+        let nulls_first: Vec<Option<bool>> = order_by.iter().map(|(_, _, nf)| *nf).collect();
         for partition in partitions {
             // Order keys per unit in this partition.
             let mut keyed: Vec<(usize, Vec<Value>)> = Vec::new();
             for &i in &partition {
                 let (rep, group) = &units[i];
                 let mut keys = Vec::new();
-                for (e, _) in order_by {
+                for (e, _, _) in order_by {
                     keys.push(eval_resolved(
                         db,
                         txn,
@@ -3331,15 +5348,17 @@ fn compute_windows(
             // Stable sort: ties keep input order (row_number among peers
             // is unspecified in SQL, but deterministic here).
             let mut sort_err: Option<VaziError> = None;
-            keyed.sort_by(|a, b| match compare_window_keys(&a.1, &b.1, &dirs) {
-                Ok(o) => o,
-                Err(e) => {
-                    if sort_err.is_none() {
-                        sort_err = Some(e);
+            keyed.sort_by(
+                |a, b| match compare_window_keys_nf(&a.1, &b.1, &dirs, &nulls_first) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        if sort_err.is_none() {
+                            sort_err = Some(e);
+                        }
+                        Ordering::Equal
                     }
-                    Ordering::Equal
-                }
-            });
+                },
+            );
             if let Some(e) = sort_err {
                 return Err(e);
             }
@@ -3351,8 +5370,12 @@ fn compute_windows(
             while pos < n {
                 let mut end = pos;
                 while end + 1 < n
-                    && compare_window_keys(&keyed[end + 1].1, &keyed[pos].1, &dirs)?
-                        == Ordering::Equal
+                    && compare_window_keys_nf(
+                        &keyed[end + 1].1,
+                        &keyed[pos].1,
+                        &dirs,
+                        &nulls_first,
+                    )? == Ordering::Equal
                 {
                     end += 1;
                 }
@@ -3361,6 +5384,218 @@ fn compute_windows(
                 }
                 pos = end + 1;
             }
+            let mut peer_start = vec![0usize; n];
+            let mut group_ord = vec![0usize; n];
+            {
+                let mut start = 0usize;
+                let mut ord = 0usize;
+                for p in 0..n {
+                    if p > 0 && peer_end[p - 1] < p {
+                        start = p;
+                        ord += 1;
+                    }
+                    peer_start[p] = start;
+                    group_ord[p] = ord;
+                }
+            }
+            let group_count = if n == 0 { 0 } else { group_ord[n - 1] + 1 };
+            // Positions of the explicit frame for row p (empty vec =
+            // empty frame). Default frame (None) is handled by the
+            // historical code paths below, byte-identical.
+            let frame_positions = |p: usize,
+                                   eval_bound: &dyn Fn(&Expr) -> Result<Value>|
+             -> Result<Vec<usize>> {
+                let frame = frame.as_ref().unwrap();
+                let offset_int = |e: &Expr| -> Result<i64> {
+                    match eval_bound(e)? {
+                        Value::Int64(x) if x >= 0 => Ok(x),
+                        Value::Int32(x) if x >= 0 => Ok(x as i64),
+                        Value::Int16(x) if x >= 0 => Ok(x as i64),
+                        Value::Null => {
+                            Err(VaziError::invalid("window frame offset must not be NULL"))
+                        }
+                        other => Err(VaziError::invalid(format!(
+                            "window frame offset must be a non-negative integer, got {other:?}"
+                        ))),
+                    }
+                };
+                // Range-offset threshold comparison helper.
+                let range_bound_pos = |bound: &FrameBound,
+                                       is_start: bool|
+                 -> Result<Option<usize>> {
+                    let (expr, preceding) = match bound {
+                        FrameBound::Preceding(e) => (e, true),
+                        FrameBound::Following(e) => (e, false),
+                        _ => return Ok(None),
+                    };
+                    if order_by.len() != 1 {
+                        return Err(VaziError::invalid(
+                            "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column",
+                        ));
+                    }
+                    let asc = dirs[0];
+                    let cur = &keyed[p].1[0];
+                    if *cur == Value::Null {
+                        // NULL ordering value: offset frame is the peer group.
+                        return Ok(Some(if is_start { peer_start[p] } else { peer_end[p] }));
+                    }
+                    let off = eval_bound(expr)?;
+                    if off == Value::Null {
+                        return Err(VaziError::invalid("window frame offset must not be NULL"));
+                    }
+                    // Convert key and offset to a common f64 scale
+                    // (numeric value, or microseconds for temporal).
+                    let key_num = |v: &Value| -> Result<Option<f64>> {
+                        match v {
+                            Value::Null => Ok(None),
+                            Value::Timestamp(t) => Ok(Some(t.0 as f64)),
+                            Value::Timestamptz(t) => Ok(Some(t.micros_utc as f64)),
+                            Value::Date(d) => Ok(Some(d.0 as f64 * 86_400_000_000.0)),
+                            other => match vazi_txn::as_f64(other) {
+                                Some(x) => Ok(Some(x)),
+                                None => Err(VaziError::invalid(format!(
+                                    "RANGE with offset needs a numeric or date/timestamp ORDER BY column, got {other:?}"
+                                ))),
+                            },
+                        }
+                    };
+                    let cur_num = key_num(cur)?.unwrap();
+                    let off_num = match (&off, cur) {
+                        (Value::Interval(iv), Value::Timestamp(_))
+                        | (Value::Interval(iv), Value::Timestamptz(_))
+                        | (Value::Interval(iv), Value::Date(_)) => {
+                            (iv.micros + iv.months as i64 * 30 * 86_400_000_000) as f64
+                        }
+                        (_, Value::Date(_)) => match vazi_txn::as_f64(&off) {
+                            // Integer offset on a date = days.
+                            Some(x) => x * 86_400_000_000.0,
+                            None => {
+                                return Err(VaziError::invalid(
+                                    "RANGE offset for a date ORDER BY must be an interval or integer days",
+                                ))
+                            }
+                        },
+                        _ => match vazi_txn::as_f64(&off) {
+                            Some(x) => x,
+                            None => {
+                                return Err(VaziError::invalid(format!(
+                                    "RANGE frame offset must be numeric, got {off:?}"
+                                )))
+                            }
+                        },
+                    };
+                    if off_num < 0.0 {
+                        return Err(VaziError::invalid(
+                            "window frame offset must not be negative",
+                        ));
+                    }
+                    // Threshold in key space; direction flips with
+                    // ASC/DESC and PRECEDING/FOLLOWING.
+                    let sign = if preceding == asc { -1.0 } else { 1.0 };
+                    let threshold = cur_num + sign * off_num;
+                    // Start bound: first row at-or-after threshold in
+                    // sort order. End bound: last row at-or-before it.
+                    let mut found: Option<usize> = None;
+                    for (pos, item) in keyed.iter().enumerate().take(n) {
+                        let Some(k) = key_num(&item.1[0])? else {
+                            continue;
+                        };
+                        let at_or_after = if asc { k >= threshold } else { k <= threshold };
+                        let at_or_before = if asc { k <= threshold } else { k >= threshold };
+                        if is_start && at_or_after {
+                            found = Some(pos);
+                            break;
+                        }
+                        if !is_start && at_or_before {
+                            found = Some(pos);
+                        }
+                    }
+                    Ok(found)
+                };
+                let start_pos: Option<usize> = match (&frame.kind, &frame.start) {
+                    (_, FrameBound::UnboundedPreceding) => Some(0),
+                    (_, FrameBound::CurrentRow) => Some(match frame.kind {
+                        FrameKind::Rows => p,
+                        _ => peer_start[p],
+                    }),
+                    (FrameKind::Rows, FrameBound::Preceding(e)) => {
+                        Some(p.saturating_sub(offset_int(e)? as usize))
+                    }
+                    (FrameKind::Rows, FrameBound::Following(e)) => {
+                        let pos = p + offset_int(e)? as usize;
+                        if pos < n {
+                            Some(pos)
+                        } else {
+                            None
+                        }
+                    }
+                    (FrameKind::Groups, FrameBound::Preceding(e)) => {
+                        let g = group_ord[p].saturating_sub(offset_int(e)? as usize);
+                        (0..n).find(|&pos| group_ord[pos] == g)
+                    }
+                    (FrameKind::Groups, FrameBound::Following(e)) => {
+                        let g = group_ord[p] + offset_int(e)? as usize;
+                        if g < group_count {
+                            (0..n).find(|&pos| group_ord[pos] == g)
+                        } else {
+                            None
+                        }
+                    }
+                    (FrameKind::Range, bound) => range_bound_pos(bound, true)?,
+                    (_, FrameBound::UnboundedFollowing) => None,
+                };
+                let end_pos: Option<usize> = match (&frame.kind, &frame.end) {
+                    (_, FrameBound::UnboundedFollowing) => Some(n - 1),
+                    (_, FrameBound::CurrentRow) => Some(match frame.kind {
+                        FrameKind::Rows => p,
+                        _ => peer_end[p],
+                    }),
+                    (FrameKind::Rows, FrameBound::Preceding(e)) => {
+                        let off = offset_int(e)? as usize;
+                        if off <= p {
+                            Some(p - off)
+                        } else {
+                            None
+                        }
+                    }
+                    (FrameKind::Rows, FrameBound::Following(e)) => {
+                        Some((p + offset_int(e)? as usize).min(n - 1))
+                    }
+                    (FrameKind::Groups, FrameBound::Preceding(e)) => {
+                        let off = offset_int(e)? as usize;
+                        if off <= group_ord[p] {
+                            let g = group_ord[p] - off;
+                            (0..n).rev().find(|&pos| group_ord[pos] == g)
+                        } else {
+                            None
+                        }
+                    }
+                    (FrameKind::Groups, FrameBound::Following(e)) => {
+                        let g = (group_ord[p] + offset_int(e)? as usize).min(group_count - 1);
+                        (0..n).rev().find(|&pos| group_ord[pos] == g)
+                    }
+                    (FrameKind::Range, bound) => range_bound_pos(bound, false)?,
+                    (_, FrameBound::UnboundedPreceding) => None,
+                };
+                let (Some(start), Some(end)) = (start_pos, end_pos) else {
+                    return Ok(Vec::new());
+                };
+                if start > end {
+                    return Ok(Vec::new());
+                }
+                let mut positions: Vec<usize> = (start..=end).collect();
+                match frame.exclusion {
+                    FrameExclusion::NoOthers => {}
+                    FrameExclusion::CurrentRow => positions.retain(|&pos| pos != p),
+                    FrameExclusion::Group => {
+                        positions.retain(|&pos| group_ord[pos] != group_ord[p])
+                    }
+                    FrameExclusion::Ties => {
+                        positions.retain(|&pos| pos == p || group_ord[pos] != group_ord[p])
+                    }
+                }
+                Ok(positions)
+            };
             // Argument value per position (for lag/lead/first/last).
             let arg_at = |p: usize| -> Result<Value> {
                 if args.is_empty() {
@@ -3483,21 +5718,117 @@ fn compute_windows(
                             }
                         }
                     }
-                    "first_value" => arg_at(0)?,
-                    // With the default frame, LAST_VALUE is the last peer's
-                    // value (Postgres semantics), not the partition's last.
-                    "last_value" => arg_at(peer_end[p])?,
-                    "count" | "sum" | "avg" | "min" | "max" => {
-                        let frame_end = if order_by.is_empty() {
-                            n - 1
+                    "first_value" | "last_value" | "nth_value" => {
+                        if args.is_empty() || (name == "nth_value" && args.len() != 2) {
+                            return Err(VaziError::invalid(format!("{name}() argument count")));
+                        }
+                        if frame.is_none() {
+                            match name.as_str() {
+                                "first_value" => arg_at(0)?,
+                                // Default frame: LAST_VALUE is the last
+                                // peer's value (Postgres semantics).
+                                "last_value" => arg_at(peer_end[p])?,
+                                _ => {
+                                    // NTH_VALUE default frame matches
+                                    // aggregates: whole partition, or
+                                    // RANGE .. CURRENT ROW with ORDER BY.
+                                    let frame_end = if order_by.is_empty() {
+                                        n - 1
+                                    } else {
+                                        peer_end[p]
+                                    };
+                                    let nth = nth_value_arg(
+                                        db,
+                                        txn,
+                                        catalog,
+                                        &args[1],
+                                        &units[keyed[p].0],
+                                        params,
+                                        pinned_revision,
+                                        sources,
+                                    )?;
+                                    if nth >= 1 && nth <= frame_end + 1 {
+                                        arg_at(nth - 1)?
+                                    } else {
+                                        Value::Null
+                                    }
+                                }
+                            }
                         } else {
-                            peer_end[p]
+                            let (rep, group) = &units[keyed[p].0];
+                            let positions = frame_positions(p, &|e| {
+                                eval_resolved(
+                                    db,
+                                    txn,
+                                    catalog,
+                                    e,
+                                    Some(rep),
+                                    group.as_deref(),
+                                    params,
+                                    pinned_revision,
+                                    sources,
+                                )
+                            })?;
+                            match name.as_str() {
+                                "first_value" => match positions.first() {
+                                    Some(&pos) => arg_at(pos)?,
+                                    None => Value::Null,
+                                },
+                                "last_value" => match positions.last() {
+                                    Some(&pos) => arg_at(pos)?,
+                                    None => Value::Null,
+                                },
+                                _ => {
+                                    let nth = nth_value_arg(
+                                        db,
+                                        txn,
+                                        catalog,
+                                        &args[1],
+                                        &units[keyed[p].0],
+                                        params,
+                                        pinned_revision,
+                                        sources,
+                                    )?;
+                                    match positions.get(nth - 1) {
+                                        Some(&pos) => arg_at(pos)?,
+                                        None => Value::Null,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ if crate::parser::is_aggregate_name(name) => {
+                        let frame_rows: Vec<CtxRow> = if frame.is_none() {
+                            let frame_end = if order_by.is_empty() {
+                                n - 1
+                            } else {
+                                peer_end[p]
+                            };
+                            keyed[..=frame_end]
+                                .iter()
+                                .map(|(i, _)| units[*i].0.clone())
+                                .collect()
+                        } else {
+                            let (rep, group) = &units[keyed[p].0];
+                            let positions = frame_positions(p, &|e| {
+                                eval_resolved(
+                                    db,
+                                    txn,
+                                    catalog,
+                                    e,
+                                    Some(rep),
+                                    group.as_deref(),
+                                    params,
+                                    pinned_revision,
+                                    sources,
+                                )
+                            })?;
+                            positions
+                                .iter()
+                                .map(|&pos| units[keyed[pos].0].0.clone())
+                                .collect()
                         };
-                        let frame: Vec<CtxRow> = keyed[..=frame_end]
-                            .iter()
-                            .map(|(i, _)| units[*i].0.clone())
-                            .collect();
-                        eval_func(name, args, *star, None, Some(&frame), params)?
+                        eval_func(name, args, *star, None, Some(&frame_rows), params)?
                     }
                     other => {
                         return Err(VaziError::invalid(format!(
@@ -3510,6 +5841,104 @@ fn compute_windows(
         }
     }
     Ok(per_row)
+}
+
+thread_local! {
+    /// SET strict_group_by = true (session option; default off keeps
+    /// the historical lenient grouping). Set by the session executor.
+    static STRICT_GROUP_BY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn set_strict_group_by(on: bool) {
+    STRICT_GROUP_BY.with(|c| c.set(on));
+}
+
+pub fn strict_group_by() -> bool {
+    STRICT_GROUP_BY.with(|c| c.get())
+}
+
+/// Column references that are NOT inside an aggregate or window
+/// function (those are evaluated per-group / per-partition).
+fn bare_column_refs(expr: &Expr, out: &mut Vec<(Option<String>, String)>) {
+    match expr {
+        Expr::Func { name, .. } if crate::parser::is_aggregate_name(name) => {}
+        Expr::Window { .. } => {}
+        Expr::Column { qualifier, name } => out.push((qualifier.clone(), name.clone())),
+        Expr::Literal(_) | Expr::Param(_) | Expr::Default => {}
+        Expr::Unary { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::IsBool { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::AtTimeZone { expr, .. } => bare_column_refs(expr, out),
+        Expr::Binary { left, right, .. }
+        | Expr::IsDistinct {
+            expr: left,
+            other: right,
+            ..
+        }
+        | Expr::AnyAll {
+            expr: left,
+            array: right,
+            ..
+        }
+        | Expr::Subscript {
+            expr: left,
+            index: right,
+        }
+        | Expr::Like {
+            expr: left,
+            pattern: right,
+            ..
+        }
+        | Expr::JsonOp {
+            expr: left,
+            path: right,
+            ..
+        } => {
+            bare_column_refs(left, out);
+            bare_column_refs(right, out);
+        }
+        Expr::In { expr, list, .. } => {
+            bare_column_refs(expr, out);
+            for e in list {
+                bare_column_refs(e, out);
+            }
+        }
+        Expr::Between { expr, lo, hi, .. } => {
+            bare_column_refs(expr, out);
+            bare_column_refs(lo, out);
+            bare_column_refs(hi, out);
+        }
+        Expr::Func { args, .. } => {
+            for a in args {
+                bare_column_refs(a, out);
+            }
+        }
+        Expr::ArrayLiteral(items) => {
+            for a in items {
+                bare_column_refs(a, out);
+            }
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_,
+        } => {
+            if let Some(e) = operand {
+                bare_column_refs(e, out);
+            }
+            for (a, b) in whens {
+                bare_column_refs(a, out);
+                bare_column_refs(b, out);
+            }
+            if let Some(e) = else_ {
+                bare_column_refs(e, out);
+            }
+        }
+        Expr::InSubquery { expr, .. } => bare_column_refs(expr, out),
+        Expr::Subquery(_) | Expr::Exists(_) => {}
+    }
 }
 
 pub fn execute_select(
@@ -3607,14 +6036,16 @@ pub fn execute_select_env(
             depth,
         );
     }
-    // UNION [ALL]: each part executes without the outer ORDER BY/LIMIT.
+    // Set operations: INTERSECT binds tighter than UNION/EXCEPT
+    // (Postgres precedence); UNION/EXCEPT apply left to right. Each
+    // part executes without the outer ORDER BY/LIMIT.
     let mut left = select.clone();
     left.ctes = Vec::new();
     left.unions = Vec::new();
     let order_by = std::mem::take(&mut left.order_by);
     let limit = left.limit.take();
     let offset = left.offset.take();
-    let (mut result, mut stats) = execute_select_core(
+    let (first_result, mut stats) = execute_select_core(
         db,
         txn,
         catalog,
@@ -3624,7 +6055,10 @@ pub fn execute_select_env(
         &sources,
         depth,
     )?;
-    for (all, part) in &select.unions {
+    // Group into terms separated by UNION/EXCEPT; INTERSECT chains
+    // fold into the current term.
+    let mut terms: Vec<(Option<(SetOp, bool)>, QueryResult)> = vec![(None, first_result)];
+    for (op, all, part) in &select.unions {
         let (part_result, part_stats) = execute_select_env(
             db,
             txn,
@@ -3636,27 +6070,48 @@ pub fn execute_select_env(
             depth + 1,
         )?;
         stats.scans.extend(part_stats.scans);
-        if part_result.columns.len() != result.columns.len() {
+        if part_result.columns.len() != terms[0].1.columns.len() {
             return Err(VaziError::invalid(format!(
-                "UNION column count mismatch: {} vs {}",
-                result.columns.len(),
+                "{} column count mismatch: {} vs {}",
+                match op {
+                    SetOp::Union => "UNION",
+                    SetOp::Intersect => "INTERSECT",
+                    SetOp::Except => "EXCEPT",
+                },
+                terms[0].1.columns.len(),
                 part_result.columns.len()
             )));
         }
-        if *all {
-            result.rows.extend(part_result.rows);
+        if *op == SetOp::Intersect {
+            let current = &mut terms.last_mut().unwrap().1;
+            current.rows =
+                intersect_rows(std::mem::take(&mut current.rows), part_result.rows, *all);
         } else {
-            let mut seen: std::collections::HashSet<Vec<u8>> =
-                result.rows.iter().map(|r| row_key(r)).collect();
-            for row in part_result.rows {
-                if seen.insert(row_key(&row)) {
-                    result.rows.push(row);
-                }
-            }
-            // UNION (distinct) also dedups within the left side.
-            let mut seen2 = std::collections::HashSet::new();
-            result.rows.retain(|r| seen2.insert(row_key(r)));
+            terms.push((Some((*op, *all)), part_result));
         }
+    }
+    let mut result = terms.remove(0).1;
+    for (op_all, term) in terms {
+        let (op, all) = op_all.unwrap();
+        result.rows = match (op, all) {
+            (SetOp::Union, true) => {
+                let mut rows = result.rows;
+                rows.extend(term.rows);
+                rows
+            }
+            (SetOp::Union, false) => {
+                let mut seen = std::collections::HashSet::new();
+                let mut rows: Vec<Vec<Value>> = Vec::new();
+                for row in result.rows.into_iter().chain(term.rows) {
+                    if seen.insert(row_key(&row)) {
+                        rows.push(row);
+                    }
+                }
+                rows
+            }
+            (SetOp::Except, all) => except_rows(result.rows, term.rows, all),
+            (SetOp::Intersect, _) => unreachable!("intersect folded into terms"),
+        };
     }
     // Outer ORDER BY / LIMIT / OFFSET over the combined result.
     if !order_by.is_empty() {
@@ -3675,7 +6130,7 @@ pub fn execute_select_env(
                     .collect(),
             };
             let mut keys = Vec::new();
-            for (expr, _) in &order_by {
+            for (expr, _, _) in &order_by {
                 let key = match expr {
                     Expr::Literal(Value::Int64(n)) if *n >= 1 && (*n as usize) <= row.len() => {
                         row[*n as usize - 1].clone()
@@ -3696,46 +6151,18 @@ pub fn execute_select_env(
             }
             keyed.push((keys, row));
         }
-        let directions: Vec<bool> = order_by.iter().map(|(_, asc)| *asc).collect();
         let mut sort_err: Option<VaziError> = None;
         keyed.sort_by(|a, b| {
-            for (i, asc) in directions.iter().enumerate() {
-                let (x, y) = (&a.0[i], &b.0[i]);
-                let ord = match (x == &Value::Null, y == &Value::Null) {
-                    (true, true) => Ordering::Equal,
-                    (true, false) => {
-                        if *asc {
-                            Ordering::Greater
-                        } else {
-                            Ordering::Less
+            for (i, (_, asc, nf)) in order_by.iter().enumerate() {
+                match compare_for_sort(&a.0[i], &b.0[i], *asc, *nf) {
+                    Ok(Ordering::Equal) => continue,
+                    Ok(ord) => return ord,
+                    Err(e) => {
+                        if sort_err.is_none() {
+                            sort_err = Some(e);
                         }
+                        return Ordering::Equal;
                     }
-                    (false, true) => {
-                        if *asc {
-                            Ordering::Less
-                        } else {
-                            Ordering::Greater
-                        }
-                    }
-                    (false, false) => match compare_values(x, y) {
-                        Ok(Some(o)) => {
-                            if *asc {
-                                o
-                            } else {
-                                o.reverse()
-                            }
-                        }
-                        Ok(None) => Ordering::Equal,
-                        Err(e) => {
-                            if sort_err.is_none() {
-                                sort_err = Some(e);
-                            }
-                            Ordering::Equal
-                        }
-                    },
-                };
-                if ord != Ordering::Equal {
-                    return ord;
                 }
             }
             Ordering::Equal
@@ -3768,6 +6195,56 @@ pub fn execute_select_env(
     result.rows_affected = result.rows.len() as u64;
     stats.rows_returned = result.rows.len();
     Ok((result, stats))
+}
+
+/// INTERSECT [ALL]: distinct keeps one copy of rows present in both;
+/// ALL keeps min(count_left, count_right) copies (multiset).
+fn intersect_rows(left: Vec<Vec<Value>>, right: Vec<Vec<Value>>, all: bool) -> Vec<Vec<Value>> {
+    let mut right_counts: HashMap<Vec<u8>, usize> = HashMap::new();
+    for row in &right {
+        *right_counts.entry(row_key(row)).or_default() += 1;
+    }
+    let mut out = Vec::new();
+    let mut emitted: HashMap<Vec<u8>, usize> = HashMap::new();
+    for row in left {
+        let key = row_key(&row);
+        let available = right_counts.get(&key).copied().unwrap_or(0);
+        let used = emitted.entry(key).or_default();
+        let limit = if all { available } else { available.min(1) };
+        if *used < limit {
+            *used += 1;
+            out.push(row);
+        }
+    }
+    out
+}
+
+/// EXCEPT [ALL]: distinct removes every left row present in right
+/// (and dedups left); ALL removes one copy per right occurrence.
+fn except_rows(left: Vec<Vec<Value>>, right: Vec<Vec<Value>>, all: bool) -> Vec<Vec<Value>> {
+    let mut right_counts: HashMap<Vec<u8>, usize> = HashMap::new();
+    for row in &right {
+        *right_counts.entry(row_key(row)).or_default() += 1;
+    }
+    let mut out = Vec::new();
+    if all {
+        for row in left {
+            let key = row_key(&row);
+            match right_counts.get_mut(&key) {
+                Some(count) if *count > 0 => *count -= 1,
+                _ => out.push(row),
+            }
+        }
+    } else {
+        let mut seen = std::collections::HashSet::new();
+        for row in left {
+            let key = row_key(&row);
+            if !right_counts.contains_key(&key) && seen.insert(key) {
+                out.push(row);
+            }
+        }
+    }
+    out
 }
 
 fn row_key(row: &[Value]) -> Vec<u8> {
@@ -3895,9 +6372,48 @@ fn execute_select_core(
         .iter()
         .map(|(_, rec)| materialize(&plans[0], rec))
         .collect();
+    let base_row_ids: Vec<u64> = base_rows.iter().map(|(id, _)| *id).collect();
     let mut left_aliases = vec![plans[0].alias.clone()];
 
-    for (join_idx, join) in select.joins.iter().enumerate() {
+    // NATURAL JOIN: equality on every column name common to the left
+    // side and the joined table; no common columns = cross join.
+    // (USING was already rewritten to equalities by the parser; both
+    // copies of the joined columns remain visible, documented.)
+    let mut joins = select.joins.clone();
+    for (join_idx, join) in joins.iter_mut().enumerate() {
+        if join.natural {
+            let right_plan = &plans[join_idx + 1];
+            let mut conds: Vec<Expr> = Vec::new();
+            for col in right_plan.table.active_columns() {
+                for left_plan in &plans[..=join_idx] {
+                    if left_plan.table.column(&col.name).is_some() {
+                        conds.push(Expr::Binary {
+                            op: BinaryOp::Eq,
+                            left: Box::new(Expr::Column {
+                                qualifier: Some(left_plan.alias.clone()),
+                                name: col.name.clone(),
+                            }),
+                            right: Box::new(Expr::Column {
+                                qualifier: Some(right_plan.alias.clone()),
+                                name: col.name.clone(),
+                            }),
+                        });
+                        break;
+                    }
+                }
+            }
+            join.on = conds
+                .into_iter()
+                .reduce(|a, b| Expr::Binary {
+                    op: BinaryOp::And,
+                    left: Box::new(a),
+                    right: Box::new(b),
+                })
+                .unwrap_or(Expr::Literal(Value::Bool(true)));
+        }
+    }
+
+    for (join_idx, join) in joins.iter().enumerate() {
         let plan = &plans[join_idx + 1];
         let (right_rows, stat) = scan_plan(db, txn, plan, params, pinned_revision)?;
         stats.scans.push(stat);
@@ -3975,8 +6491,23 @@ fn execute_select_core(
                 })
                 .collect(),
         };
+        let null_left = CtxRow {
+            cols: plans[..=join_idx]
+                .iter()
+                .flat_map(|plan| {
+                    plan.needed.iter().map(|col| ColVal {
+                        qualifier: plan.alias.clone(),
+                        name: col.name.clone(),
+                        value: Value::Null,
+                    })
+                })
+                .collect(),
+        };
         let mut joined = Vec::new();
-        if let Some((left_key, right_key)) = hash_pair {
+        let mut matched_right = vec![false; right_ctx.len()];
+        if let Some((left_key, right_key)) =
+            hash_pair.filter(|_| matches!(join.kind, JoinKind::Inner | JoinKind::Left))
+        {
             stats.join_methods.push(format!(
                 "Hash Join ({:?}) on {}",
                 join.kind,
@@ -4049,7 +6580,7 @@ fn execute_select_core(
             ));
             for l in &rows {
                 let mut matched = false;
-                for r in &right_ctx {
+                for (ri, r) in right_ctx.iter().enumerate() {
                     let mut combined = l.clone();
                     combined.cols.extend(r.cols.clone());
                     if truthy(&eval_resolved(
@@ -4065,13 +6596,23 @@ fn execute_select_core(
                     )?)? == Some(true)
                     {
                         matched = true;
+                        matched_right[ri] = true;
                         joined.push(combined);
                     }
                 }
-                if !matched && join.kind == JoinKind::Left {
+                if !matched && matches!(join.kind, JoinKind::Left | JoinKind::Full) {
                     let mut combined = l.clone();
                     combined.cols.extend(null_right.cols.clone());
                     joined.push(combined);
+                }
+            }
+            if matches!(join.kind, JoinKind::Right | JoinKind::Full) {
+                for (ri, r) in right_ctx.iter().enumerate() {
+                    if !matched_right[ri] {
+                        let mut combined = null_left.clone();
+                        combined.cols.extend(r.cols.clone());
+                        joined.push(combined);
+                    }
                 }
             }
         }
@@ -4081,9 +6622,15 @@ fn execute_select_core(
     }
 
     // WHERE (full predicate; pushed parts were already applied at scans).
+    let mut row_ids: Vec<u64> = if select.joins.is_empty() {
+        base_row_ids
+    } else {
+        Vec::new()
+    };
     if let Some(where_) = &select.where_ {
         let mut filtered = Vec::new();
-        for row in rows {
+        let mut filtered_ids = Vec::new();
+        for (i, row) in rows.into_iter().enumerate() {
             if truthy(&eval_resolved(
                 db,
                 txn,
@@ -4097,9 +6644,137 @@ fn execute_select_core(
             )?)? == Some(true)
             {
                 filtered.push(row);
+                if i < row_ids.len() {
+                    filtered_ids.push(row_ids[i]);
+                }
             }
         }
         rows = filtered;
+        row_ids = filtered_ids;
+    }
+
+    // SELECT ... FOR UPDATE / FOR SHARE: real row locks held by this
+    // transaction until commit/rollback (see VaziDb lock registry).
+    // Restricted to a single real base table without grouping,
+    // aggregates, windows or DISTINCT; anything else errors rather
+    // than pretending to lock.
+    let mut locking_applied = false;
+    if let Some(locking) = &select.locking {
+        if !select.joins.is_empty()
+            || plans[0].source.is_some()
+            || select.from.name.is_empty()
+            || !select.group_by.is_empty()
+            || select.grouping_sets.is_some()
+            || select.having.is_some()
+            || select.distinct
+            || select.projections.iter().any(|p| match p {
+                Projection::Expr(e, _) => e.is_aggregate() || e.has_window(),
+                _ => false,
+            })
+        {
+            return Err(VaziError::invalid(
+                "FOR UPDATE/FOR SHARE requires a single base table without joins, grouping, aggregates, windows or DISTINCT",
+            ));
+        }
+        if !locking.of.is_empty()
+            && !locking.of.iter().any(|n| {
+                n.eq_ignore_ascii_case(&plans[0].alias)
+                    || n.eq_ignore_ascii_case(&plans[0].table.name)
+            })
+        {
+            return Err(VaziError::invalid(format!(
+                "FOR UPDATE OF {} does not name the FROM table {}",
+                locking.of.join(", "),
+                plans[0].table.name
+            )));
+        }
+        // Candidate order = ORDER BY, then OFFSET, then lock rows
+        // until LIMIT is satisfied (SKIP LOCKED skips contended rows,
+        // the queue pattern). Without SKIP LOCKED a contended row is
+        // an immediate error (engine-wide no-wait policy).
+        let mut candidates: Vec<(Vec<Value>, CtxRow, u64)> = Vec::new();
+        for (row, id) in rows.into_iter().zip(row_ids.iter()) {
+            let mut keys = Vec::new();
+            for (expr, _, _) in &select.order_by {
+                keys.push(match expr {
+                    Expr::Literal(Value::Int64(n))
+                        if *n >= 1 && (*n as usize) <= select.projections.len() =>
+                    {
+                        match &select.projections[*n as usize - 1] {
+                            Projection::Expr(e, _) => eval_resolved(
+                                db,
+                                txn,
+                                catalog,
+                                e,
+                                Some(&row),
+                                None,
+                                params,
+                                pinned_revision,
+                                &sources,
+                            )?,
+                            _ => Value::Null,
+                        }
+                    }
+                    other => eval_resolved(
+                        db,
+                        txn,
+                        catalog,
+                        other,
+                        Some(&row),
+                        None,
+                        params,
+                        pinned_revision,
+                        &sources,
+                    )?,
+                });
+            }
+            candidates.push((keys, row, *id));
+        }
+        let mut sort_err: Option<VaziError> = None;
+        candidates.sort_by(|a, b| {
+            for (i, (_, asc, nf)) in select.order_by.iter().enumerate() {
+                match compare_for_sort(&a.0[i], &b.0[i], *asc, *nf) {
+                    Ok(Ordering::Equal) => continue,
+                    Ok(ord) => return ord,
+                    Err(e) => {
+                        if sort_err.is_none() {
+                            sort_err = Some(e);
+                        }
+                        return Ordering::Equal;
+                    }
+                }
+            }
+            Ordering::Equal
+        });
+        if let Some(e) = sort_err {
+            return Err(e);
+        }
+        let offset_n = match &select.offset {
+            Some(e) => eval_usize(e, params, "OFFSET")?,
+            None => 0,
+        };
+        let limit_n = match &select.limit {
+            Some(e) => Some(eval_usize(e, params, "LIMIT")?),
+            None => None,
+        };
+        let mut locked_rows = Vec::new();
+        for (_, row, id) in candidates.into_iter().skip(offset_n) {
+            if limit_n.map(|l| locked_rows.len() >= l).unwrap_or(false) {
+                break;
+            }
+            let acquired = db.acquire_row_lock(
+                txn,
+                plans[0].table.id,
+                id,
+                locking.mode,
+                locking.wait == LockWait::SkipLocked,
+            )?;
+            if acquired {
+                locked_rows.push(row);
+            }
+        }
+        rows = locked_rows;
+        locking_applied = true;
     }
 
     // Grouping / aggregation.
@@ -4116,22 +6791,89 @@ fn execute_select_core(
     // Units: (representative row, group rows if grouped)
     let mut units: Vec<(CtxRow, Option<Vec<CtxRow>>)> = Vec::new();
     if grouped {
-        if select.group_by.is_empty() {
-            stats.groups = 1;
-            let rep = rows.first().cloned().unwrap_or_default();
-            units.push((rep, Some(rows)));
-        } else {
+        if strict_group_by() {
+            // Opt-in strictness: bare columns in projections/HAVING/
+            // ORDER BY must be grouped. Default stays lenient.
+            let mut grouped_refs: Vec<(Option<String>, String)> = Vec::new();
+            for g in &select.group_by {
+                g.column_refs(&mut grouped_refs);
+            }
+            let aliases: Vec<String> = select
+                .projections
+                .iter()
+                .filter_map(|p| match p {
+                    Projection::Expr(_, Some(a)) => Some(a.clone()),
+                    _ => None,
+                })
+                .collect();
+            let check_expr = |expr: &Expr, allow_alias: bool| -> Result<()> {
+                let mut refs_out = Vec::new();
+                bare_column_refs(expr, &mut refs_out);
+                for (qualifier, name) in refs_out {
+                    if allow_alias
+                        && qualifier.is_none()
+                        && aliases.iter().any(|a| a.eq_ignore_ascii_case(&name))
+                    {
+                        continue;
+                    }
+                    let grouped = grouped_refs.iter().any(|(gq, gn)| {
+                        gn.eq_ignore_ascii_case(&name)
+                            && match (qualifier.as_deref(), gq.as_deref()) {
+                                (Some(q), Some(g)) => q.eq_ignore_ascii_case(g),
+                                _ => true,
+                            }
+                    });
+                    if !grouped {
+                        return Err(VaziError::invalid(format!(
+                            "column {name} must appear in the GROUP BY clause or be used in an aggregate function (strict_group_by is on)"
+                        )));
+                    }
+                }
+                Ok(())
+            };
+            for p in &select.projections {
+                if let Projection::Expr(e, _) = p {
+                    check_expr(e, false)?;
+                }
+            }
+            if let Some(h) = &select.having {
+                check_expr(h, true)?;
+            }
+            for (e, _, _) in &select.order_by {
+                if !matches!(e, Expr::Literal(Value::Int64(_))) {
+                    check_expr(e, true)?;
+                }
+            }
+        }
+        let sets: Vec<Vec<Expr>> = match &select.grouping_sets {
+            Some(sets) => sets.clone(),
+            None => vec![select.group_by.clone()],
+        };
+        for set in &sets {
+            if set.is_empty() && select.grouping_sets.is_none() {
+                // Plain aggregate without GROUP BY: one unit even when
+                // the input is empty (COUNT(*) = 0).
+                stats.groups += 1;
+                let rep = rows.first().cloned().unwrap_or_default();
+                units.push((rep, Some(rows.clone())));
+                continue;
+            }
             let mut order: Vec<Vec<u8>> = Vec::new();
             let mut groups: HashMap<Vec<u8>, Vec<CtxRow>> = HashMap::new();
-            for row in rows {
+            if set.is_empty() {
+                // Grand-total set: one group even for empty input.
+                order.push(Vec::new());
+                groups.insert(Vec::new(), Vec::new());
+            }
+            for row in &rows {
                 let mut key = Vec::new();
-                for g in &select.group_by {
+                for g in set {
                     let v = eval_resolved(
                         db,
                         txn,
                         catalog,
                         g,
-                        Some(&row),
+                        Some(row),
                         None,
                         params,
                         pinned_revision,
@@ -4143,12 +6885,31 @@ fn execute_select_core(
                 if !groups.contains_key(&key) {
                     order.push(key.clone());
                 }
-                groups.entry(key).or_default().push(row);
+                groups.entry(key).or_default().push(row.clone());
             }
-            stats.groups = order.len();
+            stats.groups += order.len();
+            // Columns not referenced by this grouping set read as NULL
+            // in the representative row (GROUPING SETS semantics).
+            let mut set_refs: Vec<(Option<String>, String)> = Vec::new();
+            for g in set {
+                g.column_refs(&mut set_refs);
+            }
             for key in order {
                 let group_rows = groups.remove(&key).unwrap();
-                let rep = group_rows.first().cloned().unwrap_or_default();
+                let mut rep = group_rows.first().cloned().unwrap_or_default();
+                if select.grouping_sets.is_some() {
+                    for col in rep.cols.iter_mut() {
+                        let kept = set_refs.iter().any(|(q, n)| {
+                            n.eq_ignore_ascii_case(&col.name)
+                                && q.as_deref()
+                                    .map(|q| q.eq_ignore_ascii_case(&col.qualifier))
+                                    .unwrap_or(true)
+                        });
+                        if !kept {
+                            col.value = Value::Null;
+                        }
+                    }
+                }
                 units.push((rep, Some(group_rows)));
             }
         }
@@ -4215,7 +6976,15 @@ fn execute_select_core(
         )?);
     }
 
-    let result = finish_projected(select, projected, columns, params, &mut stats)?;
+    let result = if locking_applied {
+        let mut cleared = select.clone();
+        cleared.order_by = Vec::new();
+        cleared.limit = None;
+        cleared.offset = None;
+        finish_projected(&cleared, projected, columns, params, &mut stats)?
+    } else {
+        finish_projected(select, projected, columns, params, &mut stats)?
+    };
     Ok((result, stats))
 }
 
@@ -4232,46 +7001,18 @@ fn finish_projected(
 ) -> Result<QueryResult> {
     // ORDER BY (stable; ASC nulls last, DESC nulls first, like Postgres).
     if !select.order_by.is_empty() {
-        let directions: Vec<bool> = select.order_by.iter().map(|(_, asc)| *asc).collect();
         let mut sort_err: Option<VaziError> = None;
         projected.sort_by(|a, b| {
-            for (i, asc) in directions.iter().enumerate() {
-                let (x, y) = (&a.0[i], &b.0[i]);
-                let ord = match (x == &Value::Null, y == &Value::Null) {
-                    (true, true) => Ordering::Equal,
-                    (true, false) => {
-                        if *asc {
-                            Ordering::Greater
-                        } else {
-                            Ordering::Less
+            for (i, (_, asc, nf)) in select.order_by.iter().enumerate() {
+                match compare_for_sort(&a.0[i], &b.0[i], *asc, *nf) {
+                    Ok(Ordering::Equal) => continue,
+                    Ok(ord) => return ord,
+                    Err(e) => {
+                        if sort_err.is_none() {
+                            sort_err = Some(e);
                         }
+                        return Ordering::Equal;
                     }
-                    (false, true) => {
-                        if *asc {
-                            Ordering::Less
-                        } else {
-                            Ordering::Greater
-                        }
-                    }
-                    (false, false) => match compare_values(x, y) {
-                        Ok(Some(o)) => {
-                            if *asc {
-                                o
-                            } else {
-                                o.reverse()
-                            }
-                        }
-                        Ok(None) => Ordering::Equal,
-                        Err(e) => {
-                            if sort_err.is_none() {
-                                sort_err = Some(e);
-                            }
-                            Ordering::Equal
-                        }
-                    },
-                };
-                if ord != Ordering::Equal {
-                    return ord;
                 }
             }
             Ordering::Equal
@@ -4398,7 +7139,11 @@ pub fn explain_select(catalog: &Catalog, select: &SelectStmt, params: &[Value]) 
             select
                 .order_by
                 .iter()
-                .map(|(e, asc)| format!("{} {}", expr_string(e), if *asc { "ASC" } else { "DESC" }))
+                .map(|(e, asc, _)| format!(
+                    "{} {}",
+                    expr_string(e),
+                    if *asc { "ASC" } else { "DESC" }
+                ))
                 .collect::<Vec<_>>()
                 .join(", ")
         ));

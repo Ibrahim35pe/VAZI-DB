@@ -72,6 +72,22 @@ pub fn fault_point(name: &str) {
 
 /// On-disk page size in bytes. Fixed for format version 1.
 pub const PAGE_SIZE: usize = 8192;
+
+/// Default cap on one record's encoded size (media storage): 256 MiB,
+/// so a single `BINARY` value of 128 MiB (image/audio/video) plus the
+/// row's other columns fits comfortably. Configurable per database
+/// (`DatabaseConfig::max_record_bytes`, server `max_record_bytes`,
+/// env `VAZI_MAX_RECORD_BYTES`); see `docs/MEDIA_STORAGE.md`.
+pub const DEFAULT_MAX_RECORD_BYTES: usize = 256 * 1024 * 1024;
+/// Hard cap no configuration may exceed: 1 GiB encoded record. Read
+/// paths (overflow chains, WAL replay) enforce only this cap, so
+/// lowering the configured write cap never makes existing records
+/// unreadable.
+pub const HARD_MAX_RECORD_BYTES: usize = 1024 * 1024 * 1024;
+/// Largest WAL frame payload replay will accept: one hard-cap record
+/// plus framing/encryption overhead slack. Frames larger than this
+/// are treated as a torn/corrupt tail, exactly like a bad CRC.
+pub const MAX_WAL_FRAME_BYTES: usize = HARD_MAX_RECORD_BYTES + 1024 * 1024;
 /// Current on-disk format version.
 pub const FORMAT_VERSION: u8 = 1;
 /// Current value-encoding version (first byte of every encoded value/record).
@@ -333,11 +349,38 @@ static CRC_TABLE: [u32; 256] = make_table();
 
 /// CRC-32 checksum of `data`.
 pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in data {
-        crc = CRC_TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    let mut crc = Crc32::new();
+    crc.update(data);
+    crc.finish()
+}
+
+/// Incremental CRC-32: checksum a header + a large payload without
+/// concatenating (copying) them first.
+#[derive(Debug, Clone)]
+pub struct Crc32 {
+    state: u32,
+}
+
+impl Default for Crc32 {
+    fn default() -> Self {
+        Self::new()
     }
-    crc ^ 0xFFFF_FFFF
+}
+
+impl Crc32 {
+    pub fn new() -> Self {
+        Self { state: 0xFFFF_FFFF }
+    }
+    pub fn update(&mut self, data: &[u8]) {
+        let mut crc = self.state;
+        for &b in data {
+            crc = CRC_TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+        }
+        self.state = crc;
+    }
+    pub fn finish(&self) -> u32 {
+        self.state ^ 0xFFFF_FFFF
+    }
 }
 
 #[cfg(test)]

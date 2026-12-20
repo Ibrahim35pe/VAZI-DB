@@ -93,7 +93,7 @@ test('mutation create + query list/by-pk with variables and fragments', async ()
   playerId = created.data.createPlayer.id;
   assert.match(playerId, /^[0-9a-f-]{36}$/);
   assert.equal(created.data.createPlayer.points, '12.50');
-  assert.equal(created.data.createPlayer.score, 1250);
+  assert.equal(created.data.createPlayer.score, '1250'); // BigInt outputs are strings
 
   await gql('mutation { createPlayer(input: {name: "عمر", score: 980, points: "9.80"}) { id } }');
 
@@ -128,10 +128,10 @@ test('update + delete mutations, @include/@skip, __typename', async () => {
     { id: playerId, show: true },
   );
   assert.equal(updated.errors, undefined, JSON.stringify(updated.errors));
-  assert.deepEqual(updated.data.updatePlayer, { __typename: 'Player', name: 'سارة', score: 2000 });
+  assert.deepEqual(updated.data.updatePlayer, { __typename: 'Player', name: 'سارة', score: '2000' });
 
   const created = await gql('mutation { createSecret(input: {id: 7, note: "x"}) { id note } }');
-  assert.deepEqual(created.data.createSecret, { id: 7, note: 'x' });
+  assert.deepEqual(created.data.createSecret, { id: '7', note: 'x' });
   const deleted = await gql('mutation { deleteSecret(id: 7) }');
   assert.equal(deleted.data.deleteSecret, true);
   const deletedAgain = await gql('mutation { deleteSecret(id: 7) }');
@@ -177,7 +177,7 @@ test('validation and field errors are GraphQL-shaped', async () => {
   assert.equal(parseError.errors[0].extensions.code, 'GRAPHQL_PARSE_FAILED');
 
   const subscription = await gql('subscription { players { name } }');
-  assert.match(subscription.errors[0].message, /subscriptions are not supported/);
+  assert.match(subscription.errors[0].message, /subscriptions need a streaming transport/);
 
   // Duplicate unique name -> field error carrying the VAZI code, data null.
   const duplicate = await gql('mutation { createPlayer(input: {name: "سارة"}) { id } }');

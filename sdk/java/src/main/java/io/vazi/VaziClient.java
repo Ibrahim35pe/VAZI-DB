@@ -21,7 +21,7 @@ import java.util.zip.CRC32;
  */
 public final class VaziClient implements AutoCloseable {
     private static final int PROTOCOL_VERSION = 1;
-    private static final int DEFAULT_MAX_FRAME = 16 * 1024 * 1024;
+    private static final int DEFAULT_MAX_FRAME = 160 * 1024 * 1024;
 
     private static final int HELLO = 1, AUTH = 2, QUERY = 3, PREPARE = 4, EXECUTE = 5,
             BEGIN = 6, COMMIT = 7, ROLLBACK = 8, PING = 9, BYE = 10, CLOSE_PREPARED = 11;

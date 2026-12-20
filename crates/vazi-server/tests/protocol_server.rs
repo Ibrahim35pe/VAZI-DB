@@ -73,9 +73,30 @@ fn config_file_and_validation() {
     assert!(ServerConfig::from_file(&path).is_err());
     std::fs::write(&path, "nonsense_key = 1\n").unwrap();
     assert!(ServerConfig::from_file(&path).is_err());
+    // Media-storage defaults: 128 MiB BINARY fits every route.
+    let defaults = ServerConfig::default();
+    assert_eq!(defaults.max_record_bytes, 256 * 1024 * 1024);
+    assert_eq!(defaults.max_frame, 160 * 1024 * 1024);
+    assert_eq!(defaults.max_request_bytes, 192 * 1024 * 1024);
+    assert!(defaults.validate().is_ok());
+    std::fs::write(&path, "max_record_bytes = 134217728\n").unwrap();
+    assert_eq!(
+        ServerConfig::from_file(&path).unwrap().max_record_bytes,
+        128 * 1024 * 1024
+    );
     // Validation bounds.
     let bad = ServerConfig {
         max_frame: usize::MAX,
+        ..Default::default()
+    };
+    assert!(bad.validate().is_err());
+    let bad = ServerConfig {
+        max_record_bytes: 2 * 1024 * 1024 * 1024,
+        ..Default::default()
+    };
+    assert!(bad.validate().is_err());
+    let bad = ServerConfig {
+        max_request_bytes: usize::MAX,
         ..Default::default()
     };
     assert!(bad.validate().is_err());

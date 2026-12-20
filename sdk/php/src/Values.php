@@ -52,7 +52,11 @@ final class Uuid
         if (strlen($hex) !== 32 || !ctype_xdigit($hex)) {
             throw new \InvalidArgumentException("invalid uuid: $s");
         }
-        return new self(hex2bin($hex));
+        $bytes = hex2bin($hex);
+        if ($bytes === false) {
+            throw new \InvalidArgumentException("invalid uuid: $s");
+        }
+        return new self($bytes);
     }
 
     public function __toString(): string
@@ -139,6 +143,11 @@ final class Date
     public static function of(int $year, int $month, int $day): self
     {
         $ts = gmmktime(0, 0, 0, $month, $day, $year);
+        if ($ts === false) {
+            throw new \InvalidArgumentException(
+                "invalid date: $year-$month-$day"
+            );
+        }
         return new self(intdiv($ts, 86400));
     }
 }
@@ -402,7 +411,13 @@ final class Values
                     $micro += 1_000_000;
                 }
                 $dt = new \DateTimeImmutable('@' . $secs);
-                return $dt->modify('+' . $micro . ' microseconds');
+                $dt = $dt->modify('+' . $micro . ' microseconds');
+                if ($dt === false) {
+                    throw new \InvalidArgumentException(
+                        'invalid timestamp value'
+                    );
+                }
+                return $dt;
             case 15:
                 $minor = self::i128FromLe($take(16));
                 return new Money($minor, $take(3));

@@ -18,7 +18,7 @@
 //! transactions before that point are returned in LSN order, uncommitted
 //! operations are discarded by the caller using the commit set.
 
-use vazi_core::{crc32, ErrorCode, Lsn, RecordId, Result, TxnId, VaziError};
+use vazi_core::{crc32, ErrorCode, Lsn, RecordId, Result, TxnId, VaziError, MAX_WAL_FRAME_BYTES};
 use vazi_crypto::AeadKey;
 
 /// Header marking an encrypted WAL file (16 bytes).
@@ -42,7 +42,7 @@ use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use vazi_types::{decode_record, encode_record, Record};
+use vazi_types::{decode_record, encode_record, encoded_record_len, Record};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum WalOp {
@@ -62,7 +62,15 @@ pub struct WalEntry {
 }
 
 fn encode_payload(lsn: Lsn, txn: TxnId, op: &WalOp) -> Vec<u8> {
-    let mut payload = Vec::new();
+    // Pre-size exactly: a 128 MiB media record must not be copied
+    // through Vec growth doublings on its way to the WAL.
+    let capacity = 17
+        + match op {
+            WalOp::Put { record, .. } => 8 + encoded_record_len(record),
+            WalOp::Delete { .. } | WalOp::Checkpoint { .. } => 8,
+            _ => 0,
+        };
+    let mut payload = Vec::with_capacity(capacity);
     payload.extend_from_slice(&lsn.0.to_le_bytes());
     payload.extend_from_slice(&txn.0.to_le_bytes());
     match op {
@@ -84,14 +92,6 @@ fn encode_payload(lsn: Lsn, txn: TxnId, op: &WalOp) -> Vec<u8> {
         }
     }
     payload
-}
-
-fn encode_frame(payload: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(8 + payload.len());
-    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    frame.extend_from_slice(&crc32(payload).to_le_bytes());
-    frame.extend_from_slice(payload);
-    frame
 }
 
 fn decode_payload(p: &[u8]) -> Result<WalEntry> {
@@ -224,7 +224,7 @@ pub fn replay_with_key(path: &Path, key: Option<&AeadKey>) -> Result<ReplayResul
         }
         let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
         let expected_crc = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
-        if len > 64 * 1024 * 1024 || pos + 8 + len > data.len() {
+        if len > MAX_WAL_FRAME_BYTES || pos + 8 + len > data.len() {
             result.torn_tail = true;
             break;
         }
@@ -270,6 +270,18 @@ pub fn replay_with_key(path: &Path, key: Option<&AeadKey>) -> Result<ReplayResul
 /// Works for plaintext and encrypted WALs (key required for the latter).
 pub fn frame_ranges(path: &Path, key: Option<&AeadKey>) -> Result<Vec<(u64, usize, usize)>> {
     let data = std::fs::read(path)?;
+    frames_in_snapshot(&data, key)
+}
+
+/// Complete, verified frames in a WAL byte snapshot: `(lsn, start,
+/// end)` per frame. Parsing stops at the first incomplete or
+/// CRC-mismatched frame (a torn tail from a crash, or a frame a
+/// concurrent writer has only partially appended), so the returned
+/// frames are always whole — this is what WAL archiving snapshots,
+/// never archiving a partial frame. A CRC-valid encrypted frame
+/// that fails AEAD is tampering or a wrong key and is an error,
+/// never silently truncated away.
+pub fn frames_in_snapshot(data: &[u8], key: Option<&AeadKey>) -> Result<Vec<(u64, usize, usize)>> {
     let encrypted = data.len() >= 16 && &data[..16] == ENC_WAL_HEADER;
     if encrypted && key.is_none() {
         return Err(VaziError::new(
@@ -277,21 +289,39 @@ pub fn frame_ranges(path: &Path, key: Option<&AeadKey>) -> Result<Vec<(u64, usiz
             "WAL is encrypted; a key/passphrase is required to inspect frame LSNs",
         ));
     }
+    if !encrypted && key.is_some() && !data.is_empty() {
+        return Err(VaziError::new(
+            ErrorCode::AuthenticationFailed,
+            "encryption key supplied but WAL is plaintext; refusing to mix (convert the database first)",
+        ));
+    }
     let mut frames = Vec::new();
     let mut pos = if encrypted { 16usize } else { 0usize };
     while pos < data.len() {
         if data.len() - pos < 8 {
-            break;
+            break; // partial frame header: torn/partial tail
         }
         let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-        if len > 64 * 1024 * 1024 || pos + 8 + len > data.len() {
-            break;
+        let expected_crc = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
+        if len > MAX_WAL_FRAME_BYTES || pos + 8 + len > data.len() {
+            break; // frame not fully appended yet
         }
         let payload = &data[pos + 8..pos + 8 + len];
+        if crc32(payload) != expected_crc {
+            break; // torn tail: stop before it, like recovery
+        }
         let plain;
         let payload = match key {
             Some(key) if encrypted => {
-                plain = vazi_crypto::open(key, &wal_aad(pos as u64), payload)?;
+                plain = vazi_crypto::open(key, &wal_aad(pos as u64), payload).map_err(|e| {
+                    VaziError::new(
+                        e.code,
+                        format!(
+                            "encrypted WAL frame at offset {pos} failed authentication (wrong key or tampering): {}",
+                            e.message
+                        ),
+                    )
+                })?;
                 &plain[..]
             }
             _ => payload,
@@ -300,10 +330,46 @@ pub fn frame_ranges(path: &Path, key: Option<&AeadKey>) -> Result<Vec<(u64, usiz
             break;
         }
         let lsn = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+        // LSNs strictly increase within a segment. A non-increasing
+        // LSN means the snapshot raced a checkpoint truncate +
+        // rewrite; stop before the mixed-in frames rather than
+        // archiving a Frankenstein segment.
+        if let Some((prev_lsn, _, _)) = frames.last() {
+            if lsn <= *prev_lsn {
+                break;
+            }
+        }
         frames.push((lsn, pos, pos + 8 + len));
         pos += 8 + len;
     }
     Ok(frames)
+}
+
+/// Summary of the archivable prefix of a WAL snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalSnapshot {
+    pub first_lsn: u64,
+    pub last_lsn: u64,
+    /// Byte length of the complete-frame prefix (including the
+    /// 16-byte header for encrypted WALs). Archiving copies exactly
+    /// `data[..valid_len]`.
+    pub valid_len: usize,
+    pub frames: usize,
+}
+
+/// The archivable prefix of `data`, or `None` when it holds no
+/// complete frame (empty / header-only / only a torn tail).
+pub fn snapshot_range(data: &[u8], key: Option<&AeadKey>) -> Result<Option<WalSnapshot>> {
+    let frames = frames_in_snapshot(data, key)?;
+    Ok(match (frames.first(), frames.last()) {
+        (Some(first), Some(last)) => Some(WalSnapshot {
+            first_lsn: first.0,
+            last_lsn: last.0,
+            valid_len: last.2,
+            frames: frames.len(),
+        }),
+        _ => None,
+    })
 }
 
 /// Sequential WAL appender. `append` buffers in the OS; `sync` fsyncs.
@@ -358,16 +424,53 @@ impl WalWriter {
         })
     }
 
+    /// Append a Put frame from an already-encoded record, without
+    /// owning/cloning the `Record` (media path: the storage kernel
+    /// encodes once and stages those bytes for heap apply).
+    pub fn append_put_encoded(
+        &mut self,
+        txn: TxnId,
+        record_id: RecordId,
+        encoded_record: &[u8],
+    ) -> Result<Lsn> {
+        let lsn = Lsn(self.next_lsn);
+        let mut payload = Vec::with_capacity(25 + encoded_record.len());
+        payload.extend_from_slice(&lsn.0.to_le_bytes());
+        payload.extend_from_slice(&txn.0.to_le_bytes());
+        payload.push(2);
+        payload.extend_from_slice(&record_id.0.to_le_bytes());
+        payload.extend_from_slice(encoded_record);
+        self.append_payload(payload)
+    }
+
     pub fn append(&mut self, txn: TxnId, op: &WalOp) -> Result<Lsn> {
         let lsn = Lsn(self.next_lsn);
         let payload = encode_payload(lsn, txn, op);
+        self.append_payload(payload)
+    }
+
+    fn append_payload(&mut self, payload: Vec<u8>) -> Result<Lsn> {
+        let lsn = Lsn(self.next_lsn);
         let payload = match &self.key {
             Some(key) => vazi_crypto::seal(key, &wal_aad(self.offset), &payload)?,
             None => payload,
         };
-        let frame = encode_frame(&payload);
-        self.file.write_all(&frame)?;
-        self.offset += frame.len() as u64;
+        if payload.len() > MAX_WAL_FRAME_BYTES {
+            return Err(VaziError::new(
+                ErrorCode::RecordTooLarge,
+                format!(
+                    "WAL frame payload of {} bytes exceeds the {}-byte limit",
+                    payload.len(),
+                    MAX_WAL_FRAME_BYTES
+                ),
+            ));
+        }
+        // Header and payload written in parts: no second whole-frame
+        // copy of a large media record.
+        self.file.write_all(&(payload.len() as u32).to_le_bytes())?;
+        self.file.write_all(&crc32(&payload).to_le_bytes())?;
+        self.file.write_all(&payload)?;
+        self.offset += 8 + payload.len() as u64;
         self.next_lsn += 1;
         Ok(lsn)
     }
@@ -556,5 +659,39 @@ mod tests {
         tampered[20..24].copy_from_slice(&crc.to_le_bytes());
         std::fs::write(&path, &tampered).unwrap();
         assert!(replay_with_key(&path, Some(&key)).is_err());
+    }
+
+    #[test]
+    fn snapshot_range_excludes_partial_and_torn_tail() {
+        let path = temp_wal("snapshot");
+        let _ = std::fs::remove_file(&path);
+        let mut w = WalWriter::open(&path, 0, 0).unwrap();
+        w.append(TxnId(1), &WalOp::Begin).unwrap();
+        w.append(TxnId(1), &WalOp::Commit).unwrap();
+        w.sync().unwrap();
+        drop(w);
+        let complete = std::fs::read(&path).unwrap();
+        let snap = snapshot_range(&complete, None).unwrap().unwrap();
+        assert_eq!((snap.first_lsn, snap.last_lsn, snap.frames), (1, 2, 2));
+        assert_eq!(snap.valid_len, complete.len());
+
+        // Partially appended next frame (header claims more than is
+        // there): excluded, snapshot unchanged.
+        let mut partial = complete.clone();
+        partial.extend_from_slice(&[200, 0, 0, 0, 1, 2, 3]);
+        assert_eq!(snapshot_range(&partial, None).unwrap().unwrap(), snap);
+        // Torn frame: full length present but CRC wrong: excluded.
+        let mut torn = complete.clone();
+        let payload = [9u8; 17];
+        torn.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        torn.extend_from_slice(&0u32.to_le_bytes()); // wrong CRC
+        torn.extend_from_slice(&payload);
+        assert_eq!(snapshot_range(&torn, None).unwrap().unwrap(), snap);
+        // Empty and header-only snapshots archive nothing.
+        assert_eq!(snapshot_range(&[], None).unwrap(), None);
+        assert_eq!(
+            snapshot_range(ENC_WAL_HEADER, None).unwrap_err().code,
+            ErrorCode::AuthenticationFailed
+        );
     }
 }

@@ -1,7 +1,6 @@
 'use strict';
 /** Prisma schema generator: unit mapping + live catalog introspection.
- * The runtime adapter is intentionally NOT implemented/tested here —
- * see prisma.js header and docs/INTEGRATIONS.md. */
+ * The runtime adapter has its own suite in prisma-adapter/. */
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn, execFile } = require('node:child_process');
@@ -11,7 +10,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { promisify } = require('node:util');
 const { RestClient } = require('@vazi/database');
-const { generatePrismaSchema, prismaTypeFor } = require('../prisma');
+const { generatePrismaSchema, prismaTypeFor, prismaDefaultFor } = require('../prisma');
 
 const execFileAsync = promisify(execFile);
 const ROOT = path.join(__dirname, '..', '..', '..');
@@ -58,7 +57,8 @@ before(async () => {
     score BIGINT,
     points DECIMAL(12,2),
     balance MONEY(EGP),
-    active BOOLEAN,
+    active BOOLEAN DEFAULT true,
+    league TEXT DEFAULT 'bronze',
     created TIMESTAMP DEFAULT now())`);
   await rest.query('CREATE INDEX idx_players_score ON players (score)');
 });
@@ -76,8 +76,8 @@ test('type mapping is explicit, including unmapped VAZI types', () => {
 test('generated schema from the live catalog, honestly labelled', async () => {
   const detail = await rest.database();
   const schema = generatePrismaSchema(detail);
-  assert.match(schema, /STATUS: schema generation only/);
-  assert.match(schema, /do not run `prisma migrate`/);
+  assert.match(schema, /@vazi\/prisma-adapter/);
+  assert.match(schema, /`prisma migrate`/);
   assert.match(schema, /model Player \{/);
   assert.match(schema, /id\s+String @id/);
   assert.match(schema, /name\s+String @unique/);
@@ -86,7 +86,10 @@ test('generated schema from the live catalog, honestly labelled', async () => {
   assert.match(schema, /balance\s+Decimal\?.*VAZI MONEY\(EGP\)/);
   assert.match(schema, /@@index\(\[score\]\) \/\/ VAZI index idx_players_score/);
   assert.match(schema, /@@map\("players"\)/);
-  assert.doesNotMatch(schema, /@default\(/);
+  assert.match(schema, /active\s+Boolean\? @default\(true\)/);
+  assert.match(schema, /league\s+String\? @default\("bronze"\)/);
+  // Dynamic defaults stay server-side, never emitted as literals.
+  assert.doesNotMatch(schema, /created\s+DateTime\? @default/);
 });
 
 test('CLI prints the schema from a live server', async () => {
@@ -97,4 +100,13 @@ test('CLI prints the schema from a live server', async () => {
     '--password', ADMIN_PW,
   ]);
   assert.match(stdout, /model Player \{/);
+});
+
+test('prismaDefaultFor maps literal catalog defaults only', () => {
+  assert.equal(prismaDefaultFor({ default: 42 }), '@default(42)');
+  assert.equal(prismaDefaultFor({ default: 'a"b' }), '@default("a\\"b")');
+  assert.equal(prismaDefaultFor({ default: { $type: 'decimal', value: '12.50' } }), '@default(12.50)');
+  assert.equal(prismaDefaultFor({ default: { $type: 'uuid', value: 'x' } }), null);
+  assert.equal(prismaDefaultFor({ default: null }), null);
+  assert.equal(prismaDefaultFor({}), null);
 });

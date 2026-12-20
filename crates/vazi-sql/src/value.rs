@@ -453,6 +453,60 @@ pub fn coerce(v: Value, col: &ColumnDef) -> Result<Value> {
             Value::Text(s) => Value::json(s.clone())?,
             _ => return Err(type_err(col, &v)),
         },
+        SqlType::Object => {
+            // OBJECT = JSON object only: arrays and scalars are rejected
+            // on insert/update/cast (all go through coerce).
+            let text = match &v {
+                Value::Json(s) | Value::Text(s) => s.clone(),
+                _ => {
+                    return Err(VaziError::new(
+                        ErrorCode::TypeMismatch,
+                        format!(
+                            "OBJECT column {} requires a JSON object, got {v:?}",
+                            col.name
+                        ),
+                    ))
+                }
+            };
+            let parsed = parse_json(&text)?;
+            match parsed {
+                JsonVal::Obj(_) => Value::Json(text),
+                JsonVal::Arr(_) => {
+                    return Err(VaziError::new(
+                        ErrorCode::TypeMismatch,
+                        format!(
+                            "OBJECT column {} requires a JSON object, got a JSON array",
+                            col.name
+                        ),
+                    ))
+                }
+                _ => {
+                    return Err(VaziError::new(
+                        ErrorCode::TypeMismatch,
+                        format!(
+                            "OBJECT column {} requires a JSON object, got a JSON scalar",
+                            col.name
+                        ),
+                    ))
+                }
+            }
+        }
+        SqlType::LocalDate => match &v {
+            // Date-only, no time zone: a timestamp is rejected rather
+            // than silently truncated.
+            Value::Date(d) => Value::Date(*d),
+            Value::Text(s) => Value::Date(parse_date(s)?),
+            Value::Timestamp(_) | Value::Timestamptz(_) => {
+                return Err(VaziError::new(
+                    ErrorCode::TypeMismatch,
+                    format!(
+                        "LOCALDATE column {} is date-only; cast the timestamp to DATE first if truncation is intended",
+                        col.name
+                    ),
+                ))
+            }
+            _ => return Err(type_err(col, &v)),
+        },
         SqlType::Date => match &v {
             Value::Date(d) => Value::Date(*d),
             Value::Timestamp(t) => Value::Date(Date(t.0.div_euclid(86_400_000_000) as i32)),

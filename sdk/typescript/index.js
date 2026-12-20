@@ -13,7 +13,7 @@ const fs = require('node:fs');
 
 const MAGIC = Buffer.from('EVP1', 'ascii');
 const PROTOCOL_VERSION = 1;
-const DEFAULT_MAX_FRAME = 16 * 1024 * 1024;
+const DEFAULT_MAX_FRAME = 160 * 1024 * 1024;
 const MSG = {
   HELLO: 1, AUTH: 2, QUERY: 3, PREPARE: 4, EXECUTE: 5, BEGIN: 6,
   COMMIT: 7, ROLLBACK: 8, PING: 9, BYE: 10, CLOSE_PREPARED: 11,

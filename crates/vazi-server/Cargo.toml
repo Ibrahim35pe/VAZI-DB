@@ -17,9 +17,17 @@ vazi-protocol = { path = "../vazi-protocol", version = "0.1.0" }
 vazi-sql = { path = "../vazi-sql", version = "0.1.0" }
 vazi-evolution = { path = "../vazi-evolution", version = "0.1.0" }
 vazi-crypto = { path = "../vazi-crypto", version = "0.1.0" }
+vazi-storage = { path = "../vazi-storage", version = "0.1.0" }
+vazi-wal = { path = "../vazi-wal", version = "0.1.0" }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rcgen = "0.13.2"
 rustls-pki-types = "1.16"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rcgen = "0.13.2"
+rustls-pki-types = "1.16"
+vazi-protocol = { path = "../vazi-protocol", version = "0.1.0" }

@@ -51,6 +51,48 @@ public final class VaziResultSet implements ResultSet {
     }
     @Override public Object getObject(int columnIndex) throws SQLException { return value(columnIndex); }
     @Override public Object getObject(String columnLabel) throws SQLException { return value(findColumn(columnLabel)); }
+    // Both getObject(index/label, Class) overloads are abstract in
+    // java.sql.ResultSet (no defaults), so they must be implemented here.
+    @Override public <T> T getObject(int columnIndex, Class<T> type) throws SQLException {
+        if (type == null) throw new SQLException("type must not be null", "HY000", 1001);
+        Object v = value(columnIndex);
+        if (v == null) return null;
+        if (type.isInstance(v)) return type.cast(v);
+        Object converted = null;
+        if (type == String.class) {
+            converted = v.toString();
+        } else if (v instanceof Number) {
+            Number n = (Number) v;
+            if (type == Byte.class) converted = n.byteValue();
+            else if (type == Short.class) converted = n.shortValue();
+            else if (type == Integer.class) converted = n.intValue();
+            else if (type == Long.class) converted = n.longValue();
+            else if (type == Float.class) converted = n.floatValue();
+            else if (type == Double.class) converted = n.doubleValue();
+            else if (type == BigDecimal.class) converted = new BigDecimal(v.toString());
+            else if (type == Boolean.class) converted = n.longValue() != 0;
+        } else if (type == Boolean.class && v instanceof String) {
+            converted = Boolean.parseBoolean((String) v);
+        } else if (type == BigDecimal.class && v instanceof VaziMoney) {
+            converted = new BigDecimal(((VaziMoney) v).minor, 2);
+        } else if (type == java.time.LocalDate.class && v instanceof Date) {
+            converted = ((Date) v).toLocalDate();
+        } else if (type == java.time.LocalTime.class && v instanceof Time) {
+            converted = ((Time) v).toLocalTime();
+        } else if (type == java.time.LocalDateTime.class && v instanceof Timestamp) {
+            converted = ((Timestamp) v).toLocalDateTime();
+        } else if (type == java.util.UUID.class && v instanceof String) {
+            converted = java.util.UUID.fromString((String) v);
+        }
+        if (converted == null) {
+            throw new SQLFeatureNotSupportedException(
+                    "cannot convert " + v.getClass().getName() + " to " + type.getName());
+        }
+        return type.cast(converted);
+    }
+    @Override public <T> T getObject(String columnLabel, Class<T> type) throws SQLException {
+        return getObject(findColumn(columnLabel), type);
+    }
     @Override public String getString(int columnIndex) throws SQLException {
         Object v = value(columnIndex);
         return v == null ? null : v.toString();
@@ -262,6 +304,34 @@ public final class VaziResultSet implements ResultSet {
     @Override public void updateSQLXML(String columnLabel, SQLXML x) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
     @Override public void updateObject(int columnIndex, Object x, int scaleOrLength) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
     @Override public void updateObject(String columnLabel, Object x, int scaleOrLength) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    // The long-length and no-length update*Stream/Blob/Clob/NClob
+    // overloads are abstract in java.sql.ResultSet too (no defaults).
+    @Override public void updateAsciiStream(int columnIndex, java.io.InputStream x, long length) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateAsciiStream(String columnLabel, java.io.InputStream x, long length) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateBinaryStream(int columnIndex, java.io.InputStream x, long length) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateBinaryStream(String columnLabel, java.io.InputStream x, long length) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateCharacterStream(int columnIndex, java.io.Reader x, long length) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateCharacterStream(String columnLabel, java.io.Reader x, long length) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateBlob(int columnIndex, java.io.InputStream x, long length) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateBlob(String columnLabel, java.io.InputStream x, long length) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateClob(int columnIndex, java.io.Reader x, long length) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateClob(String columnLabel, java.io.Reader x, long length) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateNClob(int columnIndex, java.io.Reader x, long length) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateNClob(String columnLabel, java.io.Reader x, long length) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateNCharacterStream(int columnIndex, java.io.Reader x) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateNCharacterStream(String columnLabel, java.io.Reader x) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateAsciiStream(int columnIndex, java.io.InputStream x) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateAsciiStream(String columnLabel, java.io.InputStream x) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateBinaryStream(int columnIndex, java.io.InputStream x) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateBinaryStream(String columnLabel, java.io.InputStream x) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateCharacterStream(int columnIndex, java.io.Reader x) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateCharacterStream(String columnLabel, java.io.Reader x) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateBlob(int columnIndex, java.io.InputStream x) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateBlob(String columnLabel, java.io.InputStream x) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateClob(int columnIndex, java.io.Reader x) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateClob(String columnLabel, java.io.Reader x) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateNClob(int columnIndex, java.io.Reader x) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
+    @Override public void updateNClob(String columnLabel, java.io.Reader x) throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
     @Override public void insertRow() throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
     @Override public void updateRow() throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }
     @Override public void deleteRow() throws SQLException { throw new SQLFeatureNotSupportedException("not supported by VAZI JDBC driver"); }

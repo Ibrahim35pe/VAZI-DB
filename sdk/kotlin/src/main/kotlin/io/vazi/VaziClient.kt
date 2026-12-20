@@ -141,7 +141,7 @@ class VaziClient private constructor(
 
     companion object {
         private const val PROTOCOL_VERSION = 1
-        private const val DEFAULT_MAX_FRAME = 16 * 1024 * 1024
+        private const val DEFAULT_MAX_FRAME = 160 * 1024 * 1024
         private const val HELLO = 1
         private const val AUTH = 2
         private const val QUERY = 3

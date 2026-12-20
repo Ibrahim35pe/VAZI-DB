@@ -1,5 +1,15 @@
 # Vazi DB — Gap Audit vs Specification v1.1 (2026-12-19)
 
+> **CURRENT-STATUS BANNER (2026-12-20):** this audit is a historical
+> record. Most gaps below were closed in later waves the same day
+> (engine depth, Argon2id/TLS/grants/encryption, hot+incremental
+> backup, tested ORM/framework integrations, original evolution
+> features, parallel query, Raft consensus, Prisma adapter, media
+> storage, first GitHub CI run). Read the closure updates in order
+> and treat `README.md` + `docs/FEATURE_STATUS.md` latest sections
+> as current; early verdicts/tables are superseded where a later
+> update says so.
+
 > **Rename note (2026-12-20):** the project was renamed EVORA DB →
 > **Vazi DB** (فازي) before any registry publication, after a
 > preliminary check found EVORA crowded in software. Official
@@ -33,7 +43,9 @@ below was hidden in the repo docs — but it was not all said out loud.
 
 Ibrahim approved closing every closable gap; Phase A (engine depth) is
 done and tested — 146 Rust tests (was 132), clippy clean. Closed:
-overflow pages (records ≤64 MiB), vacuum/GC + free-page reuse (SQL
+overflow pages (records ≤64 MiB then; raised 2026-12-20 to 256 MiB
+default / 1 GiB hard cap for media storage — docs/MEDIA_STORAGE.md),
+vacuum/GC + free-page reuse (SQL
 `VACUUM`/API/CLI), persistent on-disk B+Tree indexes (validated load,
 corruption quarantine + rebuild), composite PK/indexes, FOREIGN KEY
 (RESTRICT/CASCADE/SET NULL) + CHECK, subqueries (IN/EXISTS/scalar,
@@ -103,7 +115,7 @@ wss:// in Rust/Python WS clients.
 | # | Component | Status | Evidence / gap |
 |---|---|---|---|
 | 1 | Independent engine | TESTED | crates/vazi-* own code, zero external crates |
-| 2 | Native storage | PARTIAL | pages/WAL/buffer pool real; Phase A: overflow pages (≤64MiB), vacuum/compaction + free-page reuse, persistent on-disk B+Tree indexes; still single-process, no multi-database server (crates/vazi-storage) |
+| 2 | Native storage | PARTIAL | pages/WAL/buffer pool real; Phase A: overflow pages (≤64MiB then, 256MiB default since 2026-12-20), vacuum/compaction + free-page reuse, persistent on-disk B+Tree indexes; still single-process, no multi-database server (crates/vazi-storage) |
 | 3 | Transaction manager | PARTIAL | MVCC + 3 isolation levels tested; SSI-lite not full SSI; DDL non-transactional; vacuum/GC added Phase A; single process |
 | 4 | Versioned schema catalog | TESTED | crates/vazi-catalog, vazi-schema |
 | 5 | Stable field identity | TESTED | FieldID/CanonicalPropertyId, rename without rewrite |

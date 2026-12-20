@@ -858,6 +858,8 @@ pub fn parse_sql_type(raw: &str) -> Result<SqlType> {
         "BINARY" | "BLOB" => SqlType::Binary,
         "UUID" => SqlType::Uuid,
         "JSON" => SqlType::Json,
+        "OBJECT" => SqlType::Object,
+        "LOCALDATE" | "LOCAL_DATE" => SqlType::LocalDate,
         "DATE" => SqlType::Date,
         "TIME" => SqlType::Time,
         "TIMESTAMP" | "DATETIME" => SqlType::Timestamp,

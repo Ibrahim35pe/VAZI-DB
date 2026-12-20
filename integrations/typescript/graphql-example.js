@@ -11,6 +11,13 @@
  * every 5s, so CREATE TABLE shows up without a restart. A caller's
  * Authorization header (Bearer token or Basic user) is forwarded to
  * VAZI, so least-privilege app users stay least-privilege here.
+ *
+ * Subscriptions stream over WebSocket (graphql-transport-ws) on
+ * the same /graphql path; persisted queries execute by
+ * extensions.persistedQuery.sha256Hash. Relation fields are
+ * config-declared (the catalog exposes no FK metadata): pass
+ * relations: [{from, column, to, field, reverseField}] to
+ * createGraphQLServer — see graphql.js header / docs/INTEGRATIONS.md.
  */
 const { RestClient } = require('@vazi/database');
 const { createGraphQLServer, printSchema } = require('./graphql');

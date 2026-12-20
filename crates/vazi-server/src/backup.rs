@@ -9,6 +9,26 @@
 //! environment — the passphrase never travels over the API).
 //! Unlike offline `backup create`, a hot backup has no `logical.sql`
 //! export; run `vazi backup export` separately if you need one.
+//!
+//! Continuous WAL archiving (`wal_archive_dir`): the archiver thread
+//! periodically snapshots the *complete-frame prefix* of the live
+//! `wal.log` into the archive directory as
+//! `wal-<first_lsn>-<last_lsn>.log` plus a `.sha256` sidecar —
+//! exactly the format `vazi backup archive-wal` writes and
+//! `vazi backup restore --wal-archive <file> [--target-lsn N]`
+//! consumes, so each archive file is a self-contained segment from
+//! the last checkpoint. Partial/torn tail frames are never
+//! archived (the snapshot is cut at the last CRC-valid, AEAD-valid
+//! frame boundary; a writer appending concurrently can only extend
+//! the file past the snapshot). Within one segment (same first
+//! LSN), a newer snapshot supersedes older ones — it contains
+//! every frame they do, and `--target-lsn` filters — so superseded
+//! files the archiver created are removed, keeping one file per
+//! segment. A checkpoint starts a new segment (higher first LSN);
+//! earlier segment files are kept, and restore can chain several
+//! `--wal-archive` files (plaintext) or use the latest segment
+//! with a base backup taken after the checkpoint. See
+//! docs/OPERATIONS.md for the PITR procedure and its limits.
 
 use crate::Shared;
 use std::path::{Path, PathBuf};
@@ -110,4 +130,112 @@ fn seal_files(dir: &Path, files: &[String], passphrase: &str) -> Result<Vec<Stri
         stored.push(enc_name);
     }
     Ok(stored)
+}
+
+/// One archived WAL segment snapshot.
+pub(crate) struct ArchivedWal {
+    pub first_lsn: u64,
+    pub last_lsn: u64,
+    pub path: PathBuf,
+    pub bytes: usize,
+}
+
+/// Parse `wal-<first>-<last>.log` archive file names.
+fn parse_archive_name(name: &str) -> Option<(u64, u64)> {
+    let stem = name.strip_prefix("wal-")?.strip_suffix(".log")?;
+    let (first, last) = stem.split_once('-')?;
+    Some((first.parse().ok()?, last.parse().ok()?))
+}
+
+/// Highest-LSN archive range already present in `archive_dir`
+/// (used to avoid rewriting an unchanged snapshot after restart).
+pub(crate) fn latest_archived_range(archive_dir: &Path) -> Option<(u64, u64)> {
+    let mut best: Option<(u64, u64)> = None;
+    if let Ok(entries) = std::fs::read_dir(archive_dir) {
+        for entry in entries.flatten() {
+            if let Some(range) = parse_archive_name(&entry.file_name().to_string_lossy()) {
+                if best.map(|(_, last)| range.1 > last).unwrap_or(true) {
+                    best = Some(range);
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Snapshot the complete-frame prefix of `<data_dir>/wal.log` into
+/// `archive_dir`, unless it is unchanged since `last_archived` or
+/// holds no complete frame. Writes via temp file + fsync + atomic
+/// rename (+ `.sha256` sidecar, directory fsync), so a crash never
+/// leaves a torn archive under its final name. Returns the new
+/// archive, or `None` when there was nothing new to archive.
+pub(crate) fn archive_wal_snapshot(
+    data_dir: &Path,
+    archive_dir: &Path,
+    key: Option<&vazi_crypto::AeadKey>,
+    last_archived: &mut Option<(u64, u64)>,
+) -> Result<Option<ArchivedWal>> {
+    let wal_path = data_dir.join("wal.log");
+    let data = match std::fs::read(&wal_path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let Some(snapshot) = vazi_wal::snapshot_range(&data, key)? else {
+        return Ok(None);
+    };
+    let range = (snapshot.first_lsn, snapshot.last_lsn);
+    if *last_archived == Some(range) {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(archive_dir)?;
+    let name = format!("wal-{}-{}.log", snapshot.first_lsn, snapshot.last_lsn);
+    let dest = archive_dir.join(&name);
+    let payload = &data[..snapshot.valid_len];
+    // Temp name in the same directory: rename stays atomic and on
+    // one filesystem. Pid + range make collisions with a second
+    // archiver (misconfiguration) harmless overwrites of identical
+    // content rather than torn files.
+    let tmp = archive_dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let write_result = (|| -> Result<()> {
+        use std::io::Write as _;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(payload)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, &dest)?;
+        let sidecar_tmp = archive_dir.join(format!(".{name}.sha256.tmp-{}", std::process::id()));
+        std::fs::write(
+            &sidecar_tmp,
+            format!("{}  {name}\n", crypto::hex(&crypto::sha256(payload))),
+        )?;
+        std::fs::rename(&sidecar_tmp, archive_dir.join(format!("{name}.sha256")))?;
+        vazi_storage::sync_dir(archive_dir)?;
+        Ok(())
+    })();
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // Remove superseded snapshots of the same segment (same first
+    // LSN, smaller last LSN): the new file contains all their
+    // frames, and PITR targets inside it via --target-lsn.
+    if let Ok(entries) = std::fs::read_dir(archive_dir) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            if let Some((first, last)) = parse_archive_name(&file_name) {
+                if first == snapshot.first_lsn && last < snapshot.last_lsn {
+                    let _ = std::fs::remove_file(entry.path());
+                    let _ = std::fs::remove_file(archive_dir.join(format!("{file_name}.sha256")));
+                }
+            }
+        }
+    }
+    *last_archived = Some(range);
+    Ok(Some(ArchivedWal {
+        first_lsn: snapshot.first_lsn,
+        last_lsn: snapshot.last_lsn,
+        path: dest,
+        bytes: payload.len(),
+    }))
 }

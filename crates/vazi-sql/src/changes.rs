@@ -24,6 +24,15 @@
 //! rewriting the whole log), but log compaction/retention policy is
 //! still planned, not implemented. Pre-Phase-13 single-blob logs
 //! (`evora-changes-v1`) are still read.
+//!
+//! Media storage: values larger than
+//! [`CHANGE_LOG_MAX_INLINE_BYTES`] (1 MiB) are NOT copied into the
+//! log — the event carries a placeholder text value with the byte
+//! length and CRC-32 instead (see [`redact_large_value`]). Without
+//! this, every 128 MiB video insert would also persist a 256 MiB
+//! hex copy in the change log. Subscribers that need the payload
+//! fetch the row by primary key; the placeholder tells them exactly
+//! how large it is and lets them verify what they fetched.
 
 use crate::compat::{escape, hex, unescape, unhex};
 use std::sync::{Condvar, Mutex};
@@ -32,6 +41,32 @@ use vazi_core::{Result, VaziError};
 use vazi_types::{decode_value, encode_value, Value};
 
 pub const CHANGES_BLOB_KEY: &str = "evora-changes-v1";
+
+/// Largest single value copied inline into a change event. Bigger
+/// `BINARY`/`TEXT`/`JSON` values (media) are redacted to a
+/// placeholder — see module docs.
+pub const CHANGE_LOG_MAX_INLINE_BYTES: usize = 1024 * 1024;
+
+/// Placeholder prefix for redacted large values in change events:
+/// `<vazi:large-value-omitted type=binary bytes=N crc32=xxxxxxxx>`.
+pub const LARGE_VALUE_PLACEHOLDER_PREFIX: &str = "<vazi:large-value-omitted";
+
+/// Value as stored in a change event: itself when small, a
+/// length+CRC placeholder text when it exceeds
+/// [`CHANGE_LOG_MAX_INLINE_BYTES`]. Never clones a large value.
+pub fn redact_large_value(value: &Value) -> Value {
+    let (kind, bytes): (&str, &[u8]) = match value {
+        Value::Binary(b) if b.len() > CHANGE_LOG_MAX_INLINE_BYTES => ("binary", b),
+        Value::Text(t) if t.len() > CHANGE_LOG_MAX_INLINE_BYTES => ("text", t.as_bytes()),
+        Value::Json(t) if t.len() > CHANGE_LOG_MAX_INLINE_BYTES => ("json", t.as_bytes()),
+        other => return other.clone(),
+    };
+    Value::Text(format!(
+        "{LARGE_VALUE_PLACEHOLDER_PREFIX} type={kind} bytes={} crc32={:08x}>",
+        bytes.len(),
+        vazi_core::crc32(bytes)
+    ))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangeOp {

@@ -2628,12 +2628,24 @@ pub fn explain_plain_select(select: &SelectStmt, lang: Lang) -> Vec<String> {
             crate::parser::JoinKind::Left => {
                 "every left row, with NULLs where the right side has no match"
             }
+            crate::parser::JoinKind::Right => {
+                "every right row, with NULLs where the left side has no match"
+            }
+            crate::parser::JoinKind::Full => {
+                "every row from both sides, with NULLs where there is no match"
+            }
+            crate::parser::JoinKind::Cross => "every combination of left and right rows",
         };
         let kind_ar = match join.kind {
             crate::parser::JoinKind::Inner => "الصفوف المتطابقة في الطرفين فقط",
             crate::parser::JoinKind::Left => {
                 "كل صفوف الطرف الأيسر، مع NULL حيث لا يوجد تطابق في الطرف الأيمن"
             }
+            crate::parser::JoinKind::Right => {
+                "كل صفوف الطرف الأيمن، مع NULL حيث لا يوجد تطابق في الطرف الأيسر"
+            }
+            crate::parser::JoinKind::Full => "كل صفوف الطرفين، مع NULL حيث لا يوجد تطابق",
+            crate::parser::JoinKind::Cross => "كل تركيبات صفوف الطرفين",
         };
         lines.push(match lang {
             Lang::En => format!("Join table '{}' keeping {kind_en}.", join.table.name),

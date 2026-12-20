@@ -228,7 +228,15 @@ fn expr_refs(
             expr_refs(left, local, subqueries);
             expr_refs(right, local, subqueries);
         }
-        Expr::IsNull { expr, .. } => expr_refs(expr, local, subqueries),
+        Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } => expr_refs(expr, local, subqueries),
+        Expr::IsDistinct { expr, other, .. }
+        | Expr::AnyAll {
+            expr, array: other, ..
+        }
+        | Expr::Subscript { expr, index: other } => {
+            expr_refs(expr, local, subqueries);
+            expr_refs(other, local, subqueries);
+        }
         Expr::In { expr, list, .. } => {
             expr_refs(expr, local, subqueries);
             for e in list {
@@ -244,8 +252,19 @@ fn expr_refs(
             expr_refs(lo, local, subqueries);
             expr_refs(hi, local, subqueries);
         }
-        Expr::Func { args, .. } => {
+        Expr::Func {
+            args,
+            filter,
+            agg_order,
+            ..
+        } => {
             for a in args {
+                expr_refs(a, local, subqueries);
+            }
+            if let Some(f) = filter {
+                expr_refs(f, local, subqueries);
+            }
+            for (a, _, _) in agg_order {
                 expr_refs(a, local, subqueries);
             }
         }
@@ -261,13 +280,25 @@ fn expr_refs(
             args,
             partition_by,
             order_by,
+            frame,
             ..
         } => {
             for a in args.iter().chain(partition_by.iter()) {
                 expr_refs(a, local, subqueries);
             }
-            for (a, _) in order_by {
+            for (a, _, _) in order_by {
                 expr_refs(a, local, subqueries);
+            }
+            if let Some(frame) = frame {
+                for bound in [&frame.start, &frame.end] {
+                    match bound {
+                        crate::parser::FrameBound::Preceding(e)
+                        | crate::parser::FrameBound::Following(e) => {
+                            expr_refs(e, local, subqueries)
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
         Expr::ArrayLiteral(items) => {
@@ -298,7 +329,7 @@ fn expr_refs(
         Expr::Subquery(select) | Expr::Exists(select) => {
             subqueries.push((**select).clone());
         }
-        Expr::Literal(_) | Expr::Param(_) => {}
+        Expr::Literal(_) | Expr::Param(_) | Expr::Default => {}
     }
 }
 
@@ -363,13 +394,14 @@ impl Checker<'_> {
             self.check_select(&cte.select, &inner)?;
             ctes.insert(cte.name.to_ascii_lowercase());
         }
-        for (_, part) in &select.unions {
+        for (_, _, part) in &select.unions {
             self.check_select(part, &ctes)?;
         }
         let mut sources: Vec<(String, String)> = Vec::new();
         for table_ref in std::iter::once(&select.from).chain(select.joins.iter().map(|j| &j.table))
         {
-            if !ctes.contains(&table_ref.name.to_ascii_lowercase()) {
+            if table_ref.func_args.is_none() && !ctes.contains(&table_ref.name.to_ascii_lowercase())
+            {
                 sources.push((table_ref.alias.clone(), table_ref.name.clone()));
             }
         }
@@ -413,7 +445,7 @@ impl Checker<'_> {
         if let Some(h) = &select.having {
             expr_refs(h, &mut refs, &mut subqueries);
         }
-        for (e, _) in &select.order_by {
+        for (e, _, _) in &select.order_by {
             expr_refs(e, &mut refs, &mut subqueries);
         }
         self.require_refs(Privilege::Select, &sources, &refs)?;
@@ -489,7 +521,8 @@ pub fn check_statement(
         | Statement::AlterSequence { .. }
         | Statement::Copy { .. }
         | Statement::Analyze(_)
-        | Statement::Vacuum => {
+        | Statement::CreateTableAs { .. }
+        | Statement::Vacuum { .. } => {
             return Err(VaziError::new(
                 ErrorCode::PermissionDenied,
                 "DDL/VACUUM requires the admin role",
@@ -562,7 +595,9 @@ pub fn check_statement(
         }
         Statement::Update {
             table,
+            alias,
             sets,
+            from,
             where_,
             returning,
         } => {
@@ -576,7 +611,20 @@ pub fn check_statement(
             if let Some(w) = where_ {
                 expr_refs(w, &mut refs, &mut subs);
             }
-            checker.require_refs(Privilege::Select, &[(table.clone(), table.clone())], &refs)?;
+            let mut sources = vec![(
+                alias.clone().unwrap_or_else(|| table.clone()),
+                table.clone(),
+            )];
+            for t in from {
+                if t.func_args.is_none() {
+                    sources.push((t.alias.clone(), t.name.clone()));
+                    let all = table_columns(catalog, &t.name).unwrap_or_default();
+                    if !all.is_empty() {
+                        checker.require(Privilege::Select, &t.name, &[])?;
+                    }
+                }
+            }
+            checker.require_refs(Privilege::Select, &sources, &refs)?;
             for sub in &subs {
                 checker.check_select(sub, &HashSet::new())?;
             }
@@ -584,6 +632,8 @@ pub fn check_statement(
         }
         Statement::Delete {
             table,
+            alias,
+            using,
             where_,
             returning,
         } => {
@@ -595,7 +645,19 @@ pub fn check_statement(
             if let Some(w) = where_ {
                 expr_refs(w, &mut refs, &mut subs);
             }
-            checker.require_refs(Privilege::Select, &[(table.clone(), table.clone())], &refs)?;
+            let mut sources = vec![(
+                alias.clone().unwrap_or_else(|| table.clone()),
+                table.clone(),
+            )];
+            for t in using {
+                if t.func_args.is_none() {
+                    sources.push((t.alias.clone(), t.name.clone()));
+                    if table_columns(catalog, &t.name).is_some() {
+                        checker.require(Privilege::Select, &t.name, &[])?;
+                    }
+                }
+            }
+            checker.require_refs(Privilege::Select, &sources, &refs)?;
             for sub in &subs {
                 checker.check_select(sub, &HashSet::new())?;
             }
@@ -605,6 +667,13 @@ pub fn check_statement(
             check_statement(store, identity, catalog, statement)
         }
         Statement::DeclareCursor { select, .. } => checker.check_select(select, &HashSet::new()),
+        Statement::Truncate { tables, .. } => {
+            for table in tables {
+                let all = table_columns(catalog, table).unwrap_or_default();
+                checker.require(Privilege::Delete, table, &all)?;
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }

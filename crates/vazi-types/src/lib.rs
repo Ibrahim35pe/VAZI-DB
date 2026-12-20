@@ -1030,7 +1030,8 @@ fn encode_quantity(q: &Quantity, out: &mut Vec<u8>) {
 }
 
 pub fn encode_value(v: &Value) -> Vec<u8> {
-    let mut out = vec![ENCODING_VERSION];
+    let mut out = Vec::with_capacity(encoded_value_len(v));
+    out.push(ENCODING_VERSION);
     encode_value_body(v, &mut out);
     out
 }
@@ -1167,13 +1168,60 @@ pub fn decode_value(buf: &[u8]) -> Result<Value> {
 }
 
 pub fn encode_record(rec: &Record) -> Vec<u8> {
-    let mut out = vec![ENCODING_VERSION];
+    let mut out = Vec::with_capacity(encoded_record_len(rec));
+    out.push(ENCODING_VERSION);
     out.extend_from_slice(&(rec.fields.len() as u32).to_le_bytes());
     for (field, value) in &rec.fields {
         out.extend_from_slice(&field.0.to_le_bytes());
         encode_value_body(value, &mut out);
     }
     out
+}
+
+/// Exact byte length of [`encode_value`] without materialising it —
+/// size-limit checks on a 128 MiB media value must not copy it first.
+pub fn encoded_value_len(v: &Value) -> usize {
+    1 + encoded_value_body_len(v)
+}
+
+/// Exact byte length of [`encode_record`] without materialising it.
+pub fn encoded_record_len(rec: &Record) -> usize {
+    1 + 4
+        + rec
+            .fields
+            .values()
+            .map(|v| 8 + encoded_value_body_len(v))
+            .sum::<usize>()
+}
+
+fn encoded_value_body_len(v: &Value) -> usize {
+    // 1 tag byte + payload, mirroring encode_value_body exactly.
+    1 + match v {
+        Value::Null => 0,
+        Value::Bool(_) => 1,
+        Value::Int16(_) => 2,
+        Value::Int32(_) | Value::Date(_) | Value::Float32(_) => 4,
+        Value::Int64(_)
+        | Value::UInt64(_)
+        | Value::Float64(_)
+        | Value::Time(_)
+        | Value::Timestamp(_)
+        | Value::Percentage(_) => 8,
+        Value::Decimal(_) => 17,
+        Value::Text(s) | Value::Json(s) | Value::Email(s) | Value::Phone(s) | Value::Enum(s) => {
+            4 + s.len()
+        }
+        Value::Binary(b) => 4 + b.len(),
+        Value::Uuid(_) => 16,
+        Value::Money(_) => 19,
+        Value::Geo(_) => 16,
+        Value::Array(items) => 4 + items.iter().map(encoded_value_body_len).sum::<usize>(),
+        Value::Interval(_) => 12,
+        Value::Timestamptz(_) => 10,
+        Value::Length(q) | Value::Weight(q) | Value::Temperature(q) | Value::Duration(q) => {
+            17 + 4 + q.unit.len()
+        }
+    }
 }
 
 pub fn decode_record(buf: &[u8]) -> Result<Record> {
@@ -1384,7 +1432,20 @@ mod tests {
     fn roundtrip(v: Value) {
         let enc = encode_value(&v);
         assert_eq!(enc[0], ENCODING_VERSION);
+        assert_eq!(encoded_value_len(&v), enc.len(), "len mismatch for {v:?}");
         assert_eq!(decode_value(&enc).unwrap(), v);
+    }
+
+    #[test]
+    fn encoded_record_len_matches_encoding() {
+        let rec = Record::new()
+            .set(FieldId(1), Value::Binary(vec![7u8; 100_000]))
+            .set(FieldId(2), Value::Text("media".into()))
+            .set(
+                FieldId(3),
+                Value::Array(vec![Value::Int64(1), Value::Binary(vec![1, 2])]),
+            );
+        assert_eq!(encoded_record_len(&rec), encode_record(&rec).len());
     }
 
     #[test]

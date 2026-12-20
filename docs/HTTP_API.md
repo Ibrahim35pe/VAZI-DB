@@ -38,7 +38,9 @@ vazi server start --data-dir ./data --port 7654 --http-port 7655
 - Rate limiting: fixed 60-second window per identity (token/user)
   and per IP, default 600/minute (`rate_limit_per_minute`, 0 =
   unlimited). Excess → `429` + `Retry-After: 60`, code 1013.
-- Request bodies over `max_request_bytes` (default 1 MiB) → `413`,
+- Request bodies over `max_request_bytes` (default 192 MiB, sized
+  for a 128 MiB `BINARY` media value base64-encoded in JSON;
+  lower it on untrusted networks) → `413`,
   code 1014. Errors are always
   `{"error":{"code":<VAZI code>,"message":"...","status":<http>}}`.
 
@@ -78,6 +80,16 @@ vazi server start --data-dir ./data --port 7654 --http-port 7655
 | POST | `/v1/migrations/drain` | admin | `{id}` → DRAINING + remaining old-revision leases |
 | POST | `/v1/migrations/retire` | admin | `{id}` → retire (blocked by active leases) |
 | POST | `/v1/migrations/rollback` | admin | `{id}` → verified-inverse rollback or BLOCKED |
+| POST | `/v1/admin/backup` | admin | hot backup `{dest, encrypt?}` |
+| GET | `/v1/evolution/status` | admin | Evolution Coordinator status |
+| GET/POST | `/v1/evolution/clients` | admin | list / register schema-generation clients (Fabric) |
+| DELETE | `/v1/evolution/clients/{id}` | admin | unregister client |
+| GET | `/v1/evolution/graph` | admin | schema dependency graph |
+| POST | `/v1/evolution/validate` | admin | compatibility validation for a proposed revision |
+| POST | `/v1/evolution/gate/evaluate` | admin | Verified Evolution Gate run (evidence report) |
+| POST | `/v1/evolution/gate/approve` | admin | record gate approval |
+| POST | `/v1/evolution/gate/apply` | admin | apply only after gate approval |
+| POST | `/v1/evolution/twin` | admin | Privacy-Preserving Data Twin generation + report |
 | GET | `/portal[/{path}]` | public | Developer Portal (embedded static, Phase 11) |
 | GET | `/studio[/{path}]` | public page | VAZI Studio admin UI (embedded static, Phase 12; API needs admin token) |
 

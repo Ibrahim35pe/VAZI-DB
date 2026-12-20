@@ -32,7 +32,9 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tls::ConnStream;
-use vazi_core::{ErrorCode, Result, RevisionId, VaziError};
+use vazi_core::{
+    ErrorCode, Result, RevisionId, VaziError, DEFAULT_MAX_RECORD_BYTES, HARD_MAX_RECORD_BYTES,
+};
 use vazi_protocol::msg;
 use vazi_protocol::{
     count_parameters, protocol_error, read_frame, write_frame, AuthOk, ErrorMessage, Hello,
@@ -44,6 +46,18 @@ use vazi_types::Value;
 
 pub const SERVER_NAME: &str = "vazi-server";
 pub const ROW_BATCH_SIZE: usize = 128;
+/// ROW_BATCH frames flush at this many payload bytes as well as at
+/// [`ROW_BATCH_SIZE`] rows, so a batch of media rows cannot build a
+/// frame far beyond `max_frame` (a single row larger than this is
+/// sent alone).
+pub const ROW_BATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Default HTTP body / WebSocket message cap: 192 MiB, enough for a
+/// 128 MiB `BINARY` media value base64-encoded in JSON (~171 MiB).
+/// Lower it (`max_request_bytes`) on untrusted networks.
+pub const DEFAULT_MAX_REQUEST_BYTES: usize = 192 * 1024 * 1024;
+/// Ceiling for `max_request_bytes`: base64 of a hard-cap 1 GiB
+/// record plus JSON framing.
+pub const HARD_MAX_REQUEST_BYTES: usize = 1536 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -53,6 +67,10 @@ pub struct ServerConfig {
     /// Logical database name; None = data-dir basename.
     pub database: Option<String>,
     pub max_frame: usize,
+    /// Media-storage record-size write cap (bytes). Default 256 MiB,
+    /// hard cap 1 GiB; config `max_record_bytes` /
+    /// `VAZI_MAX_RECORD_BYTES`. See docs/MEDIA_STORAGE.md.
+    pub max_record_bytes: usize,
     pub max_connections: usize,
     /// Dev only: skip AUTH, sessions get the admin role. Default false.
     pub allow_anonymous: bool,
@@ -83,6 +101,27 @@ pub struct ServerConfig {
     pub tls_self_signed: bool,
     /// Phase B: refuse to start unless TLS is configured.
     pub tls_require: bool,
+    /// mTLS: PEM CA bundle client certificates must chain to
+    /// (config `tls_client_ca` / env `VAZI_TLS_CLIENT_CA`). Requires
+    /// server TLS (tls_cert/tls_key or tls_self_signed).
+    pub tls_client_ca: Option<PathBuf>,
+    /// mTLS: reject connections without a valid client certificate
+    /// at handshake time (config `tls_require_client_cert` / env
+    /// `VAZI_TLS_REQUIRE_CLIENT_CERT`). Requires `tls_client_ca`.
+    /// When false but a client CA is set, certificate-less clients
+    /// may still connect; presented certificates are verified and
+    /// recorded.
+    pub tls_require_client_cert: bool,
+    /// Continuous WAL archiving: directory receiving consistent
+    /// whole-segment WAL snapshots (`wal-<first>-<last>.log` +
+    /// `.sha256`, same format as `vazi backup archive-wal`) for
+    /// PITR (config `wal_archive_dir` / env `VAZI_WAL_ARCHIVE_DIR`).
+    /// None = disabled.
+    pub wal_archive_dir: Option<PathBuf>,
+    /// Seconds between WAL archive snapshots (config
+    /// `wal_archive_interval_secs` / env
+    /// `VAZI_WAL_ARCHIVE_INTERVAL_SECS`). Default 60.
+    pub wal_archive_interval_secs: u64,
     /// Phase B Argon2id password-hashing parameters.
     pub argon2_m_kib: u32,
     pub argon2_t_cost: u32,
@@ -103,6 +142,7 @@ impl Default for ServerConfig {
             data_dir: PathBuf::from("vazi-data"),
             database: None,
             max_frame: DEFAULT_MAX_FRAME,
+            max_record_bytes: DEFAULT_MAX_RECORD_BYTES,
             max_connections: 128,
             allow_anonymous: false,
             lease_ttl_millis: None,
@@ -111,12 +151,16 @@ impl Default for ServerConfig {
             http_port: Some(7655),
             pg_port: None,
             rate_limit_per_minute: 600,
-            max_request_bytes: 1_048_576,
+            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             rest_txn_ttl_secs: 300,
             tls_cert: None,
             tls_key: None,
             tls_self_signed: false,
             tls_require: false,
+            tls_client_ca: None,
+            tls_require_client_cert: false,
+            wal_archive_dir: None,
+            wal_archive_interval_secs: 60,
             argon2_m_kib: vazi_crypto::Argon2Params::default().m_kib,
             argon2_t_cost: vazi_crypto::Argon2Params::default().t_cost,
             argon2_p_lanes: vazi_crypto::Argon2Params::default().p_lanes,
@@ -164,6 +208,9 @@ impl ServerConfig {
             "data_dir" => self.data_dir = PathBuf::from(value),
             "database" => self.database = Some(value.to_string()),
             "max_frame" => self.max_frame = value.parse().map_err(|_| bad("max_frame"))?,
+            "max_record_bytes" => {
+                self.max_record_bytes = value.parse().map_err(|_| bad("max_record_bytes"))?
+            }
             "max_connections" => {
                 self.max_connections = value.parse().map_err(|_| bad("max_connections"))?
             }
@@ -200,6 +247,16 @@ impl ServerConfig {
             }
             "tls_require" => {
                 self.tls_require = parse_bool(value).ok_or_else(|| bad("tls_require"))?
+            }
+            "tls_client_ca" => self.tls_client_ca = Some(PathBuf::from(value)),
+            "tls_require_client_cert" => {
+                self.tls_require_client_cert =
+                    parse_bool(value).ok_or_else(|| bad("tls_require_client_cert"))?
+            }
+            "wal_archive_dir" => self.wal_archive_dir = Some(PathBuf::from(value)),
+            "wal_archive_interval_secs" => {
+                self.wal_archive_interval_secs =
+                    value.parse().map_err(|_| bad("wal_archive_interval_secs"))?
             }
             "argon2_m_kib" => {
                 self.argon2_m_kib = value.parse().map_err(|_| bad("argon2_m_kib"))?
@@ -238,6 +295,7 @@ impl ServerConfig {
             ("VAZI_DATA_DIR", "data_dir"),
             ("VAZI_DATABASE", "database"),
             ("VAZI_MAX_FRAME", "max_frame"),
+            ("VAZI_MAX_RECORD_BYTES", "max_record_bytes"),
             ("VAZI_MAX_CONNECTIONS", "max_connections"),
             ("VAZI_ALLOW_ANONYMOUS", "allow_anonymous"),
             ("VAZI_LEASE_TTL_MILLIS", "lease_ttl_millis"),
@@ -253,6 +311,13 @@ impl ServerConfig {
             ("VAZI_TLS_KEY", "tls_key"),
             ("VAZI_TLS_SELF_SIGNED", "tls_self_signed"),
             ("VAZI_TLS_REQUIRE", "tls_require"),
+            ("VAZI_TLS_CLIENT_CA", "tls_client_ca"),
+            ("VAZI_TLS_REQUIRE_CLIENT_CERT", "tls_require_client_cert"),
+            ("VAZI_WAL_ARCHIVE_DIR", "wal_archive_dir"),
+            (
+                "VAZI_WAL_ARCHIVE_INTERVAL_SECS",
+                "wal_archive_interval_secs",
+            ),
             ("VAZI_ARGON2_M_KIB", "argon2_m_kib"),
             ("VAZI_ARGON2_T_COST", "argon2_t_cost"),
             ("VAZI_ARGON2_P_LANES", "argon2_p_lanes"),
@@ -289,8 +354,15 @@ impl ServerConfig {
         if self.max_connections == 0 {
             return Err(VaziError::invalid("max_connections must be > 0"));
         }
-        if self.max_request_bytes == 0 || self.max_request_bytes > 64 * 1024 * 1024 {
-            return Err(VaziError::invalid("max_request_bytes must be 1..=67108864"));
+        if self.max_record_bytes == 0 || self.max_record_bytes > HARD_MAX_RECORD_BYTES {
+            return Err(VaziError::invalid(format!(
+                "max_record_bytes must be 1..={HARD_MAX_RECORD_BYTES}"
+            )));
+        }
+        if self.max_request_bytes == 0 || self.max_request_bytes > HARD_MAX_REQUEST_BYTES {
+            return Err(VaziError::invalid(format!(
+                "max_request_bytes must be 1..={HARD_MAX_REQUEST_BYTES}"
+            )));
         }
         if self.rest_txn_ttl_secs == 0 {
             return Err(VaziError::invalid("rest_txn_ttl_secs must be > 0"));
@@ -299,6 +371,19 @@ impl ServerConfig {
             return Err(VaziError::invalid(
                 "tls_cert and tls_key must be configured together",
             ));
+        }
+        if self.tls_require_client_cert && self.tls_client_ca.is_none() {
+            return Err(VaziError::invalid(
+                "tls_require_client_cert is on but no tls_client_ca is configured",
+            ));
+        }
+        if self.tls_client_ca.is_some() && self.tls_cert.is_none() && !self.tls_self_signed {
+            return Err(VaziError::invalid(
+                "tls_client_ca is set but server TLS is not configured (set tls_cert/tls_key or tls_self_signed); client certificates need a TLS listener",
+            ));
+        }
+        if self.wal_archive_interval_secs == 0 {
+            return Err(VaziError::invalid("wal_archive_interval_secs must be > 0"));
         }
         if self.tls_require && self.tls_cert.is_none() && !self.tls_self_signed {
             return Err(VaziError::invalid(
@@ -365,6 +450,15 @@ pub(crate) struct Metrics {
     pub websocket_connections_total: AtomicU64,
     pub pg_connections_total: AtomicU64,
     pub rate_limited_total: AtomicU64,
+    /// Connections that presented a verified mTLS client certificate
+    /// (VZP/HTTP; PG-wire handshakes are logged, see tls module).
+    pub mtls_connections_total: AtomicU64,
+    /// Continuous WAL archiving counters (0 when disabled).
+    pub wal_archive_total: AtomicU64,
+    pub wal_archive_errors_total: AtomicU64,
+    pub wal_archive_last_lsn: AtomicU64,
+    pub wal_archive_last_success_micros: AtomicU64,
+    pub wal_archive_last_error_micros: AtomicU64,
 }
 
 impl Metrics {
@@ -416,6 +510,10 @@ pub(crate) struct Shared {
     pub tls: Option<Arc<rustls::ServerConfig>>,
     /// Certificate path in use (for health/diagnostics reporting).
     pub tls_cert_path: Option<PathBuf>,
+    /// Last continuous-WAL-archive failure, if the most recent
+    /// attempt failed (health/metrics visibility; archiving never
+    /// crashes the server).
+    pub wal_archive_last_error: Mutex<Option<String>>,
 }
 
 impl Shared {
@@ -594,6 +692,8 @@ pub struct ServerHandle {
     shutdown: Arc<AtomicBool>,
     joins: Vec<std::thread::JoinHandle<()>>,
     pub db: Arc<VaziDb>,
+    /// Exclusive data-directory lock for this server's lifetime.
+    _dir_lock: Option<vazi_storage::DataDirLock>,
 }
 
 impl ServerHandle {
@@ -614,6 +714,9 @@ impl ServerHandle {
         for join in self.joins.drain(..) {
             let _ = join.join();
         }
+        // Release the data-directory lock explicitly; the database
+        // handle in this struct drops right after.
+        drop(self._dir_lock.take());
         log("info", "server_stopped", &format!("addr={}", self.addr));
     }
 }
@@ -630,6 +733,12 @@ enum ListenerKind {
 pub fn start(config: ServerConfig) -> Result<ServerHandle> {
     config.validate()?;
     std::fs::create_dir_all(&config.data_dir)?;
+    // One process per data directory, enforced by flock (see
+    // vazi_storage::dir_lock): a second server — in this process or
+    // any other — fails here naming the holder pid, instead of two
+    // writers corrupting one directory. Held until shutdown.
+    let dir_lock =
+        vazi_storage::DataDirLock::acquire_exclusive(&config.data_dir, "start a second server")?;
     let encryption = match &config.encryption_passphrase {
         Some(passphrase) => Some(vazi_sql::EncryptionKey::Passphrase(passphrase.clone())),
         None => vazi_storage_env_key(),
@@ -642,7 +751,12 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| "vazi".to_string())
     });
-    let db = VaziDb::open_named_with_encryption(&config.data_dir, &db_name, encryption)?;
+    let db = VaziDb::open_named_with_config(
+        &config.data_dir,
+        &db_name,
+        encryption,
+        config.max_record_bytes,
+    )?;
     let auth = AuthStore::open_with_params(
         &config.data_dir,
         config.pbkdf2_iterations,
@@ -681,19 +795,64 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
             "msg=\"allow_anonymous is on: unauthenticated clients get the admin role (local development only)\"",
         );
     }
-    // Phase B TLS: bring-your-own cert, or generated self-signed dev cert.
+    // Phase B TLS: bring-your-own cert, or generated self-signed dev
+    // cert; mTLS client-CA verification when configured (applies to
+    // every listener through the shared rustls config).
     let (tls_config, tls_cert_path) =
         if let (Some(cert), Some(key)) = (&config.tls_cert, &config.tls_key) {
             (
-                Some(tls::load_server_config(cert, key)?),
+                Some(tls::load_server_config_with_client_auth(
+                    cert,
+                    key,
+                    config.tls_client_ca.as_deref(),
+                    config.tls_require_client_cert,
+                )?),
                 Some(cert.clone()),
             )
         } else if config.tls_self_signed {
             let (cert, key) = tls::ensure_self_signed(&config.data_dir, &[])?;
-            (Some(tls::load_server_config(&cert, &key)?), Some(cert))
+            (
+                Some(tls::load_server_config_with_client_auth(
+                    &cert,
+                    &key,
+                    config.tls_client_ca.as_deref(),
+                    config.tls_require_client_cert,
+                )?),
+                Some(cert),
+            )
         } else {
             (None, None)
         };
+    // Continuous WAL archiving setup: resolve the at-rest key (an
+    // encrypted WAL's frame LSNs are sealed) and create the archive
+    // directory up front, so misconfiguration fails at startup
+    // rather than silently never archiving.
+    let wal_archive = match &config.wal_archive_dir {
+        Some(archive_dir) => {
+            std::fs::create_dir_all(archive_dir).map_err(|e| {
+                VaziError::new(
+                    ErrorCode::Io,
+                    format!(
+                        "cannot create WAL archive directory {}: {e}",
+                        archive_dir.display()
+                    ),
+                )
+            })?;
+            if archive_dir.starts_with(&config.data_dir) {
+                log(
+                    "warn",
+                    "wal_archive_inside_data_dir",
+                    &format!(
+                        "archive_dir={} msg=\"archive inside the data directory shares its fate; use separate storage for real PITR\"",
+                        archive_dir.display()
+                    ),
+                );
+            }
+            let key = wal_archive_key(&config, db.engine().is_encrypted())?;
+            Some((archive_dir.clone(), key))
+        }
+        None => None,
+    };
     let evp_listener = TcpListener::bind((config.host.as_str(), config.port))?;
     let addr = evp_listener.local_addr()?;
     let http_listener = match config.http_port {
@@ -721,12 +880,13 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
         next_subscriber: AtomicU64::new(1),
         tls: tls_config,
         tls_cert_path: tls_cert_path.clone(),
+        wal_archive_last_error: Mutex::new(None),
     });
     log(
         "info",
         "server_listening",
         &format!(
-            "addr={addr} http_addr={} pg_addr={} database={} protocol=VZP/1+HTTP/1.1+WS tls={}",
+            "addr={addr} http_addr={} pg_addr={} database={} protocol=VZP/1+HTTP/1.1+WS tls={} mtls={} wal_archive={}",
             http_addr
                 .map(|a| a.to_string())
                 .unwrap_or_else(|| "off".into()),
@@ -738,7 +898,20 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
                 "rustls"
             } else {
                 "none-plain-tcp"
-            }
+            },
+            if shared.config.tls_require_client_cert {
+                "required"
+            } else if shared.config.tls_client_ca.is_some() {
+                "optional"
+            } else {
+                "off"
+            },
+            shared
+                .config
+                .wal_archive_dir
+                .as_ref()
+                .map(|d| d.display().to_string())
+                .unwrap_or_else(|| "off".into())
         ),
     );
     let mut joins = Vec::new();
@@ -755,6 +928,14 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
             }));
         }
     }
+    if let Some((archive_dir, archive_key)) = wal_archive {
+        let shared = shared.clone();
+        let shutdown = shutdown.clone();
+        let interval = Duration::from_secs(shared.config.wal_archive_interval_secs);
+        joins.push(std::thread::spawn(move || {
+            wal_archive_loop(shared, shutdown, archive_dir, interval, archive_key)
+        }));
+    }
     Ok(ServerHandle {
         addr,
         http_addr,
@@ -762,7 +943,154 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
         shutdown,
         joins,
         db,
+        _dir_lock: Some(dir_lock),
     })
+}
+
+/// At-rest key for WAL archiving: frame LSNs in an encrypted WAL are
+/// sealed, so the archiver needs the same key the engine opened
+/// with (passphrase from config, or raw key from
+/// `VAZI_ENCRYPTION_KEY_HEX`). Plaintext databases archive keyless.
+fn wal_archive_key(
+    config: &ServerConfig,
+    db_encrypted: bool,
+) -> Result<Option<vazi_crypto::AeadKey>> {
+    if !db_encrypted {
+        return Ok(None);
+    }
+    if let Some(passphrase) = &config.encryption_passphrase {
+        let header =
+            vazi_storage::buffer_pool::read_enc_header(&config.data_dir.join("data.vazi"))?
+                .ok_or_else(|| {
+                    VaziError::corrupt("database reports encrypted but has no encryption header")
+                })?;
+        return vazi_crypto::derive_key(passphrase, &header.salt, header.params).map(Some);
+    }
+    if let Ok(hex) = std::env::var("VAZI_ENCRYPTION_KEY_HEX") {
+        if !hex.is_empty() {
+            return vazi_crypto::key_from_hex(&hex).map(Some);
+        }
+    }
+    Err(VaziError::invalid(
+        "wal_archive_dir is set and the database is encrypted, but no encryption passphrase/key is available to the archiver",
+    ))
+}
+
+fn now_micros_u64() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
+}
+
+/// Continuous WAL archiving thread: every interval, snapshot the
+/// complete-frame prefix of `wal.log` into the archive directory
+/// (see `backup::archive_wal_snapshot` for the format). Failures
+/// are logged, counted in metrics, surfaced in health, and audited
+/// — they never crash or block the server. On shutdown one final
+/// archive attempt runs so clean stops lose nothing archivable.
+fn wal_archive_loop(
+    shared: Arc<Shared>,
+    shutdown: Arc<AtomicBool>,
+    archive_dir: PathBuf,
+    interval: Duration,
+    key: Option<vazi_crypto::AeadKey>,
+) {
+    // Seed from existing archive files so a restart does not
+    // rewrite an unchanged snapshot.
+    let mut last_archived = backup::latest_archived_range(&archive_dir);
+    log(
+        "info",
+        "wal_archiving_started",
+        &format!(
+            "archive_dir={} interval_secs={} last_archived={:?}",
+            archive_dir.display(),
+            interval.as_secs(),
+            last_archived
+        ),
+    );
+    loop {
+        // Sleep in slices so shutdown is prompt.
+        let deadline = Instant::now() + interval;
+        while Instant::now() < deadline && !shutdown.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        wal_archive_once(&shared, &archive_dir, key.as_ref(), &mut last_archived);
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+    }
+    log("info", "wal_archiving_stopped", "");
+}
+
+fn wal_archive_once(
+    shared: &Shared,
+    archive_dir: &Path,
+    key: Option<&vazi_crypto::AeadKey>,
+    last_archived: &mut Option<(u64, u64)>,
+) {
+    match backup::archive_wal_snapshot(&shared.config.data_dir, archive_dir, key, last_archived) {
+        Ok(Some(info)) => {
+            shared
+                .metrics
+                .wal_archive_total
+                .fetch_add(1, Ordering::Relaxed);
+            shared
+                .metrics
+                .wal_archive_last_lsn
+                .store(info.last_lsn, Ordering::Relaxed);
+            shared
+                .metrics
+                .wal_archive_last_success_micros
+                .store(now_micros_u64(), Ordering::Relaxed);
+            *shared.wal_archive_last_error.lock().unwrap() = None;
+            log(
+                "info",
+                "wal_archived",
+                &format!(
+                    "file={} lsn_range={}-{} bytes={}",
+                    info.path.display(),
+                    info.first_lsn,
+                    info.last_lsn,
+                    info.bytes
+                ),
+            );
+        }
+        Ok(None) => {
+            // Nothing new to archive: archiver is healthy.
+            shared
+                .metrics
+                .wal_archive_last_success_micros
+                .store(now_micros_u64(), Ordering::Relaxed);
+            *shared.wal_archive_last_error.lock().unwrap() = None;
+        }
+        Err(e) => {
+            shared
+                .metrics
+                .wal_archive_errors_total
+                .fetch_add(1, Ordering::Relaxed);
+            shared
+                .metrics
+                .wal_archive_last_error_micros
+                .store(now_micros_u64(), Ordering::Relaxed);
+            *shared.wal_archive_last_error.lock().unwrap() = Some(e.message.clone());
+            log(
+                "error",
+                "wal_archive_failed",
+                &format!(
+                    "archive_dir={} error=\"{e}\" msg=\"server keeps serving; PITR coverage is stale until archiving recovers\"",
+                    archive_dir.display()
+                ),
+            );
+            shared.audit(
+                "backup",
+                "vazi-server",
+                "wal-archive",
+                "failure",
+                &e.message,
+            );
+        }
+    }
 }
 
 fn accept_loop(
@@ -815,7 +1143,18 @@ fn accept_loop(
                             let conn = match &shared.tls {
                                 Some(tls_config) => {
                                     match ConnStream::accept_tls(stream, tls_config.clone()) {
-                                        Ok(conn) => conn,
+                                        Ok(conn) => {
+                                            // Subject/fingerprint are logged in
+                                            // accept_tls (covers PG-wire too);
+                                            // count VZP/HTTP here.
+                                            if conn.client_cert_info().is_some() {
+                                                shared
+                                                    .metrics
+                                                    .mtls_connections_total
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                            }
+                                            conn
+                                        }
                                         Err(e) => {
                                             log(
                                                 "info",
@@ -1164,7 +1503,7 @@ fn required_role(stmt: &Statement) -> Role {
         | Statement::AlterSequence { .. }
         | Statement::Copy { .. }
         | Statement::Analyze(_)
-        | Statement::Vacuum => Role::Admin,
+        | Statement::Vacuum { .. } => Role::Admin,
         Statement::Insert { .. }
         | Statement::Update { .. }
         | Statement::Delete { .. }
@@ -1351,13 +1690,27 @@ fn send_result(
         w.string(column);
     }
     write_frame(stream, msg::RESULT_BEGIN, &w.buf)?;
-    for batch in result.rows.chunks(ROW_BATCH_SIZE) {
-        let mut w = Writer::new();
-        w.u32(batch.len() as u32);
-        for row in batch {
-            w.values(row);
+    // Batch by rows AND bytes: 128 media rows in one frame would
+    // dwarf max_frame; one oversized row still goes alone.
+    let mut batch: Vec<&Vec<Value>> = Vec::new();
+    let mut batch_bytes = 4usize;
+    for row in &result.rows {
+        let row_bytes: usize = row
+            .iter()
+            .map(|v| 4 + vazi_types::encoded_value_len(v))
+            .sum();
+        if !batch.is_empty()
+            && (batch.len() >= ROW_BATCH_SIZE || batch_bytes + row_bytes > ROW_BATCH_MAX_BYTES)
+        {
+            send_row_batch(stream, &batch)?;
+            batch.clear();
+            batch_bytes = 4;
         }
-        write_frame(stream, msg::ROW_BATCH, &w.buf)?;
+        batch.push(row);
+        batch_bytes += row_bytes;
+    }
+    if !batch.is_empty() {
+        send_row_batch(stream, &batch)?;
     }
     let mut w = Writer::new();
     w.u64(result.rows_affected)
@@ -1365,6 +1718,15 @@ fn send_result(
         .u64(result.rows.len() as u64)
         .opt_u64(pinned_revision);
     write_frame(stream, msg::RESULT_END, &w.buf)
+}
+
+fn send_row_batch(stream: &mut ConnStream, batch: &[&Vec<Value>]) -> Result<()> {
+    let mut w = Writer::new();
+    w.u32(batch.len() as u32);
+    for row in batch {
+        w.values(row);
+    }
+    write_frame(stream, msg::ROW_BATCH, &w.buf)
 }
 
 /// Values are re-exported for SDK/test convenience.

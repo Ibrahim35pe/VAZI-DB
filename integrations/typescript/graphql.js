@@ -11,23 +11,64 @@
  * header it is forwarded to VAZI (per-caller least privilege);
  * otherwise the configured RestClient's credentials are used.
  *
- * Implemented GraphQL surface (tested in test/graphql.test.js):
- * queries/mutations, aliases, variables + defaults, named/inline
- * fragments, @include/@skip, where-filters (eq/ne/gt/gte/lt/lte/in),
- * limit/offset/orderBy, input objects, enums, custom scalars
- * (BigInt, Decimal, Money, DateTime, Date, Time, JSON, GeoPoint),
- * basic introspection (__schema/__type/__typename) and SDL printing.
+ * Implemented GraphQL surface (tested in test/graphql.test.js and
+ * test/graphql-features.test.js): queries/mutations, aliases,
+ * variables + defaults, named/inline fragments, @include/@skip,
+ * where-filters (eq/ne/gt/gte/lt/lte/in), limit/offset/orderBy,
+ * input objects, enums, custom scalars (BigInt, Decimal, Money,
+ * DateTime, Date, Time, JSON, GeoPoint), basic introspection
+ * (__schema/__type/__typename), SDL printing, config-declared
+ * relation fields (batched, see below), change-feed subscriptions
+ * (async iterator + graphql-transport-ws WebSocket), and persisted
+ * queries (in-memory registry, optional JSON file).
  *
- * Honest limits: no subscriptions, no federation, no persisted
- * queries, no DataLoader-style batching (there are no relation
- * fields — VAZI foreign keys are not exposed as GraphQL edges),
- * BigInt inputs/outputs beyond JS safe integers travel as strings
- * but REST parameters are JSON numbers, so >2^53 writes lose
- * precision through this layer. Money input accepts
+ * Relations: the VAZI catalog and DESCRIBE do NOT expose foreign
+ * keys (verified live), so relations are never guessed from column
+ * names. Declare them explicitly:
+ *   createGraphQLHandler({ rest, relations: [
+ *     { from: 'books', column: 'author_id', to: 'authors',
+ *       field: 'author', reverseField: 'books' } ] })
+ * `field` (default: singular of `to`) is the many-to-one field on
+ * the `from` type; `reverseField` (default: the `from` table name,
+ * `false` disables) is the one-to-many list on the `to` type with
+ * limit/offset args. `toColumn` defaults to the target PK. Invalid
+ * declarations are skipped with a schema.warnings entry. Relation
+ * resolution is batched per request (DataLoader-style): all parents
+ * in one tick share a single IN (...) query per relation+selection;
+ * reverse limit/offset are applied per parent after grouping, so
+ * the batch fetches all matching children.
+ *
+ * Subscriptions: `subscription { tableChanged(table: "items") {
+ * seq operation table row } }` over the durable change feed
+ * (GET /v1/changes polling). Use subscribeGraphQL() (async
+ * iterator) in Node, or WebSocket graphql-transport-ws on the same
+ * /graphql path (connection_init/ack, subscribe/next/complete,
+ * ping/pong). Delivery is at-least-once: pass `since: <seq>` to
+ * resume/replay; without it only events after subscribe time are
+ * delivered. `row`/`pk` are JSON as the change feed returns them,
+ * so BIGINT values inside them are already JSON numbers there.
+ *
+ * Persisted queries: new PersistedQueryRegistry({file?});
+ * registry.register(document[, id]) -> id (SHA-256 hex of the
+ * document by default). Execute with {persistedQueryId} and no
+ * query (HTTP: body.persistedQueryId or
+ * extensions.persistedQuery.sha256Hash); unknown ids return
+ * PERSISTED_QUERY_NOT_FOUND. Sending query+id together registers
+ * the document under that id (APQ-style) and executes it.
+ *
+ * BigInt: BIGINT/INT64/UINT64 columns are selected as
+ * CAST(col AS TEXT) and bound as CAST($n AS BIGINT) from strings,
+ * so values beyond 2^53 round-trip exactly. BREAKING (BigInt-typed
+ * fields only): outputs are now always JSON strings ("1250", not
+ * 1250); inputs accept integer strings or safe integers.
+ *
+ * Honest limits: no federation. Money input accepts
  * {minor, currency} exactly, or {value: "12.50", currency} assuming
  * a 2-digit minor-unit exponent.
  */
 const http = require('node:http');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
 const { RestClient } = require('@vazi/database');
 
 const NAME_RE = /^[_A-Za-z][_0-9A-Za-z]*$/;
@@ -94,7 +135,7 @@ function fieldNameFor(columnName) {
 // ---------------------------------------------------------------------------
 // Schema generation from a GET /v1/databases/{db} response
 // ---------------------------------------------------------------------------
-function buildGraphQLSchema(databaseDetail) {
+function buildGraphQLSchema(databaseDetail, options = {}) {
   const warnings = [];
   const types = new Map();
   const addType = (type) => { types.set(type.name, type); return type; };
@@ -111,6 +152,7 @@ function buildGraphQLSchema(databaseDetail) {
   const queryFields = new Map();
   const mutationFields = new Map();
   const tables = new Map(); // graphql type name -> table metadata
+  const tablesByTable = new Map(); // vazi table name -> table metadata
 
   for (const table of databaseDetail.tables || []) {
     if (!NAME_RE.test(table.name)) {
@@ -127,6 +169,7 @@ function buildGraphQLSchema(databaseDetail) {
     const pkColumns = columns.filter((c) => c.primary_key);
     const meta = { table: table.name, typeName, columns, pkColumns };
     tables.set(typeName, meta);
+    tablesByTable.set(table.name, meta);
 
     const fields = new Map();
     for (const column of columns) {
@@ -247,13 +290,46 @@ function buildGraphQLSchema(databaseDetail) {
     });
   }
 
+  const relations = applyRelations(types, tablesByTable, options.relations || [], warnings);
+
+  // Change-feed subscription root.
+  addType({
+    kind: 'OBJECT', name: 'ChangeEvent',
+    description: 'One durable change-feed event (at-least-once; resume with since=seq).',
+    fields: new Map([
+      ['seq', { name: 'seq', type: nonNull(named('BigInt')), args: new Map(), description: 'Resume token: pass as since to replay after this event.' }],
+      ['operation', { name: 'operation', type: nonNull(named('String')), args: new Map(), description: 'insert | update | delete' }],
+      ['table', { name: 'table', type: nonNull(named('String')), args: new Map() }],
+      ['row', { name: 'row', type: named('JSON'), args: new Map(), description: 'Row image as returned by the change feed (null on delete).' }],
+      ['pk', { name: 'pk', type: named('JSON'), args: new Map() }],
+      ['revision', { name: 'revision', type: named('Int'), args: new Map() }],
+      ['commitSeq', { name: 'commitSeq', type: named('BigInt'), args: new Map() }],
+      ['lsn', { name: 'lsn', type: named('BigInt'), args: new Map() }],
+    ]),
+  });
+  addType({
+    kind: 'OBJECT', name: 'Subscription',
+    fields: new Map([['tableChanged', {
+      name: 'tableChanged',
+      type: nonNull(named('ChangeEvent')),
+      args: new Map([
+        ['table', { name: 'table', type: nonNull(named('String')) }],
+        ['since', { name: 'since', type: named('BigInt'), description: 'Resume token (last processed seq); omit for new events only.' }],
+      ]),
+      description: 'Stream change-feed events for one table. Use subscribeGraphQL() or the WebSocket transport; plain HTTP executeGraphQL rejects subscriptions.',
+    }]]),
+  });
+
   addType({ kind: 'OBJECT', name: 'Query', fields: queryFields });
   addType({ kind: 'OBJECT', name: 'Mutation', fields: mutationFields });
   const schema = {
     types,
     queryType: 'Query',
     mutationType: mutationFields.size ? 'Mutation' : null,
+    subscriptionType: 'Subscription',
     tables,
+    tablesByTable,
+    relations,
     warnings,
     database: databaseDetail.name || null,
     activeRevision: databaseDetail.active_revision ?? null,
@@ -267,6 +343,7 @@ function printSchema(schema) {
   lines.push('schema {');
   lines.push(`  query: ${schema.queryType}`);
   if (schema.mutationType) lines.push(`  mutation: ${schema.mutationType}`);
+  if (schema.subscriptionType) lines.push(`  subscription: ${schema.subscriptionType}`);
   lines.push('}', '');
   const customScalars = ['BigInt', 'Decimal', 'Money', 'DateTime', 'Date', 'Time', 'JSON', 'GeoPoint'];
   for (const scalar of customScalars) lines.push(`scalar ${scalar}`);
@@ -332,7 +409,7 @@ function toRestParam(column, value) {
     case 'GEO': case 'GEOPOINT': return { $type: 'geo', lat: value.lat, lon: value.lon };
     case 'EMAIL': return { $type: 'email', value: String(value) };
     case 'PHONE': return { $type: 'phone', value: String(value) };
-    case 'BIGINT': case 'INT64': case 'UINT64': return Number(value);
+    case 'BIGINT': case 'INT64': case 'UINT64': return String(value); // bound via CAST($n AS BIGINT), exact >2^53
     default: return value;
   }
 }
@@ -349,6 +426,29 @@ function fromRestValue(value) {
     }
   }
   return value;
+}
+
+const BIGINT_BASES = ['BIGINT', 'INT64', 'UINT64'];
+function columnBase(column) {
+  return String(column.type || '').toUpperCase().replace(/\(.*\)$/, '').trim();
+}
+function isBigIntColumn(column) { return BIGINT_BASES.includes(columnBase(column)); }
+/** BigInt columns are selected as TEXT so JSON transport is exact. */
+function selectExpr(column) {
+  return isBigIntColumn(column) ? `CAST(${column.name} AS TEXT) AS ${column.name}` : column.name;
+}
+function selectList(meta, columnNames) {
+  return columnNames
+    .map((name) => selectExpr(meta.columns.find((c) => c.name === name)))
+    .join(', ');
+}
+/** Placeholder for a bound parameter; BigInt binds a string cast. */
+function paramExpr(column, index) {
+  return isBigIntColumn(column) ? `CAST($${index} AS ${columnBase(column)})` : `$${index}`;
+}
+function bindParam(params, column, value) {
+  params.push(toRestParam(column, value));
+  return paramExpr(column, params.length);
 }
 
 function rowsToObjects(result) {
@@ -368,6 +468,12 @@ function selectedColumns(meta, selection, fragments) {
       if (sel.kind === 'Field') {
         const column = meta.columns.find((c) => c.field === sel.name);
         if (column) wanted.add(column.name);
+        // Relation fields need their key column on the parent row
+        // even when the key itself is not selected.
+        if (meta.relationKeyByField && typeName === meta.typeName
+          && meta.relationKeyByField.has(sel.name)) {
+          wanted.add(meta.relationKeyByField.get(sel.name));
+        }
       } else if (sel.kind === 'FragmentSpread') {
         const fragment = fragments.get(sel.name);
         if (fragment) visit(fragment.selectionSet, fragment.typeCondition);
@@ -397,22 +503,20 @@ async function resolveList(meta, args, ctx, selection) {
     const column = meta.columns.find((c) => c.name === field.column);
     if (field.op === '_in') {
       if (!value.length) { clauses.push('1 = 0'); continue; }
-      const placeholders = value.map((item) => {
-        params.push(toRestParam(column, item));
-        return `$${params.length}`;
-      });
+      const placeholders = value.map((item) => bindParam(params, column, item));
       clauses.push(`${column.name} IN (${placeholders.join(', ')})`);
     } else {
-      params.push(toRestParam(column, value));
-      clauses.push(`${column.name} ${WHERE_OPS[field.op]} $${params.length}`);
+      clauses.push(`${column.name} ${WHERE_OPS[field.op]} ${bindParam(params, column, value)}`);
     }
   }
-  let sql = `SELECT ${columns.join(', ')} FROM ${meta.table}`;
+  let sql = `SELECT ${selectList(meta, columns)} FROM ${meta.table}`;
   if (clauses.length) sql += ` WHERE ${clauses.join(' AND ')}`;
   if (args.orderBy) {
     const column = meta.columns.find((c) => c.field === args.orderBy || c.name === args.orderBy);
     if (!column) throw new Error(`orderBy: unknown column ${JSON.stringify(args.orderBy)} on ${meta.table}`);
-    sql += ` ORDER BY ${column.name} ${args.orderDirection === 'DESC' ? 'DESC' : 'ASC'}`;
+    const orderExpr = isBigIntColumn(column)
+      ? `CAST(${column.name} AS ${columnBase(column)})` : column.name;
+    sql += ` ORDER BY ${orderExpr} ${args.orderDirection === 'DESC' ? 'DESC' : 'ASC'}`;
   }
   const limit = Math.max(0, Math.min(1000, args.limit ?? 50));
   const offset = Math.max(0, args.offset ?? 0);
@@ -425,9 +529,10 @@ async function resolveList(meta, args, ctx, selection) {
 async function resolveByPk(meta, pkValue, ctx, selection) {
   const pk = meta.pkColumns[0];
   const columns = selectedColumns(meta, selection, ctx.fragments);
+  const params = [];
   const result = await ctx.rest.query(
-    `SELECT ${columns.join(', ')} FROM ${meta.table} WHERE ${pk.name} = $1`,
-    [toRestParam(pk, pkValue)],
+    `SELECT ${selectList(meta, columns)} FROM ${meta.table} WHERE ${pk.name} = ${bindParam(params, pk, pkValue)}`,
+    params,
   );
   const rows = rowsToObjects(result);
   return rows.length ? rows[0] : null;
@@ -449,13 +554,14 @@ async function resolveCreate(meta, input, ctx, selection) {
   let sql;
   let params;
   if (!entries.length) {
-    sql = `INSERT INTO ${meta.table} DEFAULT VALUES RETURNING ${columns.join(', ')}`;
+    sql = `INSERT INTO ${meta.table} DEFAULT VALUES RETURNING ${selectList(meta, columns)}`;
     params = [];
   } else {
-    params = entries.map((e) => toRestParam(e.column, e.value));
+    params = [];
+    const placeholders = entries.map((e) => bindParam(params, e.column, e.value));
     sql = `INSERT INTO ${meta.table} (${entries.map((e) => e.column.name).join(', ')})`
-      + ` VALUES (${entries.map((_, i) => `$${i + 1}`).join(', ')})`
-      + ` RETURNING ${columns.join(', ')}`;
+      + ` VALUES (${placeholders.join(', ')})`
+      + ` RETURNING ${selectList(meta, columns)}`;
   }
   const result = await ctx.rest.query(sql, params);
   const rows = rowsToObjects(result);
@@ -468,10 +574,10 @@ async function resolveUpdate(meta, pkValue, input, ctx, selection) {
   if (!entries.length) throw new Error(`update${meta.typeName}: input must set at least one field`);
   const pk = meta.pkColumns[0];
   const columns = selectedColumns(meta, selection, ctx.fragments);
-  const params = entries.map((e) => toRestParam(e.column, e.value));
-  params.push(toRestParam(pk, pkValue));
-  const sql = `UPDATE ${meta.table} SET ${entries.map((e, i) => `${e.column.name} = $${i + 1}`).join(', ')}`
-    + ` WHERE ${pk.name} = $${params.length} RETURNING ${columns.join(', ')}`;
+  const params = [];
+  const assignments = entries.map((e) => `${e.column.name} = ${bindParam(params, e.column, e.value)}`);
+  const sql = `UPDATE ${meta.table} SET ${assignments.join(', ')}`
+    + ` WHERE ${pk.name} = ${bindParam(params, pk, pkValue)} RETURNING ${selectList(meta, columns)}`;
   const result = await ctx.rest.query(sql, params);
   const rows = rowsToObjects(result);
   return rows.length ? rows[0] : null;
@@ -479,11 +585,166 @@ async function resolveUpdate(meta, pkValue, input, ctx, selection) {
 
 async function resolveDelete(meta, pkValue, ctx) {
   const pk = meta.pkColumns[0];
+  const params = [];
   const result = await ctx.rest.query(
-    `DELETE FROM ${meta.table} WHERE ${pk.name} = $1`,
-    [toRestParam(pk, pkValue)],
+    `DELETE FROM ${meta.table} WHERE ${pk.name} = ${bindParam(params, pk, pkValue)}`,
+    params,
   );
   return (result.rows_affected ?? result.rowsAffected ?? 0) > 0;
+}
+
+
+// ---------------------------------------------------------------------------
+// Config-declared relations (catalog exposes no FK metadata)
+// ---------------------------------------------------------------------------
+/** Per-request batch loader: parents resolving in the same tick
+ * share one IN (...) query per relation + selected-column set. */
+function relationLoad(ctx, cacheKey, key, extra, flush) {
+  if (!ctx.__relationLoaders) ctx.__relationLoaders = new Map();
+  let loader = ctx.__relationLoaders.get(cacheKey);
+  if (!loader) {
+    loader = { queue: [], scheduled: false };
+    ctx.__relationLoaders.set(cacheKey, loader);
+  }
+  return new Promise((resolve, reject) => {
+    loader.queue.push({ key, extra, resolve, reject });
+    if (!loader.scheduled) {
+      loader.scheduled = true;
+      queueMicrotask(async () => {
+        const batch = loader.queue;
+        loader.queue = [];
+        loader.scheduled = false;
+        try {
+          const results = await flush(batch.map((entry) => entry.key));
+          batch.forEach((entry, i) => entry.resolve(results[i]));
+        } catch (err) {
+          batch.forEach((entry) => entry.reject(err));
+        }
+      });
+    }
+  });
+}
+
+async function batchManyToOne(relation, columns, ctx, keys) {
+  const { toMeta, toColumn } = relation;
+  const selectColumns = [...new Set([...columns, toColumn.name])];
+  const uniqueKeys = [...new Map(keys.map((k) => [String(k), k])).values()];
+  const params = [];
+  const placeholders = uniqueKeys.map((k) => bindParam(params, toColumn, k));
+  const result = await ctx.rest.query(
+    `SELECT ${selectList(toMeta, selectColumns)} FROM ${toMeta.table}`
+    + ` WHERE ${toColumn.name} IN (${placeholders.join(', ')})`,
+    params,
+  );
+  const byKey = new Map(rowsToObjects(result).map((row) => [String(row[toColumn.name]), row]));
+  return keys.map((k) => byKey.get(String(k)) ?? null);
+}
+
+async function batchOneToMany(relation, columns, ctx, entries) {
+  const { fromMeta, column, toColumn } = relation;
+  const selectColumns = [...new Set([...columns, column.name])];
+  const uniqueKeys = [...new Map(entries.map((e) => [String(e.key), e.key])).values()];
+  const params = [];
+  const placeholders = uniqueKeys.map((k) => bindParam(params, column, k));
+  const orderPk = fromMeta.pkColumns[0];
+  const result = await ctx.rest.query(
+    `SELECT ${selectList(fromMeta, selectColumns)} FROM ${fromMeta.table}`
+    + ` WHERE ${column.name} IN (${placeholders.join(', ')})`
+    + (orderPk
+      ? ` ORDER BY ${isBigIntColumn(orderPk) ? `CAST(${orderPk.name} AS ${columnBase(orderPk)})` : orderPk.name} ASC`
+      : ''),
+    params,
+  );
+  const grouped = new Map();
+  for (const row of rowsToObjects(result)) {
+    const groupKey = String(row[column.name]);
+    if (!grouped.has(groupKey)) grouped.set(groupKey, []);
+    grouped.get(groupKey).push(row);
+  }
+  // limit/offset are per parent, applied after grouping (the batch
+  // fetched every matching child — see header limits).
+  return entries.map((entry) => {
+    const rows = grouped.get(String(entry.key)) || [];
+    const limit = Math.max(0, Math.min(1000, entry.limit ?? 50));
+    const offset = Math.max(0, entry.offset ?? 0);
+    return rows.slice(offset, offset + limit);
+  });
+}
+
+function applyRelations(types, tablesByTable, declared, warnings) {
+  const relations = [];
+  (declared || []).forEach((decl, index) => {
+    const label = `relation[${index}] (${decl && decl.from}.${decl && decl.column} -> ${decl && decl.to})`;
+    const fromMeta = decl && tablesByTable.get(decl.from);
+    const toMeta = decl && tablesByTable.get(decl.to);
+    if (!fromMeta || !toMeta) {
+      warnings.push(`${label} skipped: unknown table (from=${decl && decl.from}, to=${decl && decl.to})`);
+      return;
+    }
+    const column = fromMeta.columns.find((c) => c.name === decl.column);
+    const toColumnName = decl.toColumn || (toMeta.pkColumns[0] && toMeta.pkColumns[0].name);
+    const toColumn = toMeta.columns.find((c) => c.name === toColumnName);
+    if (!column || !toColumn) {
+      warnings.push(`${label} skipped: unknown column (column=${decl.column}, toColumn=${toColumnName})`);
+      return;
+    }
+    const relation = {
+      id: index, fromMeta, toMeta, column, toColumn,
+      field: decl.field === false ? null : (decl.field || singular(decl.to)),
+      reverseField: decl.reverseField === false ? null : (decl.reverseField || decl.from),
+    };
+    const addField = (meta, fieldName, fieldDef, keyColumn) => {
+      if (!fieldName) return true;
+      const type = types.get(meta.typeName);
+      if (!NAME_RE.test(fieldName) || type.fields.has(fieldName)) {
+        warnings.push(`${label}: field "${fieldName}" on ${meta.typeName} skipped (invalid name or collision)`);
+        return false;
+      }
+      type.fields.set(fieldName, fieldDef);
+      if (!meta.relationKeyByField) meta.relationKeyByField = new Map();
+      meta.relationKeyByField.set(fieldName, keyColumn);
+      return true;
+    };
+    let added = false;
+    if (addField(fromMeta, relation.field, {
+      name: relation.field,
+      type: named(toMeta.typeName),
+      args: new Map(),
+      description: `Related ${decl.to} row via ${decl.from}.${decl.column} (declared relation; null when the FK is null or dangling).`,
+      resolve: (parent, args, ctx, selection) => {
+        const fk = parent ? parent[column.name] : null;
+        if (fk === null || fk === undefined) return null;
+        const columns = selectedColumns(toMeta, selection, ctx.fragments);
+        return relationLoad(
+          ctx, `m2o:${index}:${columns.join(',')}`, fk, {},
+          (keys) => batchManyToOne(relation, columns, ctx, keys),
+        );
+      },
+    }, column.name)) added = relation.field !== null || added;
+    if (addField(toMeta, relation.reverseField, {
+      name: relation.reverseField,
+      type: nonNull(listOf(nonNull(named(fromMeta.typeName)))),
+      args: new Map([
+        ['limit', { name: 'limit', type: named('Int'), defaultValue: 50 }],
+        ['offset', { name: 'offset', type: named('Int'), defaultValue: 0 }],
+      ]),
+      description: `${decl.from} rows whose ${decl.column} references this row (declared relation; limit capped at 1000, applied per parent).`,
+      resolve: (parent, args, ctx, selection) => {
+        const key = parent ? parent[toColumn.name] : null;
+        if (key === null || key === undefined) return [];
+        const columns = selectedColumns(fromMeta, selection, ctx.fragments);
+        // entries (key+limit/offset) ride through relationLoad's
+        // key slot so the flush sees per-parent paging.
+        return relationLoad(
+          ctx, `o2m:${index}:${columns.join(',')}`,
+          { key, limit: args.limit, offset: args.offset }, {},
+          (entries) => batchOneToMany(relation, columns, ctx, entries),
+        );
+      },
+    }, toColumn.name)) added = relation.reverseField !== null || added;
+    if (added) relations.push(relation);
+  });
+  return relations;
 }
 
 // ---------------------------------------------------------------------------
@@ -775,7 +1036,7 @@ function addIntrospectionTypes(schema) {
   });
   types.set('__DirectiveLocation', {
     kind: 'ENUM', name: '__DirectiveLocation',
-    enumValues: ['QUERY', 'MUTATION', 'FIELD_DEFINITION', 'FRAGMENT_SPREAD', 'INLINE_FRAGMENT'],
+    enumValues: ['QUERY', 'MUTATION', 'SUBSCRIPTION', 'FIELD_DEFINITION', 'FRAGMENT_SPREAD', 'INLINE_FRAGMENT'],
   });
 
   types.set('__Type', {
@@ -898,7 +1159,8 @@ function addIntrospectionTypes(schema) {
       ['queryType', field('queryType', nonNull(named('__Type')), () => namedType(schema.queryType))],
       ['mutationType', field('mutationType', named('__Type'),
         () => (schema.mutationType ? namedType(schema.mutationType) : null))],
-      ['subscriptionType', field('subscriptionType', named('__Type'), () => null)],
+      ['subscriptionType', field('subscriptionType', named('__Type'),
+        () => (schema.subscriptionType ? namedType(schema.subscriptionType) : null))],
       ['types', field('types', nonNull(listOf(nonNull(named('__Type')))),
         () => [...types.keys()].map((name) => namedType(name)))],
       ['directives', field('directives', nonNull(listOf(nonNull(named('__Directive')))),
@@ -1130,30 +1392,28 @@ async function completeValue(schema, ref, value, selectionSet, ctx, path, errors
   }
   if (ref.kind === 'LIST') {
     const items = Array.isArray(value) ? value : [value];
-    const out = [];
-    for (let i = 0; i < items.length; i += 1) {
-      out.push(await completeValue(schema, ref.ofType, items[i], selectionSet, ctx, [...path, i], errors));
-    }
-    return out;
+    // Parallel so relation fields across parents batch into one
+    // IN (...) query instead of resolving parent-by-parent.
+    return Promise.all(items.map((item, i) => completeValue(
+      schema, ref.ofType, item, selectionSet, ctx, [...path, i], errors,
+    )));
   }
   const type = schema.types.get(ref.name);
   if (type && type.kind === 'OBJECT') {
     return executeSelectionSet(schema, ref.name, value, selectionSet || [], ctx, path, errors);
   }
-  if (ref.name === 'BigInt' && typeof value === 'number' && Number.isSafeInteger(value)) {
-    return value;
-  }
+  if (ref.name === 'BigInt') return String(value); // exact; see header (breaking)
   return value;
 }
 
-async function executeSelectionSet(schema, typeName, parent, selectionSet, ctx, path, errors) {
+async function executeSelectionSet(schema, typeName, parent, selectionSet, ctx, path, errors, serial = false) {
   const type = schema.types.get(typeName);
   const grouped = collectFields(schema, typeName, selectionSet, ctx.fragments, ctx.variables, new Set(), errors);
   const out = {};
-  for (const [responseKey, fieldNodes] of grouped) {
+  const runField = async ([responseKey, fieldNodes]) => {
     const { node } = fieldNodes[0];
     const fieldPath = [...path, responseKey];
-    if (node.name === '__typename') { out[responseKey] = typeName; continue; }
+    if (node.name === '__typename') { out[responseKey] = typeName; return; }
     let field;
     let resolved;
     try {
@@ -1209,21 +1469,125 @@ async function executeSelectionSet(schema, typeName, parent, selectionSet, ctx, 
         ));
       }
     }
+  };
+  const entries = [...grouped];
+  if (serial) {
+    for (const entry of entries) await runField(entry); // mutation root: spec-serial
+  } else {
+    await Promise.all(entries.map(runField));
   }
   return out;
 }
 
-/**
- * Execute a GraphQL document against VAZI.
- * Provide either `schema` (from buildGraphQLSchema) or let it be
- * generated from `rest.database()`. Returns {data, errors?}.
- */
-async function executeGraphQL({ rest, schema = null, query, variables = {}, operationName = null }) {
+
+// ---------------------------------------------------------------------------
+// Persisted queries
+// ---------------------------------------------------------------------------
+function hashPersistedQuery(document) {
+  return crypto.createHash('sha256').update(String(document), 'utf8').digest('hex');
+}
+
+/** Registry of persisted GraphQL documents. In-memory by default;
+ * pass {file} for JSON-file persistence (loaded on construction,
+ * rewritten atomically on register/delete). */
+class PersistedQueryRegistry {
+  constructor({ file = null } = {}) {
+    this.file = file;
+    this.documents = new Map();
+    if (file && fs.existsSync(file)) {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      for (const [id, document] of Object.entries(parsed)) {
+        this.documents.set(id, document);
+      }
+    }
+  }
+
+  persist() {
+    if (!this.file) return;
+    const tmp = `${this.file}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.documents), null, 2));
+    fs.renameSync(tmp, this.file);
+  }
+
+  /** Register a document; id defaults to its SHA-256 hex. Returns id. */
+  register(document, id = null) {
+    if (!document || typeof document !== 'string') {
+      throw new Error('register(document) requires a GraphQL document string');
+    }
+    parseGraphQL(document); // fail fast on syntax errors
+    const key = id || hashPersistedQuery(document);
+    this.documents.set(key, document);
+    this.persist();
+    return key;
+  }
+
+  get(id) { return this.documents.get(id) ?? null; }
+  has(id) { return this.documents.has(id); }
+  delete(id) {
+    const existed = this.documents.delete(id);
+    if (existed) this.persist();
+    return existed;
+  }
+  get size() { return this.documents.size; }
+}
+
+function asRegistry(persistedQueries) {
+  if (!persistedQueries) return null;
+  if (persistedQueries instanceof PersistedQueryRegistry) return persistedQueries;
+  if (persistedQueries instanceof Map) {
+    return {
+      get: (id) => persistedQueries.get(id) ?? null,
+      register: (document, id) => {
+        const key = id || hashPersistedQuery(document);
+        persistedQueries.set(key, document);
+        return key;
+      },
+    };
+  }
+  if (typeof persistedQueries === 'object') {
+    return {
+      get: (id) => persistedQueries[id] ?? null,
+      register: (document, id) => {
+        const key = id || hashPersistedQuery(document);
+        persistedQueries[key] = document;
+        return key;
+      },
+    };
+  }
+  return null;
+}
+
+/** Resolve query/persistedQueryId to a document string, or {error}. */
+function resolvePersisted({ query, persistedQueryId, persistedQueries }) {
+  const registry = asRegistry(persistedQueries);
+  if (query && persistedQueryId && registry) {
+    registry.register(query, persistedQueryId); // APQ-style register-on-send
+    return { query };
+  }
+  if (!query && persistedQueryId) {
+    const document = registry ? registry.get(persistedQueryId) : null;
+    if (!document) {
+      return {
+        error: gqlError(
+          `persisted query not found: ${persistedQueryId}`,
+          null, 'PERSISTED_QUERY_NOT_FOUND',
+        ),
+      };
+    }
+    return { query: document };
+  }
+  return { query };
+}
+
+// ---------------------------------------------------------------------------
+// Subscriptions over the durable change feed
+// ---------------------------------------------------------------------------
+function parseOperation(query, operationName) {
   let document;
   try {
     document = parseGraphQL(query);
   } catch (err) {
-    return { errors: [gqlError(err.message, null, 'GRAPHQL_PARSE_FAILED')] };
+    return { error: gqlError(err.message, null, 'GRAPHQL_PARSE_FAILED') };
   }
   const operations = document.definitions.filter((d) => d.kind === 'Operation');
   const fragments = new Map(
@@ -1232,21 +1596,18 @@ async function executeGraphQL({ rest, schema = null, query, variables = {}, oper
   let operation;
   if (operationName) {
     operation = operations.find((op) => op.name === operationName);
-    if (!operation) return { errors: [gqlError(`unknown operation "${operationName}"`)] };
+    if (!operation) return { error: gqlError(`unknown operation "${operationName}"`) };
   } else if (operations.length === 1) {
     operation = operations[0];
   } else {
-    return { errors: [gqlError('operationName is required when the document has multiple operations')] };
+    return { error: gqlError('operationName is required when the document has multiple operations') };
   }
-  if (operation.operation === 'subscription') {
-    return { errors: [gqlError('subscriptions are not supported by the VAZI GraphQL layer (use the change feed: RestClient.pollChanges/subscribeChanges)', null, 'NOT_SUPPORTED')] };
-  }
+  return { operation, fragments };
+}
 
-  const effectiveSchema = schema || buildGraphQLSchema(await rest.database());
-
-  // Coerce variables.
-  const coercedVariables = {};
-  const variableErrors = [];
+function coerceVariables(schema, operation, variables) {
+  const coerced = {};
+  const errors = [];
   for (const definition of operation.variableDefinitions) {
     let value = variables ? variables[definition.name] : undefined;
     if (value === undefined && definition.defaultValue !== undefined) {
@@ -1254,14 +1615,193 @@ async function executeGraphQL({ rest, schema = null, query, variables = {}, oper
     }
     if (value === undefined) {
       if (isNonNull(definition.type)) {
-        variableErrors.push(gqlError(`variable "$${definition.name}" is required`, null, 'BAD_USER_INPUT'));
+        errors.push(gqlError(`variable "$${definition.name}" is required`, null, 'BAD_USER_INPUT'));
       }
       continue;
     }
-    coercedVariables[definition.name] = coerceInput(
-      effectiveSchema, definition.type, value, `variable $${definition.name}`, variableErrors,
+    coerced[definition.name] = coerceInput(
+      schema, definition.type, value, `variable $${definition.name}`, errors,
     );
   }
+  return { coerced, errors };
+}
+
+/**
+ * Subscribe to table changes. Returns an async iterator of GraphQL
+ * results ({data:{tableChanged:{...}}} per event; a single
+ * {errors:[...]} then completion on validation/feed errors).
+ * Single consumer: call next() sequentially (for await does).
+ * iterator.return() (or breaking for-await) unsubscribes; a pending
+ * next() then resolves {done:true} within one poll interval.
+ * At-least-once: resume with the subscription's `since` argument
+ * set to the last seq processed; duplicates are possible when
+ * resuming from an older seq.
+ */
+function subscribeGraphQL({
+  rest, schema = null, relations = null, query = null, variables = {},
+  operationName = null, persistedQueryId = null, persistedQueries = null,
+  pollIntervalMs = 250,
+} = {}) {
+  let closed = false;
+  let started = null; // Promise<{error}|{schema,operation,fragments,coerced,table,cursor}>
+  let buffer = [];
+  let failure = null;
+
+  async function start() {
+    const resolved = resolvePersisted({ query, persistedQueryId, persistedQueries });
+    if (resolved.error) return { error: resolved.error };
+    if (!resolved.query) return { error: gqlError('subscription requires a query or persistedQueryId', null, 'BAD_REQUEST') };
+    const parsed = parseOperation(resolved.query, operationName);
+    if (parsed.error) return { error: parsed.error };
+    const { operation, fragments } = parsed;
+    if (operation.operation !== 'subscription') {
+      return { error: gqlError('subscribeGraphQL requires a subscription operation (use executeGraphQL for queries/mutations)', null, 'BAD_REQUEST') };
+    }
+    const effectiveSchema = schema
+      || buildGraphQLSchema(await rest.database(), { relations: relations || [] });
+    const { coerced, errors: variableErrors } = coerceVariables(effectiveSchema, operation, variables);
+    if (variableErrors.length) return { errors: variableErrors };
+    const validationErrors = [];
+    validateSelectionSet(
+      effectiveSchema, effectiveSchema.subscriptionType,
+      operation.selectionSet, fragments, validationErrors, new Set(),
+    );
+    if (validationErrors.length) return { errors: validationErrors };
+    const grouped = collectFields(
+      effectiveSchema, effectiveSchema.subscriptionType,
+      operation.selectionSet, fragments, coerced, new Set(), [],
+    );
+    if (grouped.size !== 1) {
+      return { error: gqlError('a subscription must have exactly one root field', null, 'GRAPHQL_VALIDATION_FAILED') };
+    }
+    const [[, fieldNodes]] = [...grouped];
+    const node = fieldNodes[0].node;
+    const table = valueFromAST(node.args.table, coerced);
+    const sinceRaw = node.args.since !== undefined
+      ? valueFromAST(node.args.since, coerced) : null;
+    let cursor;
+    if (sinceRaw !== null && sinceRaw !== undefined) {
+      cursor = Number(sinceRaw);
+      if (!Number.isSafeInteger(cursor) || cursor < 0) {
+        return { error: gqlError(`since must be a non-negative integer seq, got ${JSON.stringify(sinceRaw)}`, null, 'BAD_USER_INPUT') };
+      }
+    } else {
+      const page = await rest.changesSince(0, { table, limit: 1 });
+      cursor = page.latest_seq ?? page.next_since ?? 0;
+    }
+    return {
+      schema: effectiveSchema, operation, fragments, coerced, table, cursor,
+    };
+  }
+
+  async function next() {
+    if (closed) return { done: true, value: undefined };
+    if (!started) started = start();
+    let state;
+    try {
+      state = await started;
+    } catch (err) {
+      closed = true;
+      return { done: false, value: { errors: [gqlError(err.message || String(err), null, err.code !== undefined ? `VAZI_${err.code}` : 'SUBSCRIPTION_ERROR')] } };
+    }
+    if (state.error || state.errors) {
+      closed = true;
+      return { done: false, value: { errors: state.errors || [state.error] } };
+    }
+    for (;;) {
+      if (closed) return { done: true, value: undefined };
+      if (failure) {
+        const err = failure;
+        failure = null;
+        closed = true;
+        return { done: false, value: { errors: [gqlError(err.message || String(err), null, err.code !== undefined ? `VAZI_${err.code}` : 'SUBSCRIPTION_ERROR')] } };
+      }
+      if (buffer.length) {
+        const event = buffer.shift();
+        const errors = [];
+        const ctx = {
+          rest, schema: state.schema, fragments: state.fragments, variables: state.coerced,
+        };
+        const data = await executeSelectionSet(
+          state.schema, state.schema.subscriptionType,
+          {
+            tableChanged: {
+              seq: String(event.seq),
+              operation: event.op,
+              table: event.table,
+              row: event.row ?? null,
+              pk: event.pk ?? null,
+              revision: event.revision ?? null,
+              commitSeq: event.commit_seq !== undefined ? String(event.commit_seq) : null,
+              lsn: event.lsn !== undefined ? String(event.lsn) : null,
+            },
+          },
+          state.operation.selectionSet, ctx, [], errors,
+        );
+        return { done: false, value: errors.length ? { data, errors } : { data } };
+      }
+      try {
+        const page = await rest.changesSince(state.cursor, { table: state.table, limit: 256 });
+        for (const event of page.events || []) {
+          state.cursor = Math.max(state.cursor, event.seq);
+          buffer.push(event);
+        }
+        if (page.next_since !== undefined) {
+          state.cursor = Math.max(state.cursor, page.next_since);
+        }
+        if (buffer.length) continue;
+      } catch (err) {
+        failure = err;
+        continue;
+      }
+      // Interruptible sleep so return() settles promptly.
+      const deadline = Date.now() + pollIntervalMs;
+      while (!closed && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, Math.min(10, deadline - Date.now())));
+      }
+    }
+  }
+
+  return {
+    [Symbol.asyncIterator]() { return this; },
+    next,
+    async return() {
+      closed = true;
+      return { done: true, value: undefined };
+    },
+    async throw(err) {
+      closed = true;
+      throw err;
+    },
+  };
+}
+
+/**
+ * Execute a GraphQL document against VAZI.
+ * Provide either `schema` (from buildGraphQLSchema) or let it be
+ * generated from `rest.database()`. Returns {data, errors?}.
+ */
+async function executeGraphQL({
+  rest, schema = null, relations = null, query = null, variables = {},
+  operationName = null, persistedQueryId = null, persistedQueries = null,
+}) {
+  const resolved = resolvePersisted({ query, persistedQueryId, persistedQueries });
+  if (resolved.error) return { errors: [resolved.error] };
+  if (!resolved.query) {
+    return { errors: [gqlError('request must include a GraphQL "query" string or a persistedQueryId', null, 'BAD_REQUEST')] };
+  }
+  const parsed = parseOperation(resolved.query, operationName);
+  if (parsed.error) return { errors: [parsed.error] };
+  const { operation, fragments } = parsed;
+  if (operation.operation === 'subscription') {
+    return { errors: [gqlError('subscriptions need a streaming transport: use subscribeGraphQL() (async iterator) or the graphql-transport-ws WebSocket on the GraphQL path', null, 'NOT_SUPPORTED')] };
+  }
+
+  const effectiveSchema = schema || buildGraphQLSchema(await rest.database(), { relations: relations || [] });
+
+  const { coerced: coercedVariables, errors: variableErrors } = coerceVariables(
+    effectiveSchema, operation, variables,
+  );
   if (variableErrors.length) return { errors: variableErrors };
 
   const rootType = operation.operation === 'mutation'
@@ -1278,6 +1818,7 @@ async function executeGraphQL({ rest, schema = null, query, variables = {}, oper
   const ctx = { rest, schema: effectiveSchema, fragments, variables: coercedVariables };
   const data = await executeSelectionSet(
     effectiveSchema, rootType, {}, operation.selectionSet, ctx, [], errors,
+    operation.operation === 'mutation',
   );
   return errors.length ? { data, errors } : { data };
 }
@@ -1286,7 +1827,8 @@ async function executeGraphQL({ rest, schema = null, query, variables = {}, oper
 // HTTP handler / server
 // ---------------------------------------------------------------------------
 function restForRequest(baseRest, req) {
-  const header = req.headers && req.headers.authorization;
+  const header = typeof req === 'string'
+    ? req : (req.headers && req.headers.authorization);
   if (!header) return baseRest;
   const options = {
     host: baseRest.host, port: baseRest.port,
@@ -1313,13 +1855,19 @@ function restForRequest(baseRest, req) {
  * restart. handler.refresh() forces regeneration; handler.schema()
  * returns the current generated schema (or null before first load).
  */
-function createGraphQLHandler({ rest, refreshMs = 5000 } = {}) {
+function createGraphQLHandler({
+  rest, refreshMs = 5000, relations = [], persistedQueries = null,
+  subscriptionPollMs = 250,
+} = {}) {
   if (!rest) throw new Error('createGraphQLHandler requires {rest} (a RestClient)');
+  const registry = persistedQueries instanceof PersistedQueryRegistry
+    ? persistedQueries
+    : (persistedQueries ? new PersistedQueryRegistry(persistedQueries) : new PersistedQueryRegistry());
   let cachedSchema = null;
   let cachedAt = 0;
   async function currentSchema(force = false) {
     if (force || !cachedSchema || Date.now() - cachedAt > refreshMs) {
-      cachedSchema = buildGraphQLSchema(await rest.database());
+      cachedSchema = buildGraphQLSchema(await rest.database(), { relations });
       cachedAt = Date.now();
     }
     return cachedSchema;
@@ -1334,12 +1882,20 @@ function createGraphQLHandler({ rest, refreshMs = 5000 } = {}) {
       let query;
       let variables = {};
       let operationName = null;
+      let persistedQueryId = null;
       if (req.method === 'GET') {
         const url = new URL(req.url, 'http://localhost');
         query = url.searchParams.get('query');
         operationName = url.searchParams.get('operationName');
+        persistedQueryId = url.searchParams.get('persistedQueryId');
         const rawVariables = url.searchParams.get('variables');
         if (rawVariables) variables = JSON.parse(rawVariables);
+        const rawExtensions = url.searchParams.get('extensions');
+        if (rawExtensions && !persistedQueryId) {
+          const extensions = JSON.parse(rawExtensions);
+          persistedQueryId = extensions.persistedQuery
+            && extensions.persistedQuery.sha256Hash;
+        }
       } else if (req.method === 'POST') {
         const chunks = [];
         for await (const chunk of req) chunks.push(chunk);
@@ -1352,18 +1908,23 @@ function createGraphQLHandler({ rest, refreshMs = 5000 } = {}) {
           query = body.query;
           variables = body.variables || {};
           operationName = body.operationName || null;
+          persistedQueryId = body.persistedQueryId
+            || (body.extensions && body.extensions.persistedQuery
+              && body.extensions.persistedQuery.sha256Hash)
+            || null;
         }
       } else {
         send(405, { errors: [gqlError(`method ${req.method} not allowed`, null, 'METHOD_NOT_ALLOWED')] });
         return;
       }
-      if (!query || typeof query !== 'string') {
-        send(400, { errors: [gqlError('request must include a GraphQL "query" string', null, 'BAD_REQUEST')] });
+      if ((!query || typeof query !== 'string') && !persistedQueryId) {
+        send(400, { errors: [gqlError('request must include a GraphQL "query" string or a persistedQueryId', null, 'BAD_REQUEST')] });
         return;
       }
       const schema = await currentSchema();
       const result = await executeGraphQL({
         rest: restForRequest(rest, req), schema, query, variables, operationName,
+        persistedQueryId, persistedQueries: registry,
       });
       const isRequestError = result.errors && !result.data;
       send(isRequestError ? 400 : 200, result);
@@ -1376,7 +1937,239 @@ function createGraphQLHandler({ rest, refreshMs = 5000 } = {}) {
   }
   handler.refresh = () => currentSchema(true);
   handler.schema = () => cachedSchema;
+  handler.persistedQueries = registry;
+  handler.handleUpgrade = (req, socket, head) => handleGraphQLUpgrade({
+    rest, currentSchema, registry, subscriptionPollMs, req, socket, head,
+  });
   return handler;
+}
+
+
+// ---------------------------------------------------------------------------
+// WebSocket transport (graphql-transport-ws subset, zero dependencies)
+// ---------------------------------------------------------------------------
+// Protocol: client sends {type:'connection_init', payload?:
+// {authorization:'Bearer ...'}}, server replies connection_ack.
+// {type:'subscribe', id, payload:{query|persistedQueryId, variables,
+// operationName, extensions}} streams {type:'next', id, payload}
+// results, then {type:'complete', id}; validation/persisted errors
+// arrive as {type:'error', id, payload:[errors]}. Client
+// {type:'complete', id} unsubscribes; {type:'ping'} -> {type:'pong'}.
+// Only subscription operations stream; queries/mutations over WS
+// get one next + complete. Authorization may also ride the upgrade
+// request header (forwarded to VAZI per caller, like HTTP).
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+function wsAcceptKey(key) {
+  return crypto.createHash('sha1').update(key + WS_GUID).digest('base64');
+}
+
+function wsEncodeFrame(opcode, payload) {
+  const data = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload), 'utf8');
+  let header;
+  if (data.length < 126) {
+    header = Buffer.from([0x80 | opcode, data.length]);
+  } else if (data.length < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x80 | opcode;
+    header[1] = 126;
+    header.writeUInt16BE(data.length, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x80 | opcode;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(data.length), 2);
+  }
+  return Buffer.concat([header, data]);
+}
+
+/** Incremental RFC6455 frame parser (client frames are masked). */
+function wsFrameParser(onFrame) {
+  let buffer = Buffer.alloc(0);
+  let fragments = [];
+  return (chunk) => {
+    buffer = Buffer.concat([buffer, chunk]);
+    for (;;) {
+      if (buffer.length < 2) return;
+      const fin = (buffer[0] & 0x80) !== 0;
+      const opcode = buffer[0] & 0x0f;
+      const masked = (buffer[1] & 0x80) !== 0;
+      let length = buffer[1] & 0x7f;
+      let offset = 2;
+      if (length === 126) {
+        if (buffer.length < offset + 2) return;
+        length = buffer.readUInt16BE(offset);
+        offset += 2;
+      } else if (length === 127) {
+        if (buffer.length < offset + 8) return;
+        length = Number(buffer.readBigUInt64BE(offset));
+        offset += 8;
+      }
+      let mask = null;
+      if (masked) {
+        if (buffer.length < offset + 4) return;
+        mask = buffer.subarray(offset, offset + 4);
+        offset += 4;
+      }
+      if (buffer.length < offset + length) return;
+      let payload = buffer.subarray(offset, offset + length);
+      if (mask) {
+        payload = Buffer.from(payload.map((byte, i) => byte ^ mask[i % 4]));
+      }
+      buffer = buffer.subarray(offset + length);
+      if (opcode === 0x0) { // continuation
+        fragments.push(payload);
+        if (fin) {
+          onFrame(0x1, Buffer.concat(fragments));
+          fragments = [];
+        }
+      } else if ((opcode === 0x1 || opcode === 0x2) && !fin) {
+        fragments = [payload];
+      } else {
+        onFrame(opcode, payload);
+      }
+    }
+  };
+}
+
+function handleGraphQLUpgrade({
+  rest, currentSchema, registry, subscriptionPollMs, req, socket, head,
+}) {
+  const key = req.headers['sec-websocket-key'];
+  if (!key) { socket.destroy(); return; }
+  const offered = String(req.headers['sec-websocket-protocol'] || '')
+    .split(',').map((p) => p.trim());
+  const lines = [
+    'HTTP/1.1 101 Switching Protocols',
+    'Upgrade: websocket',
+    'Connection: Upgrade',
+    `Sec-WebSocket-Accept: ${wsAcceptKey(key)}`,
+  ];
+  if (offered.includes('graphql-transport-ws')) {
+    lines.push('Sec-WebSocket-Protocol: graphql-transport-ws');
+  }
+  socket.write(`${lines.join('\r\n')}\r\n\r\n`);
+
+  let initialized = false;
+  let callerRest = restForRequest(rest, req);
+  const subscriptions = new Map(); // id -> iterator
+  const send = (message) => {
+    if (!socket.destroyed) socket.write(wsEncodeFrame(0x1, JSON.stringify(message)));
+  };
+  const closeSocket = (code, reason) => {
+    if (socket.destroyed) return;
+    const payload = Buffer.alloc(2 + Buffer.byteLength(reason || ''));
+    payload.writeUInt16BE(code, 0);
+    payload.write(reason || '', 2);
+    socket.write(wsEncodeFrame(0x8, payload));
+    socket.end();
+  };
+  const cleanup = () => {
+    for (const iterator of subscriptions.values()) iterator.return();
+    subscriptions.clear();
+  };
+  socket.on('close', cleanup);
+  socket.on('error', cleanup);
+
+  async function startSubscription(id, payload) {
+    const persistedQueryId = payload.persistedQueryId
+      || (payload.extensions && payload.extensions.persistedQuery
+        && payload.extensions.persistedQuery.sha256Hash)
+      || null;
+    const isSubscription = (() => {
+      const resolved = resolvePersisted({
+        query: payload.query, persistedQueryId, persistedQueries: registry,
+      });
+      if (resolved.error || !resolved.query) return true; // error surfaces via iterator
+      const parsed = parseOperation(resolved.query, payload.operationName || null);
+      return !parsed.operation || parsed.operation.operation === 'subscription';
+    })();
+    if (!isSubscription) {
+      const result = await executeGraphQL({
+        rest: callerRest, schema: await currentSchema(),
+        query: payload.query, variables: payload.variables || {},
+        operationName: payload.operationName || null,
+        persistedQueryId, persistedQueries: registry,
+      });
+      if (result.errors && !result.data) send({ type: 'error', id, payload: result.errors });
+      else {
+        send({ type: 'next', id, payload: result });
+        send({ type: 'complete', id });
+      }
+      return;
+    }
+    const iterator = subscribeGraphQL({
+      rest: callerRest, schema: await currentSchema(),
+      query: payload.query || null, variables: payload.variables || {},
+      operationName: payload.operationName || null,
+      persistedQueryId, persistedQueries: registry,
+      pollIntervalMs: subscriptionPollMs,
+    });
+    subscriptions.set(id, iterator);
+    try {
+      for await (const result of iterator) {
+        if (!subscriptions.has(id)) return; // client completed
+        if (result.errors && !result.data) {
+          send({ type: 'error', id, payload: result.errors });
+          return;
+        }
+        send({ type: 'next', id, payload: result });
+      }
+      if (subscriptions.has(id)) send({ type: 'complete', id });
+    } catch (err) {
+      if (subscriptions.has(id)) {
+        send({ type: 'error', id, payload: [gqlError(err.message || String(err), null, 'SUBSCRIPTION_ERROR')] });
+      }
+    } finally {
+      subscriptions.delete(id);
+    }
+  }
+
+  const parse = wsFrameParser((opcode, payload) => {
+    if (opcode === 0x8) { cleanup(); closeSocket(1000, ''); return; }
+    if (opcode === 0x9) { socket.write(wsEncodeFrame(0xA, payload)); return; }
+    if (opcode !== 0x1) return;
+    let message;
+    try { message = JSON.parse(payload.toString('utf8')); } catch {
+      closeSocket(4400, 'invalid JSON message');
+      return;
+    }
+    switch (message.type) {
+      case 'connection_init': {
+        const auth = message.payload
+          && (message.payload.authorization
+            || (message.payload.authToken && `Bearer ${message.payload.authToken}`));
+        if (auth) callerRest = restForRequest(rest, auth);
+        initialized = true;
+        send({ type: 'connection_ack' });
+        break;
+      }
+      case 'ping':
+        send({ type: 'pong', ...(message.payload !== undefined ? { payload: message.payload } : {}) });
+        break;
+      case 'subscribe': {
+        if (!initialized) { closeSocket(4401, 'connection_init required'); return; }
+        if (!message.id || subscriptions.has(message.id)) {
+          closeSocket(4409, 'subscriber id missing or already in use');
+          return;
+        }
+        startSubscription(message.id, message.payload || {});
+        break;
+      }
+      case 'complete': {
+        const iterator = subscriptions.get(message.id);
+        if (iterator) {
+          subscriptions.delete(message.id);
+          iterator.return();
+        }
+        break;
+      }
+      default:
+        closeSocket(4400, `unknown message type ${JSON.stringify(message.type)}`);
+    }
+  });
+  socket.on('data', parse);
+  if (head && head.length) parse(head);
 }
 
 function createGraphQLServer(options = {}) {
@@ -1394,6 +2187,11 @@ function createGraphQLServer(options = {}) {
       res.end(JSON.stringify({ errors: [gqlError('not found', null, 'NOT_FOUND')] }));
     }
   });
+  server.on('upgrade', (req, socket, head) => {
+    const url = new URL(req.url, 'http://localhost');
+    if (url.pathname === pathName) handler.handleUpgrade(req, socket, head);
+    else socket.destroy();
+  });
   server.graphqlHandler = handler;
   return server;
 }
@@ -1403,6 +2201,9 @@ module.exports = {
   printSchema,
   parseGraphQL,
   executeGraphQL,
+  subscribeGraphQL,
+  PersistedQueryRegistry,
+  hashPersistedQuery,
   createGraphQLHandler,
   createGraphQLServer,
   GraphQLSyntaxError,

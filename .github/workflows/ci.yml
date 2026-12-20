@@ -41,8 +41,8 @@ jobs:
     name: Manifest versions agree
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: python3 scripts/check-versions.py
@@ -51,7 +51,7 @@ jobs:
     name: Rust (fmt, clippy, test)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -69,10 +69,10 @@ jobs:
     name: TypeScript SDK
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 24
       - name: Build server + CLI (tests spawn them)
@@ -87,10 +87,10 @@ jobs:
     name: Python SDK
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Build server + CLI (tests spawn them)
@@ -107,10 +107,10 @@ jobs:
     name: TypeScript integrations (Express/Fastify/Drizzle/GraphQL/Prisma)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 24
           cache: npm
@@ -128,10 +128,10 @@ jobs:
     name: Python integrations (DB-API/SQLAlchemy/Flask/FastAPI/Django)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Build server + CLI (tests spawn them)
@@ -150,10 +150,10 @@ jobs:
     name: Go SDK (first compile in CI)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version: "1.23"
           cache-dependency-path: sdk/go/go.mod
@@ -168,10 +168,10 @@ jobs:
     name: Java SDK (first compile in CI)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -184,16 +184,16 @@ jobs:
     name: Kotlin SDK (first compile in CI)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
       # No Gradle wrapper is checked in, so pin Gradle here. 8.7 is
       # the newest Gradle the Kotlin 1.9.24 plugin supports.
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: "8.7"
       - uses: ./.github/actions/start-vazi
@@ -204,7 +204,7 @@ jobs:
     name: PHP SDK (first compile in CI)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: shivammathur/setup-php@v2
@@ -222,10 +222,10 @@ jobs:
     name: .NET SDK (first compile in CI)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: "8.0.x"
       - uses: ./.github/actions/start-vazi
@@ -238,12 +238,14 @@ jobs:
     name: Swift SDK (first compile in CI)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: swift-actions/setup-swift@v2
-        with:
-          swift-version: "5.10"
+      # swift-actions/setup-swift failed on the first real run
+      # ("Unexpected error, unable to continue"). Swift is
+      # preinstalled on GitHub's ubuntu runners, so use that.
+      - name: Swift version (preinstalled on the runner)
+        run: swift --version
       - uses: ./.github/actions/start-vazi
       - name: swift test (incl. live conformance)
         run: swift test --package-path sdk/swift
@@ -252,7 +254,7 @@ jobs:
     name: Dart SDK (first compile in CI)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: dart-lang/setup-dart@v1
@@ -270,10 +272,10 @@ jobs:
     name: JDBC driver (first compile in CI)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -286,7 +288,7 @@ jobs:
     name: ODBC driver compile check (EXPERIMENTAL skeleton)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install unixODBC headers
         run: |
           sudo apt-get update
@@ -306,7 +308,7 @@ jobs:
     name: Docker image build + smoke test (first build in CI)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Build image
         run: docker build -t vazi-db:ci .
       - name: Run container
