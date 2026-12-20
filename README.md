@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/vazi-logo.png" alt="VAZI-DB — فازي" width="320">
+
 # Vazi DB
 
 ### The database whose schema can evolve while old and new clients keep running — on the same data, at the same time.
