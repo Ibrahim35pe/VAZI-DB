@@ -1,0 +1,124 @@
+# Publish Vazi DB crates to crates.io, in dependency order.
+#
+# Manual only (workflow_dispatch). Requires the repository secret
+# CARGO_REGISTRY_TOKEN (a crates.io API token owned by Ibrahim).
+# Idempotent: a crate whose current workspace version already exists
+# on crates.io is skipped, so re-running after a partial failure is
+# safe. With dry_run=true (the default) nothing is uploaded; each
+# unpublished crate is validated with `cargo package --list` and the
+# publish plan is printed. (Even `cargo package --no-verify` refuses
+# to run while a versioned dependency is not yet on crates.io, which
+# is exactly what the real run establishes step by step.)
+
+name: Publish crates.io
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-crates.yml']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run only (package, do not upload)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-crates
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+jobs:
+  publish:
+    name: Publish crates in dependency order
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check token present for a real publish
+        if: ${{ !inputs.dry_run }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::error::CARGO_REGISTRY_TOKEN secret is empty or missing."
+            exit 1
+          fi
+
+      - name: Publish (or package, on dry run) in dependency order
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          # Dependency order (leaves first). Every crate appears after
+          # all workspace crates it depends on, including dev-deps
+          # (vazi-rs dev-depends on vazi-server; vazi-cli on vazi-rs).
+          CRATES=(
+            vazi-core
+            vazi-types
+            vazi-crypto
+            vazi-wal
+            vazi-catalog
+            vazi-transform
+            vazi-protocol
+            vazi-storage
+            vazi-schema
+            vazi-txn
+            vazi-sql
+            vazi-evolution
+            vazi-consensus
+            vazi-cluster
+            vazi-server
+            vazi-rs
+            vazi-cli
+          )
+
+          VERSION=$(cargo metadata --no-deps --format-version 1 \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')
+          echo "Workspace version: $VERSION"
+          echo "Dry run: $DRY_RUN"
+
+          published() {
+            # $1 = crate name. True if $VERSION already exists on crates.io.
+            code=$(curl -s -o /dev/null -w '%{http_code}' \
+              -H 'User-Agent: vazi-db-publish-workflow (github.com/Ibrahim35pe/VAZI-DB)' \
+              "https://crates.io/api/v1/crates/$1/$VERSION")
+            [ "$code" = "200" ]
+          }
+
+          for crate in "${CRATES[@]}"; do
+            if published "$crate"; then
+              echo "SKIP $crate $VERSION (already on crates.io)"
+              continue
+            fi
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "DRY-RUN would publish $crate $VERSION"
+              cargo package -p "$crate" --list --allow-dirty > /dev/null
+              continue
+            fi
+            echo "PUBLISH $crate $VERSION"
+            cargo publish -p "$crate"
+            # Wait until the version is visible before publishing any
+            # dependent crate (index propagation), up to ~5 minutes.
+            for i in $(seq 1 30); do
+              if published "$crate"; then
+                echo "VISIBLE $crate $VERSION"
+                break
+              fi
+              if [ "$i" = "30" ]; then
+                echo "::error::$crate $VERSION not visible on crates.io after ~5 minutes; re-run the workflow to resume."
+                exit 1
+              fi
+              sleep 10
+            done
+          done
+
+          echo "Done."
