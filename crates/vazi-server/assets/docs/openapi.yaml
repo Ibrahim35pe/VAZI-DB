@@ -1,0 +1,636 @@
+openapi: 3.0.3
+info:
+  title: Vazi DB HTTP API
+  version: 0.1.0
+  description: |
+    Vazi DB Phase 9 HTTP REST + WebSocket API. Own HTTP/1.1
+    implementation, plain HTTP only (TLS planned — loopback/trusted
+    networks). Auth: `Authorization: Bearer <api-token>` or
+    `Authorization: Basic base64(user:password)`; WebSocket also
+    accepts `?token=`. Errors are JSON `{error:{code,message,status}}`
+    with stable VAZI numeric codes. Rate limiting is per identity
+    (token/user) and per IP, fixed 60s window (429 + Retry-After).
+    Values: plain JSON for null/bool/int/float/text; semantic types
+    use `{"$type":"decimal|money|uuid|date|time|timestamp|binary|json|email|phone|percentage|geo", ...}`
+    wrappers in both directions (see docs/HTTP_API.md).
+    Change-feed delivery is at-least-once with resume token = seq.
+servers:
+  - url: http://127.0.0.1:7655
+security:
+  - bearerAuth: []
+  - basicAuth: []
+paths:
+  /:
+    get:
+      summary: API index (public)
+      security: []
+      responses: { '200': { description: Server info } }
+  /v1/health:
+    get:
+      summary: Health check (public)
+      security: []
+      responses: { '200': { description: Status, database, active revision, uptime, change_seq } }
+  /v1/metrics:
+    get:
+      summary: Real counters (admin only)
+      responses:
+        '200': { description: queries/errors/connections/http/ws/pg counters, WAL bytes/LSN, commit/change seq, uptime }
+        '401': { description: Authentication required }
+        '403': { description: Admin role required }
+  /v1/openapi.yaml:
+    get:
+      summary: This OpenAPI document (public)
+      security: []
+      responses: { '200': { description: OpenAPI YAML } }
+  /v1/query:
+    post:
+      summary: Run SQL with parameters and optional schema-revision pin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sql]
+              properties:
+                sql: { type: string, example: "SELECT * FROM items WHERE id = ?" }
+                params: { type: array, items: {}, example: [1] }
+                revision: { type: integer, nullable: true, description: Schema revision pin; null = active head }
+                allow_retired: { type: boolean, default: false }
+      responses:
+        '200': { description: "{columns, rows, rows_affected, message, revision}" }
+        '400': { description: SQL/validation error with VAZI code }
+        '401': { description: Authentication required }
+        '403': { description: Role may not run this statement }
+        '413': { description: Request body too large }
+        '429': { description: Rate limited }
+  /v1/transactions:
+    post:
+      summary: Begin a REST transaction (server-side session, TTL-bound)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                revision: { type: integer, nullable: true }
+                allow_retired: { type: boolean, default: false }
+                isolation: { type: string, enum: [default, read_committed, repeatable_read, serializable] }
+      responses:
+        '201': { description: "{id, state, revision, isolation, expires_in_secs}" }
+  /v1/transactions/{id}:
+    get:
+      summary: Transaction status
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: "{id, state, revision}" }
+        '404': { description: Unknown/finished/expired transaction (code 1015) }
+    delete:
+      summary: Roll back and close the transaction
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: "{id, state: rolled_back, message}" }
+        '404': { description: Unknown/finished/expired transaction }
+  /v1/transactions/{id}/query:
+    post:
+      summary: Run SQL inside the transaction
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sql]
+              properties:
+                sql: { type: string }
+                params: { type: array, items: {} }
+      responses:
+        '200': { description: Query result (same shape as /v1/query) }
+        '404': { description: Unknown/finished/expired transaction }
+  /v1/transactions/{id}/commit:
+    post:
+      summary: Commit the transaction
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: "{id, state: committed|rolled_back, message}" }
+        '404': { description: Unknown/finished/expired transaction }
+  /v1/transactions/{id}/rollback:
+    post:
+      summary: Roll back the transaction
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: "{id, state: rolled_back, message}" }
+        '404': { description: Unknown/finished/expired transaction }
+  /v1/databases:
+    get:
+      summary: List databases served by this server (primary plus extra named databases)
+      responses: { '200': { description: "{databases:[{name,primary,active_revision,canonical_revision,tables,change_seq,grants}]}" } }
+    post:
+      summary: Create an extra named database in this server process (admin only; body {name})
+      responses:
+        '201': { description: Created database summary }
+        '400': { description: Invalid or duplicate database name }
+  /v1/databases/{db}:
+    get:
+      summary: Database detail with tables, columns, indexes (extra databases require admin or a database grant)
+      parameters: [{ name: db, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: Database detail }
+        '404': { description: No such database on this server }
+    delete:
+      summary: Drop an extra database and delete its directory (admin only; primary cannot be dropped)
+      parameters: [{ name: db, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: "{dropped:true,name}" }
+        '404': { description: No such database on this server }
+  /v1/schemas:
+    get:
+      summary: Schema revisions and branches
+      responses: { '200': { description: "{active_revision, revisions:[...], branches:[...]}" } }
+  /v1/schemas/{revision}:
+    get:
+      summary: One schema revision with table/field detail
+      parameters: [{ name: revision, in: path, required: true, schema: { type: integer } }]
+      responses:
+        '200': { description: Revision detail }
+        '404': { description: Revision not found (code 7001) }
+  /v1/migrations:
+    get:
+      summary: List migrations with state/progress/history
+      responses: { '200': { description: "{migrations:[...]}" } }
+    post:
+      summary: Create a migration from a manifest (admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [manifest]
+              properties:
+                manifest: { type: string, description: YAML-subset or JSON manifest text }
+      responses:
+        '201': { description: "{migration:{...}}" }
+        '403': { description: Admin role required }
+  /v1/migrations/{id}:
+    get:
+      summary: One migration
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: "{migration:{...}}" }
+        '404': { description: Migration not found }
+  /v1/migrations/validate:
+    post:
+      summary: Validate a migration (admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              properties: { id: { type: string } }
+      responses: { '200': { description: "{migration, validation:{ok,errors,warnings,operations}}" } }
+  /v1/migrations/stage:
+    post:
+      summary: Stage a validated migration (admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              properties:
+                id: { type: string }
+                backfill: { type: boolean, nullable: true }
+      responses: { '200': { description: "{migration:{...}}" } }
+  /v1/migrations/activate:
+    post:
+      summary: Activate a staged migration (admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              properties: { id: { type: string } }
+      responses: { '200': { description: "{migration:{...}}" } }
+  /v1/changes:
+    get:
+      summary: Poll the durable change log (resume token = seq)
+      parameters:
+        - { name: since, in: query, schema: { type: integer, default: 0 }, description: Return events with seq > since }
+        - { name: table, in: query, schema: { type: string }, description: Filter by table name }
+        - { name: limit, in: query, schema: { type: integer, default: 100, maximum: 1000 } }
+      responses:
+        '200': { description: "{events:[{seq,commit_seq,lsn,table,table_id,op,row_id,pk,revision,row}], next_since, latest_seq}" }
+  /v1/ws:
+    get:
+      summary: WebSocket upgrade (RFC 6455); subscribe to changes/migrations/server channels
+      description: |
+        Connect with `Upgrade: websocket`. Auth via Authorization
+        header or `?token=`. Client messages: subscribe
+        {channel: changes|migrations|server, table?, since?},
+        unsubscribe, ack {seq}, ping. Server messages: hello,
+        subscribed, change, migration, server, acked, pong, error.
+        At-least-once delivery with resume token = change seq.
+      parameters:
+        - { name: token, in: query, schema: { type: string }, description: API token (alternative to Authorization header) }
+      responses:
+        '101': { description: Switching Protocols }
+        '401': { description: Authentication required }
+  /v1/admin/tokens:
+    post:
+      summary: Create an API token (admin only; plaintext shown once)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                role: { type: string, enum: [admin, readwrite, readonly], default: readonly }
+                ttl_secs: { type: integer, nullable: true, description: Null = never expires }
+      responses:
+        '201': { description: "{id,name,role,created_at_micros,expires_at_micros,token}" }
+        '403': { description: Admin role required }
+    get:
+      summary: List API tokens (admin only; hashes never returned)
+      responses: { '200': { description: "{tokens:[...]}" } }
+  /v1/admin/tokens/{id}:
+    delete:
+      summary: Revoke an API token by id or name (admin only)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: "{revoked:true, token:{...}}" }
+        '404': { description: No such token }
+  /v1/admin/users:
+    get:
+      summary: List users (admin only)
+      responses: { '200': { description: "{users:[{username,role}]}" } }
+    post:
+      summary: Create/replace a user (admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string, minLength: 8 }
+                role: { type: string, enum: [admin, readwrite, readonly], default: readonly }
+      responses: { '201': { description: "{username, role}" } }
+  /v1/admin/users/{username}:
+    delete:
+      summary: Delete a user (admin only)
+      parameters: [{ name: username, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: "{deleted:true}" }
+        '404': { description: No such user }
+  /v1/admin/sessions:
+    get:
+      summary: Active session leases (admin only; Studio monitoring/connected apps)
+      responses: { '200': { description: "{sessions:[{id,database,revision,client_name,client_version,protocol_version,connected_at_micros,last_heartbeat_micros,expires_at_micros}]}" } }
+  /v1/admin/backup:
+    post:
+      summary: Hot backup while the server runs (admin only; writers pause during the file copy; no logical.sql export). Optional encrypt=true seals files with the server-side VAZI_BACKUP_PASSPHRASE.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [dest]
+              properties:
+                dest: { type: string, description: Absolute destination directory on the server }
+                encrypt: { type: boolean, default: false }
+      responses: { '201': { description: "{dest, base_lsn, encrypted, files}" } }
+  /v1/admin/audit:
+    get:
+      summary: Persisted audit log (admin only; ?limit=&category=auth|permission|schema|migration|backup|restore|admin)
+      responses: { '200': { description: "{events:[{ts_micros,category,actor,action,outcome,detail}]}" } }
+  /v1/migrations/plan:
+    post:
+      summary: Migration plan + rollback feasibility (admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              properties: { id: { type: string } }
+      responses: { '200': { description: "{migration_id,from_revision,to_revision,lines,validation_ok,rollback_feasible,rollback_note}" } }
+  /v1/migrations/drain:
+    post:
+      summary: SERVING to DRAINING, report remaining old-revision leases (admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              properties: { id: { type: string } }
+      responses: { '200': { description: "{migration, remaining_leases:[...]}" } }
+  /v1/migrations/retire:
+    post:
+      summary: Retire old revision (blocked by active leases) (admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              properties: { id: { type: string } }
+      responses: { '200': { description: "{migration}" } }
+  /v1/migrations/rollback:
+    post:
+      summary: Roll back with verified inverse only, else BLOCKED (admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              properties: { id: { type: string } }
+      responses: { '200': { description: "{migration}" } }
+  /v1/evolution/status:
+    get:
+      summary: Evolution Coordinator status - fabric/gate/twin/lock/operations (admin only)
+      responses: { '200': { description: Coordinator status JSON (EN/AR components) } }
+  /v1/evolution/clients:
+    get:
+      summary: List registered Fabric clients pinned to revisions (admin only)
+      responses: { '200': { description: "{clients}" } }
+    post:
+      summary: Register a Fabric client generation (admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, name, version, revision]
+              properties:
+                id: { type: string }
+                name: { type: string }
+                version: { type: string }
+                revision: { type: integer }
+                queries: { type: array, items: { type: string } }
+                contracts: { type: array, items: { type: string }, description: "table.column or table:*" }
+      responses: { '201': { description: "{id, revision}" } }
+  /v1/evolution/clients/{id}:
+    delete:
+      summary: Deregister a Fabric client (admin only)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: "{deregistered}" } }
+  /v1/evolution/graph:
+    get:
+      summary: Schema Dependency Graph edges (admin only)
+      responses: { '200': { description: "{edges}" } }
+  /v1/evolution/validate:
+    post:
+      summary: Compatibility Validator pre-activation check across registered consumers (admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [target_revision]
+              properties:
+                target_revision: { type: integer }
+                retiring: { type: array, items: { type: integer } }
+      responses: { '200': { description: Validation report JSON } }
+  /v1/evolution/gate/evaluate:
+    post:
+      summary: Verified Evolution Gate - prove change on CoW branch, evidence report (admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              properties:
+                id: { type: string, description: Evidence id }
+                description: { type: string }
+                manifest: { type: string, description: Migration manifest text (or sql) }
+                sql: { type: array, items: { type: string }, description: DDL statements (or manifest) }
+                workload: { type: array, items: {}, description: "SQL strings or {sql, revision, client_id}; empty = registered client queries" }
+                thresholds: { type: object }
+      responses: { '200': { description: Evidence report JSON (passed true/false, EN/AR summary) } }
+  /v1/evolution/gate/approve:
+    post:
+      summary: Approve a passing gate evidence (admin only, fail-closed)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [evidence_id]
+              properties: { evidence_id: { type: string }, approver: { type: string } }
+      responses: { '200': { description: "{approved}" } }
+  /v1/evolution/gate/apply:
+    post:
+      summary: Activate a gate-proven change - requires passing evidence + approval (admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              description: Same body shape as gate/evaluate; hash must match the proven evidence
+      responses: { '200': { description: "{activated, active_revision}" } }
+  /v1/evolution/twin:
+    post:
+      summary: Generate a Privacy-Preserving Data Twin (admin only, DP-style noise - not formal DP)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [dest]
+              properties:
+                dest: { type: string }
+                seed: { type: integer }
+                epsilon: { type: number }
+                scale: { type: number }
+      responses: { '201': { description: Twin report JSON (utility vs leakage, privacy budget) } }
+  /v1/blobs/uploads:
+    post:
+      summary: Begin a streaming blob upload session (readwrite/admin; bounded chunks, no whole-value buffering)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                content_type: { type: string }
+                chunk_size: { type: integer, description: "Bytes per chunk, 16 KiB..8 MiB (default 1 MiB)" }
+                size: { type: integer, description: Optional declared total size }
+      responses: { '201': { description: Upload session JSON (id, chunk_size, next_index, limits) } }
+  /v1/blobs/uploads/{id}:
+    get:
+      summary: Inspect a streaming blob upload session (owner/admin)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: Upload session JSON } }
+    delete:
+      summary: Abort a streaming blob upload session (owner/admin)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: Aborted session JSON } }
+  /v1/blobs/uploads/{id}/chunks/{index}:
+    put:
+      summary: Upload the next sequential blob chunk (raw bytes, CRC-32 header, idempotent retry of latest chunk)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: index, in: path, required: true, schema: { type: integer } }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses: { '200': { description: Updated upload session JSON } }
+  /v1/blobs/uploads/{id}/commit:
+    post:
+      summary: Commit a streaming blob upload after size and CRC-32 verification (owner/admin)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '201': { description: Committed blob metadata JSON } }
+  /v1/blobs:
+    get:
+      summary: List committed streaming blobs (metadata only)
+      responses: { '200': { description: Blob metadata list JSON } }
+  /v1/blobs/{id}:
+    get:
+      summary: Get committed blob metadata, or a bounded byte range with the Range header
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: Blob metadata JSON or range bytes }
+        '206': { description: Partial range bytes }
+        '416': { description: Range not satisfiable }
+    delete:
+      summary: Delete a committed blob (owner/admin)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: Deleted blob JSON } }
+  /v1/blobs/{id}/chunks/{index}:
+    get:
+      summary: Download one bounded blob chunk after per-chunk CRC-32 verification
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: index, in: path, required: true, schema: { type: integer } }
+      responses: { '200': { description: Raw chunk bytes } }
+  /v1/admin/replication/status:
+    get:
+      summary: Leader-follower replication status (admin only; role, epoch, per-database sequences, standby lag)
+      responses: { '200': { description: Replication status JSON (see docs/DISTRIBUTED_REPLICATION.md) } }
+  /v1/admin/replication/standbys:
+    get:
+      summary: List registered replication standbys (admin only; identities and permitted databases, never secrets)
+      responses: { '200': { description: "{standbys:[{id,mode,databases,cert_pinned,cert_fingerprint}]}" } }
+    post:
+      summary: Register a replication standby identity (admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, databases]
+              properties:
+                id: { type: string, description: Standby node id }
+                databases: { type: array, items: { type: string }, description: Databases this standby may replicate }
+                mode: { type: string, enum: [sync, async], default: async }
+                secret: { type: string, description: Standby credential (stored only as SHA-256; generated and returned once when omitted) }
+                cert_fingerprint: { type: string, description: Pinned mTLS client-certificate SHA-256 fingerprint (hex) }
+      responses: { '201': { description: "{standby, registered, secret?}" } }
+  /v1/admin/replication/standbys/{id}:
+    delete:
+      summary: Unregister a replication standby (admin only)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: "{unregistered, id}" } }
+  /v1/admin/replication/promote:
+    post:
+      summary: Manually promote this standby to primary at epoch+1, fencing the old primary (admin only)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                port: { type: integer, description: Replication listen port (0 = ephemeral; default configured replication_port) }
+      responses: { '200': { description: Replication status JSON plus fence_old_primary } }
+  /v1/admin/replication/rejoin:
+    post:
+      summary: Rejoin this node as standby of a primary (admin only; demotes/un-fences)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [primary]
+              properties:
+                primary: { type: string, description: "Primary replication address host:port" }
+                databases: { type: array, items: { type: string } }
+                resync: { type: boolean, default: false, description: Wipe and re-snapshot local databases }
+      responses: { '200': { description: Replication status JSON } }
+  /v1/admin/replication/pause:
+    post:
+      summary: Pause standby apply (admin only; acks stop, lag grows)
+      responses: { '200': { description: Replication status JSON } }
+  /v1/admin/replication/resume:
+    post:
+      summary: Resume standby apply (admin only)
+      responses: { '200': { description: Replication status JSON } }
+  /portal:
+    get:
+      summary: Developer Portal home (public, embedded static site, Phase 11)
+      security: []
+      responses: { '200': { description: HTML } }
+  /portal/{path}:
+    get:
+      summary: Developer Portal page/asset (public, embedded; unknown paths 404)
+      security: []
+      parameters: [{ name: path, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: HTML/CSS/JS }
+        '404': { description: No such page }
+  /studio:
+    get:
+      summary: VAZI Studio admin UI (public page; API calls need admin token, Phase 12)
+      security: []
+      responses: { '200': { description: HTML } }
+  /studio/{path}:
+    get:
+      summary: VAZI Studio page/asset (public, embedded; unknown paths 404)
+      security: []
+      parameters: [{ name: path, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: HTML/CSS/JS }
+        '404': { description: No such page }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: VAZI API token (vazi_...)
+    basicAuth:
+      type: http
+      scheme: basic
+      description: VAZI username/password

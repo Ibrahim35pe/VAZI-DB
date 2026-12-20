@@ -1,6 +1,9 @@
 //! Phase 11+12 static sites, embedded in the binary (zero-dep vanilla
 //! HTML/CSS/JS, no build step): the Developer Portal (`developer-portal/`)
 //! served under `/portal/` and VAZI Studio (`studio/`) under `/studio/`.
+//! The embedded copies live inside this crate (`assets/`) so the
+//! published crates.io package is self-contained; the repo-root
+//! `developer-portal/` and `studio/` trees remain the editable sites.
 //! Embedding means the sites always match the server version and there is
 //! no filesystem path to traverse — only the exact files below resolve.
 
@@ -20,7 +23,7 @@ macro_rules! portal {
         StaticFile {
             path: $path,
             content_type: $ty,
-            body: include_str!(concat!("../../../developer-portal/", $path)),
+            body: include_str!(concat!("../assets/developer-portal/", $path)),
         }
     };
 }
@@ -29,7 +32,7 @@ macro_rules! studio {
         StaticFile {
             path: $path,
             content_type: $ty,
-            body: include_str!(concat!("../../../studio/", $path)),
+            body: include_str!(concat!("../assets/studio/", $path)),
         }
     };
 }

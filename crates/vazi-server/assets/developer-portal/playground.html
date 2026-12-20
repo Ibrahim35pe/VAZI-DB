@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SQL Playground — Vazi DB Developer Portal</title><meta name="description" content="Vazi DB SQL Playground">
+<link rel="stylesheet" href="assets/portal.css"></head><body>
+<header class="top"><a class="brand" href="index.html">VAZI<span>DB</span></a>
+<nav><a href="index.html"><span data-en="Home" data-ar="الرئيسية">Home</span></a><a href="getting-started.html"><span data-en="Getting Started" data-ar="البدء">Getting Started</span></a><a href="installation.html"><span data-en="Installation" data-ar="التثبيت">Installation</span></a><a href="sql-reference.html"><span data-en="SQL Reference" data-ar="مرجع SQL">SQL Reference</span></a><a href="schema-evolution.html"><span data-en="Schema Evolution" data-ar="تطور المخطط">Schema Evolution</span></a><a href="sdk.html"><span data-en="SDKs" data-ar="حزم SDK">SDKs</span></a><a href="api-reference.html"><span data-en="API Reference" data-ar="مرجع API">API Reference</span></a><a href="compatibility.html"><span data-en="Compatibility" data-ar="التوافق">Compatibility</span></a><a href="downloads.html"><span data-en="Downloads" data-ar="التنزيلات">Downloads</span></a><a href="playground.html" class=active><span data-en="Playground" data-ar="ساحة التجربة">Playground</span></a><a href="api-explorer.html"><span data-en="API Explorer" data-ar="مستكشف API">API Explorer</span></a></nav>
+<div class="tools"><form class="searchbox" action="search.html" method="get"><input name="q" type="search" placeholder="Search / بحث" aria-label="Search"><button type="submit">⌕</button></form>
+<button id="langToggle" type="button">العربية</button><a class="studio-link" href="/studio/">Studio</a></div></header>
+<main><section class="hero"><h1><span data-en="SQL Playground" data-ar="ساحة تجربة SQL">SQL Playground</span></h1><p class="lead"><span data-en="Real SQL against a real vazi-server via REST. No simulation, no fake rows." data-ar="SQL حقيقي على خادم حقيقي عبر REST. بدون محاكاة.">Real SQL against a real vazi-server via REST. No simulation, no fake rows.</span></p></section><div id="serverDown" class="warn" hidden>
+<strong data-en="Server not reachable." data-ar="الخادم غير متاح.">Server not reachable.</strong>
+<span data-en="Start it, then reload:" data-ar="ابدأه ثم أعد التحميل:">Start it, then reload:</span>
+<pre><code>VAZI_ADMIN_PASSWORD='choose-a-password' \
+  cargo run -p vazi-cli -- server start --data-dir /tmp/vazi-demo
+# then open http://127.0.0.1:7655/portal/playground.html
+# and create a token:  vazi token create /tmp/vazi-demo playground admin</code></pre></div>
+<section class="panel" id="connPanel">
+<label><span data-en="Server base URL" data-ar="رابط الخادم">Server base URL</span>
+<input id="baseUrl" type="url" placeholder="http://127.0.0.1:7655"></label>
+<label><span data-en="API token (Bearer, admin for setup/demo)" data-ar="رمز API (مسؤول للإعداد والعرض)">API token (Bearer, admin for setup/demo)</span>
+<input id="token" type="password" autocomplete="off" placeholder="vazi_…"></label>
+<button id="checkBtn" type="button" data-en="Check connection" data-ar="فحص الاتصال">Check connection</button>
+<span id="connStatus" role="status"></span>
+<p class="note" data-en="Token is kept in sessionStorage only (this tab), never sent anywhere except the server above. Sandbox = dedicated playground_* tables in that server's database (one database per server process); setup/reset creates new schema revisions, like real DDL." data-ar="الرمز يُحفظ في جلسة التبويب فقط.">Token is kept in sessionStorage only (this tab). Sandbox = dedicated playground_* tables in that server's database.</p>
+</section>
+<section class="panel">
+<div class="row"><button id="setupBtn" type="button" data-en="① Setup sandbox + sample data" data-ar="① إعداد الساحة والبيانات">① Setup sandbox + sample data</button>
+<button id="demoBtn" type="button" data-en="② Run §27 migration demo" data-ar="② تشغيل عرض ترحيل §27">② Run §27 migration demo</button>
+<label><span data-en="Schema revision pin" data-ar="تثبيت مراجعة المخطط">Schema revision pin</span>
+<select id="revisionSel"><option value="">active head</option></select></label>
+<button id="refreshRevBtn" type="button" data-en="Refresh revisions" data-ar="تحديث المراجعات">Refresh revisions</button></div>
+<div id="demoLog" class="log" aria-live="polite"></div>
+</section>
+<section class="panel">
+<label for="sql"><span data-en="SQL" data-ar="SQL">SQL</span></label>
+<textarea id="sql" rows="6" spellcheck="false">SELECT id, name, balance FROM playground_users ORDER BY balance DESC</textarea>
+<div class="row"><button id="runBtn" type="button" data-en="Run SQL" data-ar="تشغيل SQL">Run SQL</button>
+<button id="explainBtn" type="button">EXPLAIN ANALYZE</button>
+<select id="examples"><option value="">Examples…</option>
+<option>SELECT * FROM playground_users</option>
+<option>SELECT city, COUNT(*) AS n FROM playground_users GROUP BY city</option>
+<option>INSERT INTO playground_users VALUES (4, 'Mona', 'Cairo', 75.25)</option>
+<option>UPDATE playground_users SET balance = balance + 10 WHERE id = 1</option>
+</select></div>
+<div id="result" aria-live="polite"></div>
+</section></main>
+<footer><span data-en="Vazi DB — independent Rust database. Plain HTTP only (TLS planned); use on loopback/trusted networks." data-ar="Vazi DB — قاعدة بيانات Rust مستقلة. HTTP فقط حاليًا (TLS مخطط); استخدمها على شبكات موثوقة.">Vazi DB — independent Rust database. Plain HTTP only (TLS planned); use on loopback/trusted networks.</span>
+<a href="/studio/">VAZI Studio</a> · <a href="/v1/openapi.yaml">OpenAPI</a></footer>
+<script src="assets/search-index.js"></script><script src="assets/portal.js"></script><script src="assets/playground.js"></script></body></html>

@@ -95,7 +95,7 @@ pub const ROUTES: &[(&str, &str)] = &[
 ];
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-const OPENAPI_YAML: &str = include_str!("../../../docs/openapi.yaml");
+const OPENAPI_YAML: &str = include_str!("../assets/docs/openapi.yaml");
 
 #[derive(Debug)]
 pub struct Request {
