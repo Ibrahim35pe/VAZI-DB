@@ -17,6 +17,7 @@
 //!   vazi-cli sessions list <db-dir>   (leases are per-process; see docs)
 
 mod evolution;
+mod evolution_self;
 mod phase10;
 mod phase13;
 mod phase_d;

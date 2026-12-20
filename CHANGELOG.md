@@ -2,6 +2,23 @@
 
 ## Unreleased (NOT PUBLISHED to any registry)
 
+Advanced Evolution wave 2 (2026-12-20): sharding crate (consistent
+hash, epochs/fencing, RF, online rebalance, replica promotion);
+first-class leader-follower replication (sync ack after standby
+confirm, async read replicas + lag, standby registry with identity +
+per-database permissions, TLS/mTLS, manual promotion + rejoin,
+replication audit); multi-database server isolation + grants; Rust
+SDK pool improvements; cost-based optimizer, vectorized execution,
+parallel hash joins, plan cache with schema invalidation; vector ANN
+(IVF, recall@10 0.970 measured), adaptive indexing, tiered storage,
+WAL compression + group commit; self-evolving impact analysis /
+migration planning / shadow migration / auto-rollback /
+recommendations; branching+verification and unified multi-model
+proofs; disk-full corruption fix (fault injection 37/37, 120s soak
+PASS); consensus timing hardening. Tests: 431 Rust passed, 0 failed,
+2 ignored; clippy clean. Still external: registry publishing,
+official trademark, multi-host deployment proof, fresh CI run.
+
 Advanced Engineering Evolution wave (2026-12-20): Raft consensus wired
 into `vazi-server` as an opt-in mode — VZP/HTTP/PG-wire writes route
 through Raft, follower forwarding, quorum-barrier reads, explicit

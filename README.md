@@ -354,6 +354,22 @@ The strongest features in 30 seconds — Compatibility Fabric, Verified Evolutio
   workload advisor recommends indexes, shard keys and hot/warm/cold
   tiers with EN/AR reasons; recommendations are advisory only and are
   never applied silently
+- **Wave 2 (2026-12-20)**: sharding with online rebalancing,
+  first-class leader–follower replication (sync ack only after standby
+  confirm, registered standbys with per-database permissions, TLS/mTLS,
+  manual promotion, replication audit), multi-database isolation,
+  cost-based optimizer + vectorized execution + parallel joins + plan
+  cache, vector ANN (IVF, measured recall), adaptive indexing, tiered
+  storage, WAL compression/group commit, automatic schema impact
+  analysis / migration planning / shadow migration / auto-rollback,
+  branching+verification, unified multi-model queries, disk-full
+  safety. Details + honest limits:
+  [docs/DISTRIBUTED_REPLICATION.md](docs/DISTRIBUTED_REPLICATION.md),
+  [docs/SHARDING_MULTI_DB_POOLING.md](docs/SHARDING_MULTI_DB_POOLING.md),
+  [docs/QUERY_ENGINE.md](docs/QUERY_ENGINE.md),
+  [docs/WAVE2_ANN_ADAPTIVE_TIERED_WAL.md](docs/WAVE2_ANN_ADAPTIVE_TIERED_WAL.md),
+  [docs/BRANCHING_VERIFICATION.md](docs/BRANCHING_VERIFICATION.md),
+  [docs/UNIFIED_MULTIMODEL.md](docs/UNIFIED_MULTIMODEL.md)
 - Release engineering: full CI for all 10 SDKs + JDBC/ODBC + Docker
   ([docs/CI.md](docs/CI.md); run #3 passed all 16 jobs), production
   Dockerfile/compose, publishing metadata +

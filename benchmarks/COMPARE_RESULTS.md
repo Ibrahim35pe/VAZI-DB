@@ -2,17 +2,17 @@
 
 Environment label: **shared build VM** (not a production benchmark rig). Numbers are from this run only.
 
-- date_utc: 2026-12-20T13:29:56.670658+00:00
+- date_utc: 2026-12-20T14:02:55.617237+00:00
 - host: Linux-7.0.0-58-generic-x86_64-with-glibc2.39
 - cpu: AMD EPYC 9D25 126-Core Processor
 - cores_visible: 4
 - mem_total: 8189768 kB
-- load_avg: (3.55810546875, 2.248046875, 1.90673828125)
+- load_avg: (7.50927734375, 5.0673828125, 3.73681640625)
 - python: 3.12.3
 - sqlite_version: 3.45.1
-- vazi_server_bin: /home/hatch/workspace/evora-db/target/release/vazi-server (11630768 bytes, mtime 2026-12-20T13:29:44.334051+00:00)
-- git_rev: 2e975a6
-- workdir: /home/hatch/workspace/evora-db/target/compare-bench
+- vazi_server_bin: /home/hatch/.cache/vazi-b-target/release/vazi-server (12230072 bytes, mtime 2026-12-20T14:02:34.894044+00:00)
+- git_rev: 7008bd6
+- workdir: /home/hatch/.cache/vazi-tmp/compare-bench
 - workdir_fs: btrfs
 - sqlite_pragmas: {'journal_mode': 'wal', 'synchronous': 2, 'page_size': 4096, 'cache_size': -2000, 'temp_store': 0}
 - dataset: 20000 items rows + 100 grps rows, index on grp; repeats=3 (engine order alternated), warmup before timing
@@ -30,19 +30,19 @@ Comparator availability on this VM (PATH probe):
 
 Dataset load (single load per engine, 1000-row INSERTs, index creation excluded):
 
-- sqlite: 0.42 s (47,665 rows/s); on-disk after all workloads: 5,316,112 bytes
-- vazi: 3.68 s (5,432 rows/s); on-disk after all workloads: 33,944,188 bytes
+- sqlite: 0.88 s (22,715 rows/s); on-disk after all workloads: 5,316,112 bytes
+- vazi: 7.00 s (2,858 rows/s); on-disk after all workloads: 28,610,400 bytes
 
 | workload | SQLite median (min–max) | Vazi median (min–max) | SQLite p50/p95 | Vazi p50/p95 |
 |---|---|---|---|---|
-| insert batch (rows/s, 1000-row INSERT/txn) | 79,123 (38,724–79,527) | 5,540 (3,913–5,747) | — | — |
-| index build CREATE INDEX grp (builds/s; see ms) | 24.7 ms/build | 57.5 ms/build | — | — |
-| point read by PK (ops/s) | 226,430 (224,329–242,677) | 14,314 (13,519–14,325) | 4 µs / 5 µs | 66 µs / 97 µs |
-| range scan 1000 rows (queries/s) | 1,940 (1,371–2,271) | 35 (34–35) | 457 µs / 890 µs | 22,689 µs / 60,282 µs |
-| aggregation GROUP BY grp COUNT/SUM (queries/s) | 203 (202–209) | 35 (35–36) | 4,840 µs / 5,227 µs | 19,095 µs / 55,206 µs |
-| join items-grps + GROUP BY (queries/s) | 144 (124–145) | 10 (10–10) | 6,884 µs / 10,971 µs | 96,769 µs / 118,561 µs |
-| point update autocommit+fsync (ops/s) | 58 (46–66) | 28 (23–37) | 17,411 µs / 32,328 µs | 23,695 µs / 75,687 µs |
-| txn commit 1-row BEGIN/INSERT/COMMIT (txn/s) | 56 (48–62) | 37 (31–40) | 14,539 µs / 33,356 µs | 21,527 µs / 58,359 µs |
+| insert batch (rows/s, 1000-row INSERT/txn) | 67,677 (16,903–68,526) | 4,606 (4,165–4,962) | — | — |
+| index build CREATE INDEX grp (builds/s; see ms) | 14.1 ms/build | 64.1 ms/build | — | — |
+| point read by PK (ops/s) | 223,412 (214,738–230,300) | 11,899 (11,005–12,319) | 4 µs / 5 µs | 72 µs / 141 µs |
+| range scan 1000 rows (queries/s) | 2,404 (2,156–2,426) | 159 (151–162) | 411 µs / 462 µs | 6,067 µs / 7,918 µs |
+| aggregation GROUP BY grp COUNT/SUM (queries/s) | 203 (164–206) | 46 (44–47) | 4,850 µs / 5,276 µs | 13,906 µs / 54,725 µs |
+| join items-grps + GROUP BY (queries/s) | 135 (129–140) | 27 (24–27) | 7,189 µs / 8,177 µs | 33,638 µs / 56,571 µs |
+| point update autocommit+fsync (ops/s) | 38 (33–39) | 21 (14–24) | 16,918 µs / 66,323 µs | 30,187 µs / 127,334 µs |
+| txn commit 1-row BEGIN/INSERT/COMMIT (txn/s) | 20 (18–41) | 13 (11–21) | 27,910 µs / 99,816 µs | 84,361 µs / 159,411 µs |
 
 Honest notes:
 - Shared VM, other agents may be running; load average above. Treat as order-of-magnitude, not a competitive claim.
@@ -50,3 +50,15 @@ Honest notes:
 - fsync cost is whatever this VM's btrfs volume provides; write/txn numbers will differ on disks with real fsync latency.
 - Both engines saw identical rows/SQL/key sequences; count/SUM/GROUP BY results were cross-checked equal.
 - Reproduce: `python3 benchmarks/compare_sqlite.py` (--rows/--repeats/--json to vary).
+
+Wave-2 query-engine note (2026-12-20): this run includes the
+cost-based optimizer, vectorized aggregate path, parallel hash
+join, plan-cache invalidation and scan/aggregate hot-path fixes
+(docs/QUERY_ENGINE.md), on a tree that also contains other
+in-progress wave-2 workstreams. Load average was 7.5 (vs 3.6 for
+the previous published run), so write/point numbers are not
+directly comparable; read workloads improved despite the load:
+range scan 35 -> 159 queries/s, aggregation 35 -> 46 queries/s,
+join+GROUP BY 10 -> 27 queries/s vs the previous run. Embedded
+before/after numbers: `cargo run --release -p vazi-sql --example
+query_bench`.

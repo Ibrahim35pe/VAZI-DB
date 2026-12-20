@@ -452,6 +452,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vazi-cluster"
+version = "0.1.0"
+dependencies = [
+ "vazi-core",
+ "vazi-sql",
+ "vazi-types",
+]
+
+[[package]]
 name = "vazi-consensus"
 version = "0.1.0"
 dependencies = [

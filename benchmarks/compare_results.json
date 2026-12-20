@@ -1,20 +1,20 @@
 {
   "meta": {
-    "date_utc": "2026-12-20T13:29:56.670658+00:00",
+    "date_utc": "2026-12-20T14:02:55.617237+00:00",
     "host": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
     "cpu": "AMD EPYC 9D25 126-Core Processor",
     "cores_visible": 4,
     "mem_total": "8189768 kB",
     "load_avg": [
-      3.55810546875,
-      2.248046875,
-      1.90673828125
+      7.50927734375,
+      5.0673828125,
+      3.73681640625
     ],
     "python": "3.12.3",
     "sqlite_version": "3.45.1",
-    "vazi_server_bin": "/home/hatch/workspace/evora-db/target/release/vazi-server (11630768 bytes, mtime 2026-12-20T13:29:44.334051+00:00)",
-    "git_rev": "2e975a6",
-    "workdir": "/home/hatch/workspace/evora-db/target/compare-bench",
+    "vazi_server_bin": "/home/hatch/.cache/vazi-b-target/release/vazi-server (12230072 bytes, mtime 2026-12-20T14:02:34.894044+00:00)",
+    "git_rev": "7008bd6",
+    "workdir": "/home/hatch/.cache/vazi-tmp/compare-bench",
     "workdir_fs": "btrfs",
     "comparators_on_path": {
       "PostgreSQL": null,
@@ -39,33 +39,33 @@
     "update_ops": 500,
     "txn_ops": 300,
     "insert_rows": 5000,
-    "workdir": "/home/hatch/workspace/evora-db/target/compare-bench",
+    "workdir": "/home/hatch/.cache/vazi-tmp/compare-bench",
     "json": "benchmarks/compare_results.json",
     "keep": false
   },
   "load_seconds": {
-    "sqlite": 0.4195944589996543,
-    "vazi": 3.681592152000121
+    "sqlite": 0.8804852080002092,
+    "vazi": 6.997397929999352
   },
   "disk_bytes_after": {
     "sqlite": 5316112,
-    "vazi": 33944188
+    "vazi": 28610400
   },
   "results": {
     "insert_batch": {
       "sqlite": {
-        "ops_per_s_median": 79123.4614322677,
-        "ops_per_s_min": 38724.13606247267,
-        "ops_per_s_max": 79527.04819082467,
+        "ops_per_s_median": 67677.30631951141,
+        "ops_per_s_min": 16902.960361484875,
+        "ops_per_s_max": 68525.60647741491,
         "repeats": 3,
         "p50_us": null,
         "p95_us": null,
         "latency_n": 0
       },
       "vazi": {
-        "ops_per_s_median": 5539.830365430628,
-        "ops_per_s_min": 3912.584382412974,
-        "ops_per_s_max": 5746.692495444307,
+        "ops_per_s_median": 4605.5968279324225,
+        "ops_per_s_min": 4164.596546366507,
+        "ops_per_s_max": 4961.874026780371,
         "repeats": 3,
         "p50_us": null,
         "p95_us": null,
@@ -74,18 +74,18 @@
     },
     "index_build": {
       "sqlite": {
-        "ops_per_s_median": 40.564609058412344,
-        "ops_per_s_min": 22.137441723661283,
-        "ops_per_s_max": 66.86636082337552,
+        "ops_per_s_median": 70.79938738954714,
+        "ops_per_s_min": 19.80335192327288,
+        "ops_per_s_max": 70.89354292358287,
         "repeats": 3,
         "p50_us": null,
         "p95_us": null,
         "latency_n": 0
       },
       "vazi": {
-        "ops_per_s_median": 17.397999400523133,
-        "ops_per_s_min": 13.034267624031228,
-        "ops_per_s_max": 19.400962683410956,
+        "ops_per_s_median": 15.612463192109688,
+        "ops_per_s_min": 15.433631172375502,
+        "ops_per_s_max": 16.047914450674597,
         "repeats": 3,
         "p50_us": null,
         "p95_us": null,
@@ -94,121 +94,121 @@
     },
     "point_read": {
       "sqlite": {
-        "ops_per_s_median": 226429.53457375208,
-        "ops_per_s_min": 224328.79423313023,
-        "ops_per_s_max": 242676.83223214315,
+        "ops_per_s_median": 223412.26489896566,
+        "ops_per_s_min": 214737.8217601253,
+        "ops_per_s_max": 230300.1801470542,
         "repeats": 3,
-        "p50_us": 4.005999926448567,
-        "p95_us": 4.997999894840177,
+        "p50_us": 4.036000063933898,
+        "p95_us": 5.167999916011468,
         "latency_n": 6000
       },
       "vazi": {
-        "ops_per_s_median": 14314.141352465746,
-        "ops_per_s_min": 13518.97709848256,
-        "ops_per_s_max": 14325.334579810435,
+        "ops_per_s_median": 11898.67643998196,
+        "ops_per_s_min": 11004.55001828039,
+        "ops_per_s_max": 12318.629734753897,
         "repeats": 3,
-        "p50_us": 65.66899992321851,
-        "p95_us": 97.4770000539138,
+        "p50_us": 71.69700074882712,
+        "p95_us": 141.48199988994747,
         "latency_n": 6000
       }
     },
     "range_scan": {
       "sqlite": {
-        "ops_per_s_median": 1940.4941015658137,
-        "ops_per_s_min": 1371.2633302651727,
-        "ops_per_s_max": 2270.607007421115,
+        "ops_per_s_median": 2403.5227954075076,
+        "ops_per_s_min": 2156.3066434101315,
+        "ops_per_s_max": 2426.422380833714,
         "repeats": 3,
-        "p50_us": 456.5150002235896,
-        "p95_us": 889.5159999156022,
+        "p50_us": 411.14699979516445,
+        "p95_us": 461.8130005837884,
         "latency_n": 90
       },
       "vazi": {
-        "ops_per_s_median": 34.62599390006309,
-        "ops_per_s_min": 33.89436181086168,
-        "ops_per_s_max": 35.23633614958732,
+        "ops_per_s_median": 159.3632575176595,
+        "ops_per_s_min": 150.51590304100716,
+        "ops_per_s_max": 162.19345059353512,
         "repeats": 3,
-        "p50_us": 22689.083999921422,
-        "p95_us": 60282.30399988388,
+        "p50_us": 6067.328999961319,
+        "p95_us": 7917.5869996106485,
         "latency_n": 90
       }
     },
     "aggregation": {
       "sqlite": {
-        "ops_per_s_median": 202.5835247311148,
-        "ops_per_s_min": 201.88847420969222,
-        "ops_per_s_max": 209.18402666299906,
+        "ops_per_s_median": 203.2474029959332,
+        "ops_per_s_min": 164.22263156367066,
+        "ops_per_s_max": 205.64017111645788,
         "repeats": 3,
-        "p50_us": 4839.885999899707,
-        "p95_us": 5226.837000009255,
+        "p50_us": 4850.2210001970525,
+        "p95_us": 5275.860999972792,
         "latency_n": 90
       },
       "vazi": {
-        "ops_per_s_median": 35.152621892399736,
-        "ops_per_s_min": 35.12027201137857,
-        "ops_per_s_max": 36.33334624378444,
+        "ops_per_s_median": 46.17477384002878,
+        "ops_per_s_min": 44.39471624564278,
+        "ops_per_s_max": 46.895385350752015,
         "repeats": 3,
-        "p50_us": 19094.66799997972,
-        "p95_us": 55206.202999670495,
+        "p50_us": 13906.457999837585,
+        "p95_us": 54724.85099926416,
         "latency_n": 90
       }
     },
     "join_agg": {
       "sqlite": {
-        "ops_per_s_median": 143.91853243937973,
-        "ops_per_s_min": 123.8209250435926,
-        "ops_per_s_max": 145.32666433154847,
+        "ops_per_s_median": 135.1170288444613,
+        "ops_per_s_min": 128.52481005224942,
+        "ops_per_s_max": 139.74077713223215,
         "repeats": 3,
-        "p50_us": 6883.8049996884365,
-        "p95_us": 10971.3520000696,
+        "p50_us": 7188.611999481509,
+        "p95_us": 8177.316999535833,
         "latency_n": 90
       },
       "vazi": {
-        "ops_per_s_median": 10.134816761508441,
-        "ops_per_s_min": 9.97736958307165,
-        "ops_per_s_max": 10.332461785016715,
+        "ops_per_s_median": 26.57816186017987,
+        "ops_per_s_min": 24.464645683447092,
+        "ops_per_s_max": 26.7566920424304,
         "repeats": 3,
-        "p50_us": 96769.2829999578,
-        "p95_us": 118561.29000034343,
+        "p50_us": 33637.66099937493,
+        "p95_us": 56571.19199986482,
         "latency_n": 90
       }
     },
     "update_point": {
       "sqlite": {
-        "ops_per_s_median": 57.87482212312267,
-        "ops_per_s_min": 45.62081693782034,
-        "ops_per_s_max": 66.34495589751636,
+        "ops_per_s_median": 38.48018354607422,
+        "ops_per_s_min": 32.83060831378606,
+        "ops_per_s_max": 39.32291383719914,
         "repeats": 3,
-        "p50_us": 17411.48000019166,
-        "p95_us": 32328.11500038224,
+        "p50_us": 16917.609000302036,
+        "p95_us": 66322.91200003237,
         "latency_n": 1500
       },
       "vazi": {
-        "ops_per_s_median": 27.54922997960313,
-        "ops_per_s_min": 22.702020077452705,
-        "ops_per_s_max": 36.81617257164778,
+        "ops_per_s_median": 20.981175155889048,
+        "ops_per_s_min": 14.167434558431895,
+        "ops_per_s_max": 24.16727079007201,
         "repeats": 3,
-        "p50_us": 23694.88399972397,
-        "p95_us": 75686.66999986817,
+        "p50_us": 30186.590000084834,
+        "p95_us": 127333.91000074334,
         "latency_n": 1500
       }
     },
     "txn_commit": {
       "sqlite": {
-        "ops_per_s_median": 56.13527783431188,
-        "ops_per_s_min": 47.85082798371552,
-        "ops_per_s_max": 62.36862619305451,
+        "ops_per_s_median": 20.226328219618654,
+        "ops_per_s_min": 18.410027494637134,
+        "ops_per_s_max": 41.24387807837761,
         "repeats": 3,
-        "p50_us": 14538.807999997516,
-        "p95_us": 33356.309000282636,
+        "p50_us": 27909.68099998281,
+        "p95_us": 99815.68700004573,
         "latency_n": 900
       },
       "vazi": {
-        "ops_per_s_median": 37.065732764493355,
-        "ops_per_s_min": 30.607617516537346,
-        "ops_per_s_max": 39.99311334585393,
+        "ops_per_s_median": 12.567618679393387,
+        "ops_per_s_min": 10.678653933161073,
+        "ops_per_s_max": 21.276456462357906,
         "repeats": 3,
-        "p50_us": 21526.73800037519,
-        "p95_us": 58359.34600008841,
+        "p50_us": 84361.35400006606,
+        "p95_us": 159410.51800018613,
         "latency_n": 900
       }
     }

@@ -216,14 +216,19 @@ fn init_examples_run_against_live_server() {
             "--allow-anonymous",
         ])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(
+            std::fs::File::create(dir.join("server.stderr.log")).unwrap(),
+        ))
         .spawn()
         .unwrap();
     // Wait for the port.
     let mut up = false;
     for _ in 0..100 {
         if let Some(status) = child.try_wait().unwrap() {
-            panic!("server exited during startup with {status}");
+            panic!(
+                "server exited during startup with {status}: {}",
+                std::fs::read_to_string(dir.join("server.stderr.log")).unwrap_or_default()
+            );
         }
         if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
             up = true;

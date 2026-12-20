@@ -19,12 +19,21 @@ Phase 2 — crash/restart durability:
     at most the one in-flight (unacknowledged) row may also appear.
   - Restart-to-first-successful-query time is measured.
 
-This is a bounded soak (default 30 s), not a multi-hour production
-soak; raise --duration for a longer run. Python threads + GIL cap
-client-side parallelism, so throughput is a floor, not a ceiling.
-Data dir is on the workspace disk (btrfs), not tmpfs.
+Phase 3 — repeated SIGKILL/restart cycles: each cycle writes an
+acknowledged batch, SIGKILLs the server, restarts it, and verifies
+the exact row count and SUM(id) invariant still hold.
 
-  python3 benchmarks/soak.py                  # 30 s, 4 writers, 4 readers
+During Phase 1 the server RSS and database-directory size are sampled
+periodically and reported (growth/leak signal, not a proof).
+
+This is a bounded soak (default 120 s), not a multi-hour production
+soak; raise --duration for a longer run, or pass a small --duration
+for a CI-friendly run. Python threads + GIL cap client-side
+parallelism, so throughput is a floor, not a ceiling. Data dir is on
+the workspace disk (btrfs), not tmpfs.
+
+  python3 benchmarks/soak.py                  # 120 s, 4 writers, 4 readers
+  python3 benchmarks/soak.py --duration 20    # CI-friendly short run
   python3 benchmarks/soak.py --duration 300 --writers 8 --readers 8
 """
 import argparse
@@ -181,15 +190,28 @@ def phase_concurrent(server, args):
         except Exception as exc:  # noqa: BLE001
             errors.append(f"reader {r}: {type(exc).__name__}: {exc}")
 
+    samples = []  # (elapsed_s, server_rss_bytes, db_dir_bytes)
+    sampler_stop = threading.Event()
+
+    def sampler():
+        t_start = time.time()
+        while not sampler_stop.wait(args.sample_interval):
+            rss = server_rss_bytes(server.proc.pid) if server.proc else None
+            samples.append((time.time() - t_start, rss,
+                            dir_bytes(server.db_dir)))
+
     threads = ([threading.Thread(target=writer, args=(w,))
                 for w in range(args.writers)]
                + [threading.Thread(target=reader, args=(r,))
-                  for r in range(args.readers)])
+                  for r in range(args.readers)]
+               + [threading.Thread(target=sampler)])
     t0 = time.perf_counter()
     for t in threads:
         t.start()
-    for t in threads:
+    for t in threads[:-1]:
         t.join()
+    sampler_stop.set()
+    threads[-1].join(timeout=args.sample_interval + 5)
     elapsed = time.perf_counter() - t0
 
     verify = server.connect()
@@ -219,6 +241,15 @@ def phase_concurrent(server, args):
     print(f"- final SUM(id): {id_sum} (expected {expected_sum})")
     print(f"- errors: {errors if errors else 'none'}")
     print(f"- invariant check: {'PASS' if ok else 'FAIL'}")
+    if samples:
+        rss_vals = [r for _, r, _ in samples if r]
+        dir_vals = [d for _, _, d in samples]
+        if rss_vals:
+            print(f"- server RSS sampled {len(samples)}x: first "
+                  f"{rss_vals[0] / 1e6:.1f} MB, max {max(rss_vals) / 1e6:.1f} MB, "
+                  f"last {rss_vals[-1] / 1e6:.1f} MB")
+        print(f"- db dir size sampled: first {dir_vals[0] / 1e6:.1f} MB, "
+              f"max {max(dir_vals) / 1e6:.1f} MB, last {dir_vals[-1] / 1e6:.1f} MB")
     return ok
 
 
@@ -264,14 +295,74 @@ def phase_crash_restart(server, args):
     return ok
 
 
+
+def server_rss_bytes(pid):
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) * 1024
+    except Exception:
+        pass
+    return None
+
+
+def dir_bytes(path):
+    total = 0
+    for entry in Path(path).rglob("*"):
+        try:
+            if entry.is_file():
+                total += entry.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+def phase_restart_cycles(server, args):
+    """Phase 3: repeated SIGKILL/restart with exact invariant checks."""
+    print(f"\n## Phase 3: SIGKILL/restart cycles ({args.restart_cycles})\n")
+    ok = True
+    client, _ = server.start() if server.proc.poll() is not None else (server.connect(), 0)
+    count = client.query("SELECT COUNT(*) FROM soak").rows[0][0]
+    id_sum = client.query("SELECT SUM(id) FROM soak").rows[0][0]
+    client.close()
+    for cycle in range(args.restart_cycles):
+        client = server.connect()
+        base = 950_000_000 + cycle * 100_000
+        batch = list(range(base, base + 100))
+        values = ", ".join(f"({i}, 77, 1)" for i in batch)
+        client.query(f"INSERT INTO soak VALUES {values}")
+        count += len(batch)
+        id_sum += sum(batch)
+        try:
+            client.close()
+        except Exception:
+            pass
+        server.kill9()
+        client, restart_s = server.start()
+        got_count = client.query("SELECT COUNT(*) FROM soak").rows[0][0]
+        got_sum = client.query("SELECT SUM(id) FROM soak").rows[0][0]
+        client.close()
+        cycle_ok = got_count == count and got_sum == id_sum
+        ok = ok and cycle_ok
+        print(f"- cycle {cycle + 1}/{args.restart_cycles}: acked batch of "
+              f"{len(batch)}, SIGKILL, restart {restart_s * 1000:.0f} ms, "
+              f"COUNT(*)={got_count} (expected {count}), "
+              f"SUM(id) match={got_sum == id_sum}: "
+              f"{'PASS' if cycle_ok else 'FAIL'}")
+    print(f"- restart-cycle invariant check: {'PASS' if ok else 'FAIL'}")
+    return ok
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--duration", type=float, default=30.0)
+    ap.add_argument("--duration", type=float, default=120.0)
     ap.add_argument("--writers", type=int, default=4)
     ap.add_argument("--readers", type=int, default=4)
     ap.add_argument("--batch", type=int, default=10)
     ap.add_argument("--base-rows", type=int, default=5000)
     ap.add_argument("--crash-after", type=float, default=5.0)
+    ap.add_argument("--restart-cycles", type=int, default=3)
+    ap.add_argument("--sample-interval", type=float, default=5.0)
     ap.add_argument("--workdir", default=str(ROOT / "target" / "soak"))
     ap.add_argument("--keep", action="store_true")
     args = ap.parse_args()
@@ -296,6 +387,7 @@ def main():
         server.setup()
         ok = phase_concurrent(server, args) and ok
         ok = phase_crash_restart(server, args) and ok
+        ok = phase_restart_cycles(server, args) and ok
     finally:
         server.stop()
         if not args.keep:

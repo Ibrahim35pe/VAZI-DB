@@ -1,0 +1,18 @@
+[package]
+name = "vazi-cluster"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = true
+description = "Vazi DB sharding layer: consistent-hash shard map with epochs, replication, online rebalancing and epoch fencing over local VaziDb nodes"
+
+[dependencies]
+vazi-core = { path = "../vazi-core", version = "0.1.0" }
+vazi-sql = { path = "../vazi-sql", version = "0.1.0" }
+vazi-types = { path = "../vazi-types", version = "0.1.0" }
+
+[lints]
+workspace = true

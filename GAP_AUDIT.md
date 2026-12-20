@@ -400,3 +400,15 @@ registry publishing accounts, official trademark clearance, and a
 fresh GitHub CI run for this wave after upload/push. PostgreSQL,
 MySQL/MariaDB, TiDB, Cassandra and ClickHouse were not installed on
 the build VM, so no comparative numbers are claimed for them.
+
+## Wave 2 update (2026-12-20)
+Closed here: sharding/rebalancing (local proof), first-class
+leader-follower replication with registry/TLS/promotion/audit,
+multi-database isolation, pooling, CBO/vectorized/parallel joins/
+plan cache, vector ANN with measured recall, adaptive indexing,
+tiered storage, WAL compression/group commit, impact analysis/
+migration planning/shadow/auto-rollback, branching verification,
+unified multi-model query, disk-full safety (fault 37/37).
+Still partial/external: multi-host/multi-region proof, SQL-table
+sharding, formal DP proof, registry publishing accounts, official
+trademark clearance, fresh CI run for wave 2 after push.

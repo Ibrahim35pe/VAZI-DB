@@ -15,6 +15,7 @@ members = [
     "crates/vazi-txn",
     "crates/vazi-sql",
     "crates/vazi-consensus",
+    "crates/vazi-cluster",
     "crates/vazi-evolution",
     "sdk/rust",
 ]

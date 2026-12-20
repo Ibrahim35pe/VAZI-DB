@@ -19,7 +19,12 @@ pub const HELP: &str = "vazi evolution status <data-dir> [--json]\n  \
     vazi evolution fabric exec <data-dir> <client-id> \"<sql>\"\n  \
     vazi evolution gate evaluate|apply <data-dir> <evidence-id> (--manifest <file> | --sql \"<ddl>\" [--sql \"<ddl>\"]...) [--workload <file>] [--description <text>] [--max-broken N] [--max-changed N] [--max-perf-ratio F]\n  \
     vazi evolution gate approve <data-dir> <evidence-id> <approver>\n  \
-    vazi evolution twin <data-dir> <dest-dir> [--seed N] [--epsilon F] [--scale F]";
+    vazi evolution twin <data-dir> <dest-dir> [--seed N] [--epsilon F] [--scale F]\n  \
+    vazi evolution impact <data-dir> --sql \"<alter-table-ddl>\" [--workload <file>] [--json]\n  \
+    vazi evolution plan <data-dir> <from-revision> <to-revision> [--dry-run] [--json]\n  \
+    vazi evolution shadow <data-dir> <evidence-id> --sql \"<ddl>\" [--workload <file>] [--json]\n  \
+    vazi evolution activate-rollback <data-dir> <evidence-id> --sql \"<ddl>\" [--assert \"<select>\"]... [--json]\n  \
+    vazi evolution recommend <data-dir> --workload <file> [--min-occurrences N] [--json]";
 
 type CmdResult = Result<(), String>;
 
@@ -91,6 +96,9 @@ fn run(args: &[String]) -> CmdResult {
         Some("fabric") => fabric(&args[1..]),
         Some("gate") => gate(&args[1..]),
         Some("twin") => twin(&args[1..]),
+        Some("impact" | "plan" | "shadow" | "activate-rollback" | "recommend") => {
+            crate::evolution_self::run(args)
+        }
         _ => Err(format!("usage:\n  {HELP}")),
     }
 }
