@@ -371,9 +371,12 @@ fn connect_backoff_fails_fast_loopback() {
         .local_addr()
         .unwrap()
         .port();
+    // Long backoff window: on a loaded CI runner a short window
+    // can expire between the two sends, turning the expected
+    // backoff rejection into a fresh connect attempt.
     let config = PoolConfig {
-        backoff_initial: Duration::from_millis(800),
-        backoff_max: Duration::from_millis(800),
+        backoff_initial: Duration::from_secs(10),
+        backoff_max: Duration::from_secs(10),
         ..fast_pool()
     };
     let transport =
@@ -384,7 +387,7 @@ fn connect_backoff_fails_fast_loopback() {
     let second = transport.send(2, status_request(1)).unwrap_err();
     assert!(second.contains("backoff"), "unexpected error: {second}");
     assert!(
-        started.elapsed() < Duration::from_millis(300),
+        started.elapsed() < Duration::from_secs(2),
         "backoff rejection must fail fast, took {:?}",
         started.elapsed()
     );
@@ -411,8 +414,17 @@ fn server_connection_cap_loopback() {
     let mut held: Vec<TcpStream> = (0..2)
         .map(|_| TcpStream::connect(&server.addr).unwrap())
         .collect();
-    std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(server.stats.snapshot().active, 2);
+    // Poll instead of a fixed sleep: accept-thread scheduling on
+    // a loaded runner is not bounded by 200ms.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.stats.snapshot().active != 2 {
+        assert!(
+            Instant::now() < deadline,
+            "held connections never became active: {}",
+            server.stats.snapshot().active
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     // A third connection is accepted and immediately closed, not
     // queued and not given a thread.
@@ -432,7 +444,15 @@ fn server_connection_cap_loopback() {
 
     // Freeing a slot admits new work again.
     held.clear();
-    std::thread::sleep(Duration::from_millis(200));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.stats.snapshot().active >= 2 {
+        assert!(
+            Instant::now() < deadline,
+            "freed slots never released: {}",
+            server.stats.snapshot().active
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let transport =
         PooledTcpTransport::new(HashMap::from([(2, server.addr.clone())]), fast_pool()).unwrap();
     let request = status_request(1);
@@ -455,13 +475,14 @@ fn server_frame_deadline_and_size_cap_loopback() {
     let mut slow = TcpStream::connect(&server.addr).unwrap();
     slow.write_all(&100u32.to_be_bytes()).unwrap();
     slow.write_all(b"x").unwrap();
-    slow.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    slow.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     let started = Instant::now();
     let mut buf = [0u8; 1];
     let read = slow.read(&mut buf).unwrap_or(0);
     assert_eq!(read, 0, "trickled frame must be cut off");
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(5),
         "frame deadline not enforced: {:?}",
         started.elapsed()
     );

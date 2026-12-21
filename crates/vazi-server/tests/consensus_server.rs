@@ -10,6 +10,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use vazi_protocol::msg;
 use vazi_protocol::{read_frame, write_frame, Hello, Reader, Writer, DEFAULT_MAX_FRAME};
@@ -18,6 +19,11 @@ use vazi_server::{start, ServerConfig, ServerHandle};
 use vazi_types::Value;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Serializes cluster startup: `free_port` probes then releases,
+/// so two clusters starting in parallel can probe the same port
+/// before either binds it. Holding this across probe+bind makes
+/// the second cluster probe only ports still free afterwards.
+static CLUSTER_START_LOCK: Mutex<()> = Mutex::new(());
 const ADMIN_PW: &str = "consensus-admin-password";
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -46,6 +52,9 @@ struct Cluster {
 
 impl Cluster {
     fn start(tag: &str, timeout_secs: u64) -> Cluster {
+        let _start_guard = CLUSTER_START_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let base = temp_dir(tag);
         std::fs::create_dir_all(&base).unwrap();
         let secret_file = base.join("cluster-secret.txt");

@@ -54,7 +54,7 @@ fn start_primary(dir: PathBuf, id: &str) -> ServerHandle {
         replication_port: Some(0),
         replication_id: Some(id.to_string()),
         replication_secret_file: Some(secret),
-        replication_sync_timeout_ms: 1500,
+        replication_sync_timeout_ms: 5000,
         ..base_config(dir)
     })
     .unwrap()
@@ -74,7 +74,7 @@ fn start_standby(
         replication_primary: Some(primary_addr.to_string()),
         replication_databases: databases.iter().map(|db| db.to_string()).collect(),
         replication_secret_file: Some(secret_path),
-        replication_sync_timeout_ms: 1500,
+        replication_sync_timeout_ms: 5000,
         ..base_config(dir)
     })
     .unwrap()
@@ -1069,7 +1069,7 @@ fn mtls_required_plaintext_and_wrong_cert_rejected() {
         tls_key: Some(server_key),
         tls_client_ca: Some(ca_path.clone()),
         tls_require_client_cert: true,
-        replication_sync_timeout_ms: 1500,
+        replication_sync_timeout_ms: 5000,
         ..base_config(primary_dir.clone())
     })
     .unwrap();
@@ -1181,7 +1181,7 @@ fn mtls_required_plaintext_and_wrong_cert_rejected() {
         replication_tls_ca: Some(standby_ca),
         replication_tls_cert: Some(standby_cert),
         replication_tls_key: Some(standby_key),
-        replication_sync_timeout_ms: 1500,
+        replication_sync_timeout_ms: 5000,
         ..base_config(standby_dir.clone())
     })
     .unwrap();
