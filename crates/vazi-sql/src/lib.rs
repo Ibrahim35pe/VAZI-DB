@@ -468,10 +468,14 @@ impl VaziDb {
                     grants::GrantStore::default(),
                 )
             };
-        let change_log = changes::ChangeLog::from_segments(
-            engine.load_blob(changes::CHANGES_BLOB_KEY).as_deref(),
-            &engine.load_blobs_with_prefix(&format!("{}#", changes::CHANGES_BLOB_KEY)),
-        )?;
+        let change_log = {
+            let loader_engine = Arc::clone(&engine);
+            changes::ChangeLog::from_disk(
+                engine.blob_exists(changes::CHANGES_BLOB_KEY),
+                engine.blob_keys_with_prefix(&format!("{}#", changes::CHANGES_BLOB_KEY)),
+                Arc::new(move |key: &str| loader_engine.load_blob(key)),
+            )?
+        };
         let db = Arc::new(Self {
             engine,
             meta: Mutex::new(Meta {

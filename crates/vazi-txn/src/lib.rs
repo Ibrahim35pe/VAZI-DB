@@ -58,12 +58,14 @@
 //! rebuilds — `index_stats` reports which. Single process (threads OK
 //! via `Arc<MvccEngine>`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use vazi_core::{ErrorCode, FieldId, RecordId, Result, TxnId, VaziError};
 use vazi_storage::{BPlusTree, Database, DatabaseConfig};
-use vazi_types::{encode_composite_key, encode_sortable_key, Decimal, Record, Value};
+use vazi_types::{
+    decode_record_fields, encode_composite_key, encode_sortable_key, Decimal, Record, Value,
+};
 
 // System field ids inside version/catalog heap records (user FieldIds are
 // assigned by the catalog from 1000 upward, far below these).
@@ -282,6 +284,11 @@ pub fn as_f64(v: &Value) -> Option<f64> {
     })
 }
 
+/// One row version's MVCC metadata. The payload lives only in the
+/// heap record `heap_id` (plus a bounded engine cache); it is fetched
+/// through the storage buffer pool when a read actually needs it
+/// (lazy versions — see docs/LAZY_VERSIONS_DESIGN.md). Visibility is
+/// decided from this metadata alone, before any fetch.
 #[derive(Debug, Clone)]
 struct Version {
     heap_id: RecordId,
@@ -289,17 +296,14 @@ struct Version {
     xmin_seq: u64,
     xmax: Option<TxnId>,
     xmax_seq: Option<u64>,
-    /// Shared so scans can collect versions cheaply and clone the
-    /// `Record` only for rows actually returned (Phase 2).
-    data: Arc<Record>,
 }
 
 impl Version {
     fn visible_at(&self, snapshot_seq: u64) -> bool {
         self.xmin_seq <= snapshot_seq && self.xmax_seq.map(|s| s > snapshot_seq).unwrap_or(true)
     }
-    fn encode(&self, table_id: u64, row_id: u64) -> Record {
-        let mut rec = (*self.data).clone();
+    fn encode(&self, table_id: u64, row_id: u64, data: &Record) -> Record {
+        let mut rec = data.clone();
         rec.fields.insert(F_KIND, Value::Int64(KIND_VERSION));
         rec.fields.insert(F_TABLE, Value::UInt64(table_id));
         rec.fields.insert(F_ROW, Value::UInt64(row_id));
@@ -310,6 +314,132 @@ impl Version {
         rec.fields
             .insert(F_XMAX_SEQ, Value::UInt64(self.xmax_seq.unwrap_or(0)));
         rec
+    }
+}
+
+/// Versions of one row, oldest first. The common single-version row
+/// is stored inline (no Vec allocation per row — metadata footprint
+/// is the remaining RAM ceiling after lazy versions).
+#[derive(Debug, Clone)]
+enum Chain {
+    One(Version),
+    Many(Vec<Version>),
+}
+
+impl Chain {
+    fn iter(&self) -> std::slice::Iter<'_, Version> {
+        match self {
+            Chain::One(v) => std::slice::from_ref(v).iter(),
+            Chain::Many(vs) => vs.iter(),
+        }
+    }
+    fn last(&self) -> Option<&Version> {
+        match self {
+            Chain::One(v) => Some(v),
+            Chain::Many(vs) => vs.last(),
+        }
+    }
+    fn last_mut(&mut self) -> Option<&mut Version> {
+        match self {
+            Chain::One(v) => Some(v),
+            Chain::Many(vs) => vs.last_mut(),
+        }
+    }
+    fn push(&mut self, v: Version) {
+        match self {
+            Chain::One(first) => {
+                let first = first.clone();
+                *self = Chain::Many(vec![first, v]);
+            }
+            Chain::Many(vs) => vs.push(v),
+        }
+    }
+    fn len(&self) -> usize {
+        match self {
+            Chain::One(_) => 1,
+            Chain::Many(vs) => vs.len(),
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Keep versions for which `keep` returns true; returns how many
+    /// were removed. Normalises back to `One` when one survives.
+    fn retain(&mut self, mut keep: impl FnMut(&Version) -> bool) -> usize {
+        let before = self.len();
+        match self {
+            Chain::One(v) => {
+                if !keep(v) {
+                    *self = Chain::Many(Vec::new());
+                }
+            }
+            Chain::Many(vs) => {
+                vs.retain(|v| keep(v));
+                if vs.len() == 1 {
+                    *self = Chain::One(vs[0].clone());
+                }
+            }
+        }
+        before - self.len()
+    }
+    fn from_sorted(mut vs: Vec<Version>) -> Chain {
+        if vs.len() == 1 {
+            Chain::One(vs.pop().unwrap())
+        } else {
+            Chain::Many(vs)
+        }
+    }
+}
+
+/// Bounded cache of fetched version payloads, keyed by heap record
+/// id (ids are never reused). Eviction is oldest-inserted first;
+/// capacity 0 disables caching. This is a leaf lock: never held
+/// while acquiring write_gate/inner/db.
+struct VersionCache {
+    map: HashMap<RecordId, Arc<Record>>,
+    order: VecDeque<RecordId>,
+    capacity: usize,
+}
+
+impl VersionCache {
+    fn from_env() -> Self {
+        let capacity = std::env::var("VAZI_VERSION_CACHE_RECORDS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| *n <= 1_000_000)
+            .unwrap_or(16384);
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            capacity,
+        }
+    }
+    fn get(&self, id: RecordId) -> Option<Arc<Record>> {
+        self.map.get(&id).cloned()
+    }
+    fn insert(&mut self, id: RecordId, record: Arc<Record>) {
+        if self.capacity == 0 || self.map.contains_key(&id) {
+            return;
+        }
+        while self.map.len() >= self.capacity {
+            match self.order.pop_front() {
+                Some(old) => {
+                    self.map.remove(&old);
+                }
+                None => break,
+            }
+        }
+        self.map.insert(id, record);
+        self.order.push_back(id);
+    }
+    fn purge(&mut self, ids: &[RecordId]) {
+        for id in ids {
+            self.map.remove(id);
+        }
+    }
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
     }
 }
 
@@ -419,15 +549,17 @@ fn tuples_equal(a: &[Value], b: &[Value]) -> bool {
 
 struct Inner {
     /// (table_id,row_id) -> versions ordered by xmin_seq ascending.
-    chains: BTreeMap<(u64, u64), Vec<Version>>,
+    chains: BTreeMap<(u64, u64), Chain>,
     txns: HashMap<TxnId, TxnState>,
     row_locks: HashMap<(u64, u64), TxnId>,
     key_locks: HashMap<(u64, u64, Vec<u8>), TxnId>,
     indexes: HashMap<u64, IndexState>,
     catalog_heap_id: Option<RecordId>,
     catalog_text: Option<String>,
-    /// key -> (chunk heap ids in seq order, reassembled text)
-    blobs: BTreeMap<String, (Vec<RecordId>, String)>,
+    /// key -> chunk heap ids in seq order (text fetched lazily on
+    /// load_blob; retaining every blob's text — change-log segments
+    /// above all — was a second RAM ceiling)
+    blobs: BTreeMap<String, Vec<RecordId>>,
     next_txn: u64,
     next_row: u64,
     commit_seq: u64,
@@ -467,6 +599,17 @@ pub struct MvccEngine {
     // holding one lock only locks to its right may be acquired.
     // TxnState read-set mutexes are leaves below all three.
     db: Mutex<Database>,
+    /// Bounded payload cache for lazy versions (leaf lock, see
+    /// `VersionCache`).
+    cache: Mutex<VersionCache>,
+}
+
+fn strip_system_fields(rec: &mut Record) {
+    for f in [
+        F_KIND, F_TABLE, F_ROW, F_XMIN, F_XMIN_SEQ, F_XMAX, F_XMAX_SEQ,
+    ] {
+        rec.fields.remove(&f);
+    }
 }
 
 fn get_u64(rec: &Record, f: FieldId) -> Option<u64> {
@@ -484,16 +627,33 @@ impl MvccEngine {
 
     pub fn open_with_config(dir: &Path, config: DatabaseConfig) -> Result<Self> {
         let mut db = Database::open_with_config(dir, config)?;
-        let mut chains: BTreeMap<(u64, u64), Vec<Version>> = BTreeMap::new();
+        let mut raw_chains: BTreeMap<(u64, u64), Vec<Version>> = BTreeMap::new();
         let mut catalog_heap_id = None;
         let mut catalog_text = None;
-        let mut blob_chunks: BTreeMap<String, Vec<(u64, RecordId, String)>> = BTreeMap::new();
+        let mut blob_chunks: BTreeMap<String, Vec<(u64, RecordId)>> = BTreeMap::new();
         let mut next_txn = 1u64;
         let mut next_row = 1u64;
         let mut commit_seq = 0u64;
-        // Streaming scan: one record at a time, so open does not peak
-        // at every payload + every record simultaneously (Phase 2).
-        db.scan_each(|heap_id, mut rec| {
+        // Metadata-only streaming scan (lazy versions): decode just
+        // the system fields of each heap record and skip payloads
+        // without allocating them, so open retains no row data.
+        // Catalog text is wanted explicitly (small engine state);
+        // blob chunk text is NOT — only key/seq metadata, text is
+        // fetched on demand by load_blob.
+        const WANTED: &[FieldId] = &[
+            F_KIND,
+            F_TABLE,
+            F_ROW,
+            F_XMIN,
+            F_XMIN_SEQ,
+            F_XMAX,
+            F_XMAX_SEQ,
+            F_CATALOG_TEXT,
+            F_BLOB_KEY,
+            F_BLOB_SEQ,
+        ];
+        db.scan_each_encoded(|heap_id, encoded| {
+            let rec = decode_record_fields(encoded, WANTED)?;
             match rec.get(F_KIND) {
                 Some(Value::Int64(KIND_VERSION)) => {
                     let table_id = get_u64(&rec, F_TABLE).unwrap_or(0);
@@ -502,22 +662,19 @@ impl MvccEngine {
                     let xmin_seq = get_u64(&rec, F_XMIN_SEQ).unwrap_or(0);
                     let xmax_raw = get_u64(&rec, F_XMAX).unwrap_or(0);
                     let xmax_seq_raw = get_u64(&rec, F_XMAX_SEQ).unwrap_or(0);
-                    for f in [
-                        F_KIND, F_TABLE, F_ROW, F_XMIN, F_XMIN_SEQ, F_XMAX, F_XMAX_SEQ,
-                    ] {
-                        rec.fields.remove(&f);
-                    }
                     next_txn = next_txn.max(xmin.0 + 1).max(xmax_raw + 1);
                     next_row = next_row.max(row_id + 1);
                     commit_seq = commit_seq.max(xmin_seq).max(xmax_seq_raw);
-                    chains.entry((table_id, row_id)).or_default().push(Version {
-                        heap_id,
-                        xmin,
-                        xmin_seq,
-                        xmax: (xmax_raw != 0).then_some(TxnId(xmax_raw)),
-                        xmax_seq: (xmax_seq_raw != 0).then_some(xmax_seq_raw),
-                        data: Arc::new(rec),
-                    });
+                    raw_chains
+                        .entry((table_id, row_id))
+                        .or_default()
+                        .push(Version {
+                            heap_id,
+                            xmin,
+                            xmin_seq,
+                            xmax: (xmax_raw != 0).then_some(TxnId(xmax_raw)),
+                            xmax_seq: (xmax_seq_raw != 0).then_some(xmax_seq_raw),
+                        });
                 }
                 Some(Value::Int64(KIND_CATALOG)) => {
                     catalog_heap_id = Some(heap_id);
@@ -526,35 +683,35 @@ impl MvccEngine {
                     }
                 }
                 Some(Value::Int64(KIND_BLOB)) => {
-                    if let (Some(Value::Text(key)), Some(seq), Some(Value::Text(data))) = (
-                        rec.get(F_BLOB_KEY),
-                        get_u64(&rec, F_BLOB_SEQ),
-                        rec.get(F_BLOB_DATA),
-                    ) {
-                        blob_chunks.entry(key.clone()).or_default().push((
-                            seq,
-                            heap_id,
-                            data.clone(),
-                        ));
+                    if let (Some(Value::Text(key)), Some(seq)) =
+                        (rec.get(F_BLOB_KEY), get_u64(&rec, F_BLOB_SEQ))
+                    {
+                        blob_chunks
+                            .entry(key.clone())
+                            .or_default()
+                            .push((seq, heap_id));
                     }
                 }
                 _ => { /* legacy Phase-1 record: preserved in heap, not MVCC-visible */ }
             }
             Ok(())
         })?;
-        for chain in chains.values_mut() {
-            chain.sort_by_key(|v| v.xmin_seq);
-        }
-        let mut blobs: BTreeMap<String, (Vec<RecordId>, String)> = BTreeMap::new();
+        let chains: BTreeMap<(u64, u64), Chain> = raw_chains
+            .into_iter()
+            .map(|(key, mut vs)| {
+                vs.sort_by_key(|v| v.xmin_seq);
+                (key, Chain::from_sorted(vs))
+            })
+            .collect();
+        let mut blobs: BTreeMap<String, Vec<RecordId>> = BTreeMap::new();
         for (key, mut chunks) in blob_chunks {
-            chunks.sort_by_key(|(seq, _, _)| *seq);
-            let ids: Vec<RecordId> = chunks.iter().map(|(_, id, _)| *id).collect();
-            let text: String = chunks.into_iter().map(|(_, _, data)| data).collect();
-            blobs.insert(key, (ids, text));
+            chunks.sort_by_key(|(seq, _)| *seq);
+            blobs.insert(key, chunks.into_iter().map(|(_, id)| id).collect());
         }
         Ok(Self {
             write_gate: Mutex::new(()),
             db: Mutex::new(db),
+            cache: Mutex::new(VersionCache::from_env()),
             inner: RwLock::new(Inner {
                 chains,
                 txns: HashMap::new(),
@@ -569,6 +726,85 @@ impl MvccEngine {
                 commit_seq,
             }),
         })
+    }
+
+    /// Fetch one version payload by heap id: bounded cache first,
+    /// then the storage buffer pool (no cold promotion). System
+    /// fields are stripped, matching the record shape reads have
+    /// always returned. A missing heap record for a live version is
+    /// corruption and is reported, never faked.
+    fn fetch_version(&self, heap_id: RecordId) -> Result<Arc<Record>> {
+        if let Some(hit) = self.cache.lock().unwrap().get(heap_id) {
+            return Ok(hit);
+        }
+        let mut rec = self
+            .db
+            .lock()
+            .unwrap()
+            .fetch_record(heap_id)?
+            .ok_or_else(|| {
+                VaziError::corrupt(format!(
+                    "version heap record {} missing from storage",
+                    heap_id.0
+                ))
+            })?;
+        strip_system_fields(&mut rec);
+        let arc = Arc::new(rec);
+        self.cache.lock().unwrap().insert(heap_id, Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    /// Batch fetch in argument order. `fill_cache` is for point /
+    /// index-candidate reads; full scans pass false so a table scan
+    /// does not churn the bounded cache (the buffer pool still
+    /// caches pages).
+    fn fetch_versions(&self, heap_ids: &[RecordId], fill_cache: bool) -> Result<Vec<Arc<Record>>> {
+        let mut out: Vec<Option<Arc<Record>>> = Vec::with_capacity(heap_ids.len());
+        let mut misses: Vec<(usize, RecordId)> = Vec::new();
+        {
+            let cache = self.cache.lock().unwrap();
+            for (i, id) in heap_ids.iter().enumerate() {
+                match cache.get(*id) {
+                    Some(hit) => out.push(Some(hit)),
+                    None => {
+                        out.push(None);
+                        misses.push((i, *id));
+                    }
+                }
+            }
+        }
+        if !misses.is_empty() {
+            let miss_ids: Vec<RecordId> = misses.iter().map(|(_, id)| *id).collect();
+            let fetched = self.db.lock().unwrap().fetch_records(&miss_ids)?;
+            let mut cache = self.cache.lock().unwrap();
+            for ((i, id), rec) in misses.into_iter().zip(fetched) {
+                let mut rec = rec.ok_or_else(|| {
+                    VaziError::corrupt(format!("version heap record {} missing from storage", id.0))
+                })?;
+                strip_system_fields(&mut rec);
+                let arc = Arc::new(rec);
+                if fill_cache {
+                    cache.insert(id, Arc::clone(&arc));
+                }
+                out[i] = Some(arc);
+            }
+        }
+        Ok(out.into_iter().map(|r| r.unwrap()).collect())
+    }
+
+    /// Owned batch fetch for full scans: no cache lookup, no Arc,
+    /// no extra clone — storage returns owned records directly.
+    fn fetch_owned(&self, heap_ids: &[RecordId]) -> Result<Vec<Record>> {
+        let fetched = self.db.lock().unwrap().fetch_records(heap_ids)?;
+        let mut out = Vec::with_capacity(fetched.len());
+        for (id, rec) in heap_ids.iter().zip(fetched) {
+            let mut rec = rec.ok_or_else(|| {
+                VaziError::corrupt(format!("version heap record {} missing from storage", id.0))
+            })?;
+            strip_system_fields(&mut rec);
+            out.push(rec);
+        }
+        Ok(out)
     }
 
     pub fn commit_seq(&self) -> u64 {
@@ -679,23 +915,60 @@ impl MvccEngine {
 
     /// All blobs whose key starts with `prefix`, sorted by key
     /// (Phase 13 segmented change log: one blob per append segment).
+    /// Materialises each matching blob's text — callers that only
+    /// need the key set should use `blob_keys_with_prefix`.
     pub fn load_blobs_with_prefix(&self, prefix: &str) -> Vec<(String, String)> {
-        let inner = self.inner.read().unwrap();
-        inner
-            .blobs
-            .iter()
-            .filter(|(key, _)| key.starts_with(prefix))
-            .map(|(key, (_, text))| (key.clone(), text.clone()))
+        self.blob_keys_with_prefix(prefix)
+            .into_iter()
+            .filter_map(|key| self.load_blob(&key).map(|text| (key, text)))
             .collect()
     }
 
-    pub fn load_blob(&self, key: &str) -> Option<String> {
+    /// Keys of blobs starting with `prefix`, sorted, without
+    /// fetching any blob text.
+    pub fn blob_keys_with_prefix(&self, prefix: &str) -> Vec<String> {
         self.inner
             .read()
             .unwrap()
             .blobs
-            .get(key)
-            .map(|(_, text)| text.clone())
+            .keys()
+            .filter(|key| key.starts_with(prefix))
+            .cloned()
+            .collect()
+    }
+
+    pub fn blob_exists(&self, key: &str) -> bool {
+        self.inner.read().unwrap().blobs.contains_key(key)
+    }
+
+    /// Fetch a blob's text from its heap chunks (lazy: text is not
+    /// retained in RAM). `None` only when the key is absent; a
+    /// present-but-unreadable chunk is storage corruption and is
+    /// reported loudly rather than as a missing blob.
+    pub fn load_blob(&self, key: &str) -> Option<String> {
+        let ids = self.inner.read().unwrap().blobs.get(key).cloned()?;
+        let mut db = self.db.lock().unwrap();
+        let mut text = String::new();
+        for id in ids {
+            match db.fetch_record(id) {
+                Ok(Some(rec)) => match rec.get(F_BLOB_DATA) {
+                    Some(Value::Text(chunk)) => text.push_str(chunk),
+                    _ => panic!(
+                        "blob {key}: chunk record {} has no text payload (corrupt database)",
+                        id.0
+                    ),
+                },
+                Ok(None) => panic!(
+                    "blob {key}: chunk record {} missing from storage (corrupt database)",
+                    id.0
+                ),
+                Err(e) => panic!(
+                    "blob {key}: cannot fetch chunk record {}: {}",
+                    id.0, e.message
+                ),
+            }
+        }
+        Some(text)
     }
 
     /// Persist an opaque text blob of any size as chunked heap records in
@@ -726,7 +999,7 @@ impl MvccEngine {
             .unwrap()
             .blobs
             .get(key)
-            .map(|(ids, _)| ids.clone())
+            .cloned()
             .unwrap_or_default();
         let new_ids = {
             let mut db = self.db.lock().unwrap();
@@ -770,7 +1043,7 @@ impl MvccEngine {
             .write()
             .unwrap()
             .blobs
-            .insert(key.to_string(), (new_ids, text.to_string()));
+            .insert(key.to_string(), new_ids);
         Ok(())
     }
 
@@ -937,6 +1210,7 @@ impl MvccEngine {
             inner.chains.retain(|_, chain| !chain.is_empty());
             (heap_ids, rows_removed)
         };
+        self.cache.lock().unwrap().purge(&heap_ids);
         // inner released; readers proceed during storage compaction.
         // The gate still excludes commits, so the pruned versions
         // (invisible at every active snapshot) cannot reappear.
@@ -1005,7 +1279,7 @@ impl MvccEngine {
             let mut dead: Vec<((u64, u64), RecordId)> = Vec::new();
             let mut done = true;
             'scan: for (key, chain) in &inner.chains {
-                for v in chain {
+                for v in chain.iter() {
                     if v.xmax_seq.map(|s| s <= horizon).unwrap_or(false) {
                         if dead.len() >= max_versions {
                             done = false;
@@ -1063,6 +1337,9 @@ impl MvccEngine {
             }
         }
         inner.chains.retain(|_, chain| !chain.is_empty());
+        drop(inner);
+        let dead_heap: Vec<RecordId> = dead.iter().map(|(_, id)| *id).collect();
+        self.cache.lock().unwrap().purge(&dead_heap);
         Ok(VacuumStepReport {
             versions_removed,
             rows_removed,
@@ -1132,8 +1409,9 @@ impl MvccEngine {
                         // (was: full tree scan per touched row = O(n^2) reopen).
                         if let Some(chain) = inner.chains.get(&(def.table_id, *row_id)) {
                             let mut old_keys: Vec<Vec<u8>> = Vec::new();
-                            for v in chain {
-                                if let Some(k) = index_key(&v.data, &def.fields) {
+                            for v in chain.iter() {
+                                let data = fetch_for_index(&mut db, v.heap_id);
+                                if let Some(k) = index_key(&data, &def.fields) {
                                     if !old_keys.contains(&k) {
                                         old_keys.push(k);
                                     }
@@ -1145,7 +1423,8 @@ impl MvccEngine {
                         }
                         if let Some(chain) = inner.chains.get(&(def.table_id, *row_id)) {
                             if let Some(v) = latest_committed(chain) {
-                                if let Some(key) = index_key(&v.data, &def.fields) {
+                                let data = fetch_for_index(&mut db, v.heap_id);
+                                if let Some(key) = index_key(&data, &def.fields) {
                                     let mut rows = tree.search(&key).cloned().unwrap_or_default();
                                     if !rows.contains(row_id) {
                                         rows.push(*row_id);
@@ -1159,11 +1438,11 @@ impl MvccEngine {
                 }
             }
             Ok(_) => {
-                build_tree_from_chains(&inner, &def, &mut tree);
+                build_tree_from_chains(&inner, &def, &mut tree, &mut db);
                 (IndexSource::Rebuilt, commit_seq)
             }
             Err(_) => {
-                build_tree_from_chains(&inner, &def, &mut tree);
+                build_tree_from_chains(&inner, &def, &mut tree, &mut db);
                 (IndexSource::RebuiltCorrupt, commit_seq)
             }
         };
@@ -1308,15 +1587,24 @@ impl MvccEngine {
 
     /// Historical scan at an MVCC commit sequence (Phase F flashback).
     /// Versions removed by VACUUM are gone; callers must label that.
-    pub fn scan_at_commit_seq(&self, table_id: u64, commit_seq: u64) -> Vec<(u64, Record)> {
+    pub fn scan_at_commit_seq(&self, table_id: u64, commit_seq: u64) -> Result<Vec<(u64, Record)>> {
+        // Hold the read lock across the fetch: no active transaction
+        // protects these versions from a concurrent vacuum, and
+        // vacuum pruning needs `inner.write()`.
         let inner = self.inner.read().unwrap();
-        let mut out = Vec::new();
+        let mut visible: Vec<(u64, RecordId)> = Vec::new();
         for ((_, row_id), chain) in inner.chains.range(table_range(table_id)) {
             if let Some(v) = chain.iter().rev().find(|v| v.visible_at(commit_seq)) {
-                out.push((*row_id, (*v.data).clone()));
+                visible.push((*row_id, v.heap_id));
             }
         }
-        out
+        let heap_ids: Vec<RecordId> = visible.iter().map(|(_, id)| *id).collect();
+        let records = self.fetch_owned(&heap_ids)?;
+        Ok(visible
+            .into_iter()
+            .zip(records)
+            .map(|((row_id, _), rec)| (row_id, rec))
+            .collect())
     }
 
     pub fn rollback(&self, txn: TxnId) -> Result<()> {
@@ -1390,7 +1678,7 @@ impl MvccEngine {
                 Some(s) => s,
                 None => return Err(txn_not_found(txn)),
             };
-            if let Err(e) = validate_commit(&inner, txn, &state) {
+            if let Err(e) = validate_commit(&inner, txn, &state, &|id| self.fetch_version(id)) {
                 release_locks(&mut inner, txn);
                 return Err(e);
             }
@@ -1436,14 +1724,25 @@ impl MvccEngine {
                 state.writes.get(&(table_id, row_id)).cloned(),
             )
         };
-        Ok(match own {
-            Some(WriteOp::Insert(r)) | Some(WriteOp::Update(r)) => Some(r),
-            Some(WriteOp::Delete) => None,
+        // Choose the visible version from metadata under the lock,
+        // then fetch its payload after releasing it (the active
+        // snapshot protects it from vacuum; see vacuum horizon).
+        let heap_id = match &own {
             None => inner
                 .chains
                 .get(&(table_id, row_id))
                 .and_then(|chain| chain.iter().rev().find(|v| v.visible_at(snapshot)))
-                .map(|v| (*v.data).clone()),
+                .map(|v| v.heap_id),
+            _ => None,
+        };
+        drop(inner);
+        Ok(match own {
+            Some(WriteOp::Insert(r)) | Some(WriteOp::Update(r)) => Some(r),
+            Some(WriteOp::Delete) => None,
+            None => match heap_id {
+                Some(id) => Some((*self.fetch_version(id)?).clone()),
+                None => None,
+            },
         })
     }
 
@@ -1458,12 +1757,20 @@ impl MvccEngine {
             }
             (state.snapshot_seq, own_writes_of(state, table_id))
         };
-        let mut out: BTreeMap<u64, Record> = BTreeMap::new();
+        let mut visible: Vec<(u64, RecordId)> = Vec::new();
         for ((_, row_id), chain) in inner.chains.range(table_range(table_id)) {
             if let Some(v) = chain.iter().rev().find(|v| v.visible_at(snapshot)) {
-                out.insert(*row_id, (*v.data).clone());
+                visible.push((*row_id, v.heap_id));
             }
         }
+        drop(inner);
+        let heap_ids: Vec<RecordId> = visible.iter().map(|(_, id)| *id).collect();
+        let records = self.fetch_owned(&heap_ids)?;
+        let mut out: BTreeMap<u64, Record> = visible
+            .into_iter()
+            .zip(records)
+            .map(|((row_id, _), rec)| (row_id, rec))
+            .collect();
         apply_own(&mut out, own);
         Ok(out.into_iter().collect())
     }
@@ -1493,13 +1800,22 @@ impl MvccEngine {
             (state.snapshot_seq, own_writes_of(state, table_id))
         };
         // Visible versions in row_id order (chains is a BTreeMap keyed
-        // by (table_id, row_id)). Arc clones only — no Record copies yet.
-        let mut visible: Vec<(u64, Arc<Record>)> = Vec::new();
+        // by (table_id, row_id)); payloads are fetched lazily after
+        // releasing the lock, then cloned (in parallel when large).
+        let mut visible_ids: Vec<(u64, RecordId)> = Vec::new();
         for ((_, row_id), chain) in inner.chains.range(table_range(table_id)) {
             if let Some(v) = chain.iter().rev().find(|v| v.visible_at(snapshot)) {
-                visible.push((*row_id, Arc::clone(&v.data)));
+                visible_ids.push((*row_id, v.heap_id));
             }
         }
+        drop(inner);
+        let heap_ids: Vec<RecordId> = visible_ids.iter().map(|(_, id)| *id).collect();
+        let records = self.fetch_versions(&heap_ids, false)?;
+        let visible: Vec<(u64, Arc<Record>)> = visible_ids
+            .into_iter()
+            .zip(records)
+            .map(|((row_id, _), rec)| (row_id, rec))
+            .collect();
         let cloned: Vec<(u64, Record)> = if workers <= 1 || visible.len() < min_rows {
             visible
                 .into_iter()
@@ -1654,9 +1970,11 @@ impl MvccEngine {
         }
         let mut examined = candidates.len();
         let candidate_set: HashSet<u64> = candidates.iter().copied().collect();
-        // (visible key, row_id, record); the key only orders the
-        // supplemented stale-snapshot result deterministically.
-        let mut out: Vec<(Vec<u8>, u64, Record)> = Vec::new();
+        // Visible version per candidate (metadata only), chosen
+        // under the same read lock as the tree lookup so no commit
+        // can interleave; payloads are fetched after releasing it
+        // (the active snapshot protects them from vacuum).
+        let mut to_fetch: Vec<(u64, RecordId)> = Vec::new();
         let mut seen: HashSet<u64> = HashSet::new();
         for row_id in candidates {
             if !seen.insert(row_id) {
@@ -1664,15 +1982,12 @@ impl MvccEngine {
             }
             if let Some(chain) = inner.chains.get(&(table_id, row_id)) {
                 if let Some(v) = chain.iter().rev().find(|v| v.visible_at(snapshot)) {
-                    if let Some(key) = index_key(&v.data, &fields) {
-                        if index_bounds_match(&key, fields.len(), bounds) {
-                            out.push((key, row_id, (*v.data).clone()));
-                        }
-                    }
+                    to_fetch.push((row_id, v.heap_id));
                 }
             }
         }
-        if snapshot < inner.commit_seq {
+        let stale = snapshot < inner.commit_seq;
+        if stale {
             // Stale snapshot: rows whose visible version matches but
             // whose latest committed key no longer does (updated away
             // or deleted after the snapshot) are absent from the tree.
@@ -1685,13 +2000,28 @@ impl MvccEngine {
                 }
                 examined += 1;
                 if let Some(v) = chain.iter().rev().find(|v| v.visible_at(snapshot)) {
-                    if let Some(key) = index_key(&v.data, &fields) {
-                        if index_bounds_match(&key, fields.len(), bounds) {
-                            out.push((key, *row_id, (*v.data).clone()));
-                        }
+                    to_fetch.push((*row_id, v.heap_id));
+                }
+            }
+        }
+        drop(inner);
+        // (visible key, row_id, record); the key only orders the
+        // supplemented stale-snapshot result deterministically.
+        // Fetch in batches so a stale-snapshot supplement over a
+        // large table does not materialise every payload at once.
+        let mut out: Vec<(Vec<u8>, u64, Record)> = Vec::new();
+        for chunk in to_fetch.chunks(1024) {
+            let heap_ids: Vec<RecordId> = chunk.iter().map(|(_, id)| *id).collect();
+            let records = self.fetch_versions(&heap_ids, chunk.len() <= 64)?;
+            for ((row_id, _), rec) in chunk.iter().zip(records) {
+                if let Some(key) = index_key(&rec, &fields) {
+                    if index_bounds_match(&key, fields.len(), bounds) {
+                        out.push((key, *row_id, (*rec).clone()));
                     }
                 }
             }
+        }
+        if stale {
             out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
         }
         Ok(Some((
@@ -1747,7 +2077,9 @@ impl MvccEngine {
             let state = txn_mut(&mut inner, txn)?;
             check_doomed(state)?;
         }
-        check_unique_and_lock(&mut inner, txn, table_id, None, &data)?;
+        check_unique_and_lock(&mut inner, txn, table_id, None, &data, &|id| {
+            self.fetch_version(id)
+        })?;
         let row_id = inner.next_row;
         inner.next_row += 1;
         inner.row_locks.insert((table_id, row_id), txn);
@@ -1771,7 +2103,9 @@ impl MvccEngine {
             .map(|op| matches!(op, WriteOp::Insert(_)));
         match own_kind {
             Some(true) => {
-                check_unique_and_lock(&mut inner, txn, table_id, Some(row_id), &data)?;
+                check_unique_and_lock(&mut inner, txn, table_id, Some(row_id), &data, &|id| {
+                    self.fetch_version(id)
+                })?;
                 txn_mut(&mut inner, txn)?
                     .writes
                     .insert((table_id, row_id), WriteOp::Insert(data));
@@ -1786,7 +2120,9 @@ impl MvccEngine {
                 if is_delete {
                     return Err(VaziError::not_found(format!("row {row_id} deleted in txn")));
                 }
-                check_unique_and_lock(&mut inner, txn, table_id, Some(row_id), &data)?;
+                check_unique_and_lock(&mut inner, txn, table_id, Some(row_id), &data, &|id| {
+                    self.fetch_version(id)
+                })?;
                 txn_mut(&mut inner, txn)?
                     .writes
                     .insert((table_id, row_id), WriteOp::Update(data));
@@ -1796,7 +2132,9 @@ impl MvccEngine {
         }
         acquire_row_lock(&mut inner, txn, table_id, row_id)?;
         check_write_target(&inner, txn, table_id, row_id, snapshot)?;
-        check_unique_and_lock(&mut inner, txn, table_id, Some(row_id), &data)?;
+        check_unique_and_lock(&mut inner, txn, table_id, Some(row_id), &data, &|id| {
+            self.fetch_version(id)
+        })?;
         txn_mut(&mut inner, txn)?
             .writes
             .insert((table_id, row_id), WriteOp::Update(data));
@@ -1838,7 +2176,8 @@ impl MvccEngine {
         // of the same key conflicts instead of racing the delete.
         if let Some(chain) = inner.chains.get(&(table_id, row_id)) {
             if let Some(v) = chain.iter().rev().find(|v| v.visible_at(snapshot)) {
-                let data = Arc::clone(&v.data);
+                let heap_id = v.heap_id;
+                let data = self.fetch_version(heap_id)?;
                 lock_unique_keys(&mut inner, txn, table_id, &data)?;
             }
         }
@@ -1904,7 +2243,7 @@ fn apply_own(out: &mut BTreeMap<u64, Record>, own: Vec<(u64, WriteOp)>) {
 }
 
 /// Latest committed version if the row is alive in the latest state.
-fn latest_committed(chain: &[Version]) -> Option<&Version> {
+fn latest_committed(chain: &Chain) -> Option<&Version> {
     chain.last().filter(|v| v.xmax_seq.is_none())
 }
 
@@ -2034,6 +2373,7 @@ fn check_unique_and_lock(
     table_id: u64,
     self_row: Option<u64>,
     data: &Record,
+    fetch: &dyn Fn(RecordId) -> Result<Arc<Record>>,
 ) -> Result<()> {
     for def in unique_indexes(inner, table_id) {
         let values = match index_values(data, &def.fields) {
@@ -2046,7 +2386,8 @@ fn check_unique_and_lock(
             }
             if let Some(chain) = inner.chains.get(&(table_id, row_id)) {
                 if let Some(v) = latest_committed(chain) {
-                    if let Some(other) = index_values(&v.data, &def.fields) {
+                    let other_data = fetch(v.heap_id)?;
+                    if let Some(other) = index_values(&other_data, &def.fields) {
                         if tuples_equal(&other, &values) {
                             return Err(VaziError::new(
                                 ErrorCode::DuplicateKey,
@@ -2081,10 +2422,38 @@ fn check_unique_and_lock(
     lock_unique_keys(inner, txn, table_id, data)
 }
 
-fn build_tree_from_chains(inner: &Inner, def: &IndexDef, tree: &mut BPlusTree<Vec<u8>, Vec<u64>>) {
+/// Fetch a payload during index registration, where the caller
+/// already holds the db lock and the API is infallible: an
+/// unreadable live version is storage corruption, reported loudly
+/// rather than building a silently incomplete index (which would
+/// break unique enforcement).
+fn fetch_for_index(db: &mut Database, heap_id: RecordId) -> Record {
+    match db.fetch_record(heap_id) {
+        Ok(Some(mut rec)) => {
+            strip_system_fields(&mut rec);
+            rec
+        }
+        Ok(None) => panic!(
+            "index build: version heap record {} missing from storage (corrupt database)",
+            heap_id.0
+        ),
+        Err(e) => panic!(
+            "index build: cannot fetch version heap record {}: {}",
+            heap_id.0, e.message
+        ),
+    }
+}
+
+fn build_tree_from_chains(
+    inner: &Inner,
+    def: &IndexDef,
+    tree: &mut BPlusTree<Vec<u8>, Vec<u64>>,
+    db: &mut Database,
+) {
     for ((_, row_id), chain) in inner.chains.range(table_range(def.table_id)) {
         if let Some(v) = latest_committed(chain) {
-            if let Some(key) = index_key(&v.data, &def.fields) {
+            let data = fetch_for_index(db, v.heap_id);
+            if let Some(key) = index_key(&data, &def.fields) {
                 let mut rows = tree.search(&key).cloned().unwrap_or_default();
                 if !rows.contains(row_id) {
                     rows.push(*row_id);
@@ -2135,7 +2504,12 @@ fn persist_one_index(inner: &mut Inner, db: &mut Database, id: u64) {
 /// serializable read-set validation, write-write validation
 /// (first-committer-wins), unique revalidation. Read-only commits
 /// pass trivially once the doom check has run.
-fn validate_commit(inner: &Inner, txn: TxnId, state: &TxnState) -> Result<()> {
+fn validate_commit(
+    inner: &Inner,
+    txn: TxnId,
+    state: &TxnState,
+    fetch: &dyn Fn(RecordId) -> Result<Arc<Record>>,
+) -> Result<()> {
     if let Some(msg) = &state.doomed {
         return Err(VaziError::new(
             ErrorCode::SerializationFailure,
@@ -2198,7 +2572,8 @@ fn validate_commit(inner: &Inner, txn: TxnId, state: &TxnState) -> Result<()> {
                         }
                         if let Some(chain) = inner.chains.get(&(*table_id, other_row)) {
                             if let Some(v) = latest_committed(chain) {
-                                if let Some(other) = index_values(&v.data, &def.fields) {
+                                let other_data = fetch(v.heap_id)?;
+                                if let Some(other) = index_values(&other_data, &def.fields) {
                                     if tuples_equal(&other, &values) {
                                         return Err(VaziError::new(
                                             ErrorCode::DuplicateKey,
@@ -2219,11 +2594,18 @@ fn validate_commit(inner: &Inner, txn: TxnId, state: &TxnState) -> Result<()> {
     Ok(())
 }
 
-/// One planned version change: ((table,row), old version stamped
-/// xmax, new version). New versions get their heap_id in phase 2.
-/// (key, stamped old, new, old-required) — old-required separates
-/// update/delete (target must exist) from insert (no old version).
-type VersionChange = ((u64, u64), Option<Version>, Option<Version>, bool);
+/// One planned version change. New versions get their heap_id in
+/// phase 2; `old_data` is fetched in phase 2 (for the xmax stamp
+/// rewrite and index-key removal at publish) — payloads are not
+/// retained in chains after publish (lazy versions).
+struct VersionChange {
+    key: (u64, u64),
+    old: Option<Version>,
+    old_data: Option<Record>,
+    new: Option<(Version, Record)>,
+    /// Separates update/delete (target must exist) from insert.
+    old_required: bool,
+}
 
 /// Commit phase 1b (under `inner.write()`, gate held): snapshot the
 /// old versions to stamp and build the new versions, consuming the
@@ -2243,43 +2625,49 @@ fn build_commit_plan(
             .chains
             .get(&(table_id, row_id))
             .and_then(|chain| chain.last().cloned());
-        match op {
-            WriteOp::Insert(data) => {
-                let v = Version {
+        let stamp = |old: Option<Version>| {
+            old.map(|mut o| {
+                o.xmax = Some(txn);
+                o.xmax_seq = Some(seq);
+                o
+            })
+        };
+        let new_version = |data: Record| {
+            (
+                Version {
                     heap_id: RecordId(0),
                     xmin: txn,
                     xmin_seq: seq,
                     xmax: None,
                     xmax_seq: None,
-                    data: Arc::new(data),
-                };
-                plan.push(((table_id, row_id), None, Some(v), false));
-            }
-            WriteOp::Update(data) => {
-                let old_v = old.map(|mut o| {
-                    o.xmax = Some(txn);
-                    o.xmax_seq = Some(seq);
-                    o
-                });
-                let v = Version {
-                    heap_id: RecordId(0),
-                    xmin: txn,
-                    xmin_seq: seq,
-                    xmax: None,
-                    xmax_seq: None,
-                    data: Arc::new(data),
-                };
-                plan.push(((table_id, row_id), old_v, Some(v), true));
-            }
-            WriteOp::Delete => {
-                let old_v = old.map(|mut o| {
-                    o.xmax = Some(txn);
-                    o.xmax_seq = Some(seq);
-                    o
-                });
-                plan.push(((table_id, row_id), old_v, None, true));
-            }
-        }
+                },
+                data,
+            )
+        };
+        let change = match op {
+            WriteOp::Insert(data) => VersionChange {
+                key: (table_id, row_id),
+                old: None,
+                old_data: None,
+                new: Some(new_version(data)),
+                old_required: false,
+            },
+            WriteOp::Update(data) => VersionChange {
+                key: (table_id, row_id),
+                old: stamp(old),
+                old_data: None,
+                new: Some(new_version(data)),
+                old_required: true,
+            },
+            WriteOp::Delete => VersionChange {
+                key: (table_id, row_id),
+                old: stamp(old),
+                old_data: None,
+                new: None,
+                old_required: true,
+            },
+        };
+        plan.push(change);
     }
     plan
 }
@@ -2293,23 +2681,28 @@ fn build_commit_plan(
 fn apply_commit_plan(db: &mut Database, plan: &mut [VersionChange]) -> Result<()> {
     let stxn = db.begin()?;
     let mut apply = |db: &mut Database| -> Result<()> {
-        for ((table_id, row_id), old_v, new_v, old_required) in plan.iter_mut() {
-            match (&*old_v, &mut *new_v, *old_required) {
-                (None, Some(v), false) => {
-                    v.heap_id = db.put(stxn, v.encode(*table_id, *row_id))?;
-                }
-                (Some(old), Some(v), _) => {
-                    db.update(stxn, old.heap_id, old.encode(*table_id, *row_id))?;
-                    v.heap_id = db.put(stxn, v.encode(*table_id, *row_id))?;
-                }
-                (Some(old), None, _) => {
-                    db.update(stxn, old.heap_id, old.encode(*table_id, *row_id))?;
-                }
-                (None, _, true) | (None, None, false) => {
-                    return Err(VaziError::internal(
-                        "update/delete target vanished at commit",
-                    ));
-                }
+        for change in plan.iter_mut() {
+            let (table_id, row_id) = change.key;
+            if change.old.is_none() && change.old_required {
+                return Err(VaziError::internal(
+                    "update/delete target vanished at commit",
+                ));
+            }
+            if let Some(old) = &change.old {
+                // Fetch the old payload to rewrite its heap record
+                // with the xmax stamp (payload itself unchanged).
+                let mut old_data = db.fetch_record(old.heap_id)?.ok_or_else(|| {
+                    VaziError::corrupt(format!(
+                        "version heap record {} missing from storage",
+                        old.heap_id.0
+                    ))
+                })?;
+                strip_system_fields(&mut old_data);
+                db.update(stxn, old.heap_id, old.encode(table_id, row_id, &old_data))?;
+                change.old_data = Some(old_data);
+            }
+            if let Some((v, data)) = &mut change.new {
+                v.heap_id = db.put(stxn, v.encode(table_id, row_id, data))?;
             }
         }
         db.commit(stxn)
@@ -2330,16 +2723,26 @@ fn publish_commit(inner: &mut Inner, seq: u64, plan: Vec<VersionChange>) {
     // scanning/cloning the whole index registry for every row.
     let mut defs_cache: std::collections::HashMap<u64, Vec<IndexDef>> =
         std::collections::HashMap::new();
-    for ((table_id, row_id), old_v, new_v, _) in plan {
-        let chain = inner.chains.entry((table_id, row_id)).or_default();
-        if let Some(old_v) = &old_v {
-            if let Some(last) = chain.last_mut() {
-                last.xmax = old_v.xmax;
-                last.xmax_seq = old_v.xmax_seq;
+    for change in plan {
+        let (table_id, row_id) = change.key;
+        match inner.chains.entry((table_id, row_id)) {
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                let chain = e.get_mut();
+                if let Some(old_v) = &change.old {
+                    if let Some(last) = chain.last_mut() {
+                        last.xmax = old_v.xmax;
+                        last.xmax_seq = old_v.xmax_seq;
+                    }
+                }
+                if let Some((v, _)) = &change.new {
+                    chain.push(v.clone());
+                }
             }
-        }
-        if let Some(v) = &new_v {
-            chain.push(v.clone());
+            std::collections::btree_map::Entry::Vacant(e) => {
+                if let Some((v, _)) = &change.new {
+                    e.insert(Chain::One(v.clone()));
+                }
+            }
         }
         // Index maintenance for this table.
         let defs = defs_cache.entry(table_id).or_insert_with(|| {
@@ -2353,13 +2756,13 @@ fn publish_commit(inner: &mut Inner, seq: u64, plan: Vec<VersionChange>) {
         for def in defs.clone() {
             if let Some(idx) = inner.indexes.get_mut(&def.id) {
                 idx.persisted = false; // tree changed; checkpoint must rewrite
-                if let Some(old_v) = &old_v {
-                    if let Some(key) = index_key(&old_v.data, &def.fields) {
+                if let Some(old_data) = &change.old_data {
+                    if let Some(key) = index_key(old_data, &def.fields) {
                         remove_row_from_key(&mut idx.tree, &key, row_id);
                     }
                 }
-                if let Some(new_v) = &new_v {
-                    if let Some(key) = index_key(&new_v.data, &def.fields) {
+                if let Some((_, new_data)) = &change.new {
+                    if let Some(key) = index_key(new_data, &def.fields) {
                         match idx.tree.get_mut(&key) {
                             Some(rows) => {
                                 if !rows.contains(&row_id) {
@@ -3075,5 +3478,62 @@ mod tests {
         // Idempotent when nothing is dead.
         let report = engine.vacuum_step(100).unwrap();
         assert_eq!((report.versions_removed, report.done), (0, true));
+    }
+
+    #[test]
+    fn lazy_versions_reopen_fetch_and_bounded_cache() {
+        let dir = temp_dir("lazy-reopen");
+        let rows: Vec<u64> = {
+            let engine = MvccEngine::open(&dir).unwrap();
+            engine.register_index(IndexDef {
+                id: 77,
+                name: "lazy_unique".into(),
+                table_id: 1,
+                fields: vec![FieldId(1000)],
+                unique: true,
+            });
+            let t = engine.begin(Isolation::ReadCommitted);
+            let mut rows = Vec::new();
+            for v in 0..50i64 {
+                rows.push(engine.insert(t, 1, rec(v)).unwrap());
+            }
+            engine.commit(t).unwrap();
+            engine.checkpoint().unwrap();
+            rows
+        };
+        // Reopen: chains are metadata only; payloads fetch lazily.
+        let engine = MvccEngine::open(&dir).unwrap();
+        assert_eq!(engine.cache.lock().unwrap().len(), 0);
+        // Tiny cache: eviction must never change results.
+        engine.cache.lock().unwrap().capacity = 4;
+        let t = engine.begin(Isolation::ReadCommitted);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(val(&engine.get(t, 1, *row).unwrap().unwrap()), i as i64);
+        }
+        assert!(engine.cache.lock().unwrap().len() <= 4);
+        assert_eq!(engine.scan(t, 1).unwrap().len(), 50);
+        engine.commit(t).unwrap();
+        // Unique enforcement after reopen fetches candidate payloads.
+        engine.register_index(IndexDef {
+            id: 77,
+            name: "lazy_unique".into(),
+            table_id: 1,
+            fields: vec![FieldId(1000)],
+            unique: true,
+        });
+        let t = engine.begin(Isolation::ReadCommitted);
+        let err = engine.insert(t, 1, rec(7)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::DuplicateKey);
+        engine.rollback(t).unwrap();
+        // Old snapshot still fetches the pre-update version.
+        let rr = engine.begin(Isolation::RepeatableRead);
+        let w = engine.begin(Isolation::ReadCommitted);
+        engine.update(w, 1, rows[3], rec(300)).unwrap();
+        engine.commit(w).unwrap();
+        assert_eq!(val(&engine.get(rr, 1, rows[3]).unwrap().unwrap()), 3);
+        engine.commit(rr).unwrap();
+        let t = engine.begin(Isolation::ReadCommitted);
+        assert_eq!(val(&engine.get(t, 1, rows[3]).unwrap().unwrap()), 300);
+        engine.commit(t).unwrap();
     }
 }

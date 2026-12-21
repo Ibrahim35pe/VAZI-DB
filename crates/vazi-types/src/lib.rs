@@ -1443,6 +1443,97 @@ pub fn decode_record(buf: &[u8]) -> Result<Record> {
     Ok(Record { fields })
 }
 
+/// Skip one encoded value body without allocating (lazy-versions open
+/// path): validates tag/structure bounds exactly like the decoder,
+/// including the array nesting cap, but materialises nothing.
+fn skip_value_body(r: &mut Reader, depth: usize) -> Result<()> {
+    if depth > MAX_VALUE_NESTING_DEPTH {
+        return Err(VaziError::encoding("value nesting too deep"));
+    }
+    let tag = r.u8()?;
+    match tag {
+        tags::NULL => {}
+        tags::BOOL | tags::INT16 => {
+            r.take(if tag == tags::BOOL { 1 } else { 2 })?;
+        }
+        tags::INT32 | tags::DATE | tags::FLOAT32 => {
+            r.take(4)?;
+        }
+        tags::INT64
+        | tags::UINT64
+        | tags::FLOAT64
+        | tags::TIME
+        | tags::TIMESTAMP
+        | tags::PERCENTAGE => {
+            r.take(8)?;
+        }
+        tags::DECIMAL => {
+            r.take(17)?;
+        }
+        tags::TEXT | tags::BINARY | tags::JSON | tags::EMAIL | tags::PHONE | tags::ENUM => {
+            r.bytes()?;
+        }
+        tags::UUID | tags::GEO => {
+            r.take(16)?;
+        }
+        tags::MONEY => {
+            r.take(19)?;
+        }
+        tags::ARRAY => {
+            let n = u32::from_le_bytes(r.take(4)?.try_into().unwrap());
+            if n > 1_000_000 {
+                return Err(VaziError::encoding("array too large"));
+            }
+            for _ in 0..n {
+                skip_value_body(r, depth + 1)?;
+            }
+        }
+        tags::INTERVAL => {
+            r.take(12)?;
+        }
+        tags::TIMESTAMPTZ => {
+            r.take(10)?;
+        }
+        tags::LENGTH | tags::WEIGHT | tags::TEMPERATURE | tags::DURATION => {
+            r.take(17)?;
+            r.bytes()?;
+        }
+        other => return Err(VaziError::encoding(format!("unknown value tag {other}"))),
+    }
+    Ok(())
+}
+
+/// Decode only `wanted` fields of an encoded record, skipping every
+/// other value without allocating it. Used by engine open to read
+/// MVCC metadata (kind/table/row/xmin/xmax) from heap records while
+/// leaving payloads on disk (lazy versions). Structure is validated
+/// to the same bounds as [`decode_record`]; skipped text/binary
+/// payloads are not UTF-8/content validated until actually fetched.
+pub fn decode_record_fields(buf: &[u8], wanted: &[FieldId]) -> Result<Record> {
+    let mut r = Reader { buf, pos: 0 };
+    let version = r.u8()?;
+    if version != ENCODING_VERSION {
+        return Err(VaziError::new(
+            vazi_core::ErrorCode::UnsupportedVersion,
+            format!("unsupported encoding version {version}"),
+        ));
+    }
+    let count = u32::from_le_bytes(r.take(4)?.try_into().unwrap());
+    let mut fields = BTreeMap::new();
+    for _ in 0..count {
+        let field = FieldId(u64::from_le_bytes(r.take(8)?.try_into().unwrap()));
+        if wanted.contains(&field) {
+            fields.insert(field, decode_value_body(&mut r)?);
+        } else {
+            skip_value_body(&mut r, 0)?;
+        }
+    }
+    if r.pos != buf.len() {
+        return Err(VaziError::encoding("trailing bytes after record"));
+    }
+    Ok(Record { fields })
+}
+
 /// Order-preserving decimal key: bytewise order == numeric order across
 /// scales (1.5 < 1.55 < 2, -2 < -1.5). Format: sign byte (0x00 neg,
 /// 0x80 zero, 0xFF pos), biased decimal exponent, normalised digits;
@@ -1818,6 +1909,27 @@ mod tests {
         // Prefix property.
         let prefix = encode_composite_key(&[Value::Int64(1)]);
         assert!(a.starts_with(&prefix));
+    }
+
+    #[test]
+    fn decode_record_fields_skips_unwanted_payloads() {
+        let rec = Record::new()
+            .set(FieldId(1), Value::Int64(7))
+            .set(FieldId(2), Value::Text("payload".repeat(1000)))
+            .set(
+                FieldId(3),
+                Value::Array(vec![Value::Int64(1), Value::Text("x".into())]),
+            )
+            .set(FieldId(4), Value::UInt64(42));
+        let buf = encode_record(&rec);
+        let meta = decode_record_fields(&buf, &[FieldId(1), FieldId(4)]).unwrap();
+        assert_eq!(meta.fields.len(), 2);
+        assert_eq!(meta.get(FieldId(1)), Some(&Value::Int64(7)));
+        assert_eq!(meta.get(FieldId(4)), Some(&Value::UInt64(42)));
+        // Truncation inside a skipped payload is still an error.
+        assert!(decode_record_fields(&buf[..buf.len() - 3], &[FieldId(1)]).is_err());
+        // Full decode is unchanged.
+        assert_eq!(decode_record(&buf).unwrap(), rec);
     }
 
     #[test]

@@ -813,6 +813,37 @@ impl BufferPool {
         Ok(data)
     }
 
+    /// Fetch a page, pin it for the duration of `f`, and return
+    /// `f`'s result without cloning the whole 8 KiB image (the
+    /// lazy-version point-read path copies only the record payload).
+    /// The closure must not call back into this pool.
+    pub fn with_pinned<R>(&mut self, id: PageId, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
+        if self.frames.contains_key(&id) {
+            self.stats.hits += 1;
+            self.touch(id);
+        } else {
+            self.stats.misses += 1;
+            self.make_room()?;
+            let data = self.pm.read_page(id)?;
+            self.tick += 1;
+            let tick = self.tick;
+            self.frames.insert(
+                id,
+                Frame {
+                    data,
+                    dirty: false,
+                    pin_count: 0,
+                    last_used: tick,
+                },
+            );
+        }
+        let frame = self.frames.get_mut(&id).unwrap();
+        frame.pin_count += 1;
+        let result = f(&frame.data);
+        frame.pin_count = frame.pin_count.saturating_sub(1);
+        Ok(result)
+    }
+
     pub fn unpin(&mut self, id: PageId) {
         if let Some(f) = self.frames.get_mut(&id) {
             f.pin_count = f.pin_count.saturating_sub(1);

@@ -19,7 +19,9 @@
 //! the events of a transaction whose data is durable. Delivery is
 //! therefore at-least-once for events that reached the log (resume by
 //! `seq`), not exactly-once end to end. Retention is currently
-//! unbounded; since Phase 13 each append persists only its own segment
+//! unbounded on disk; in RAM only segment metadata plus a bounded
+//! tail of recent events are kept (older events load from their
+//! segment blob on demand). Since Phase 13 each append persists only its own segment
 //! blob (`evora-changes-v1#<first_seq>`, O(new events) instead of
 //! rewriting the whole log), but log compaction/retention policy is
 //! still planned, not implemented. Pre-Phase-13 single-blob logs
@@ -164,16 +166,60 @@ pub fn push_pending(pending: &mut Vec<PendingChange>, next: PendingChange) {
     pending.push(next);
 }
 
-#[derive(Default)]
-struct ChangeState {
-    events: Vec<ChangeEvent>,
-    next_seq: u64,
+/// One persisted segment's seq range. Segment text lives in a
+/// storage blob and is loaded on demand; only this metadata (and a
+/// bounded tail of recent events) stays in RAM. Retaining every
+/// event in memory was a second RAM ceiling (~1 KiB/row measured
+/// during bulk load) on top of MVCC version payloads.
+#[derive(Debug, Clone)]
+struct SegmentMeta {
+    key: String,
+    first_seq: u64,
+    last_seq: u64,
 }
 
-/// In-memory view of the durable log + wait/notify for subscribers.
+/// Recent events kept in RAM; older events load from segments.
+const TAIL_CAPACITY: usize = 8192;
+
+#[derive(Default)]
+struct ChangeState {
+    segments: Vec<SegmentMeta>,
+    tail: Vec<ChangeEvent>,
+    next_seq: u64,
+    total: usize,
+}
+
+type SegmentLoader = std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// Disk-backed view of the durable log + wait/notify for
+/// subscribers. Events are persisted as segment blobs before
+/// publish (see `append`); reads older than the in-RAM tail load
+/// the covering segments through `loader`.
 pub struct ChangeLog {
     state: Mutex<ChangeState>,
     changed: Condvar,
+    loader: SegmentLoader,
+}
+
+/// (first_seq, last_seq, count) of a segment text, scanning only
+/// the seq field of each line (no value decoding).
+fn seq_range(text: &str) -> Option<(u64, u64, usize)> {
+    let mut first = None;
+    let mut last = 0u64;
+    let mut count = 0usize;
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(seq) = line.split('\t').next().and_then(|f| f.parse::<u64>().ok()) {
+            if first.is_none() {
+                first = Some(seq);
+            }
+            last = last.max(seq);
+            count += 1;
+        }
+    }
+    first.map(|f| (f, last, count))
 }
 
 impl ChangeLog {
@@ -181,46 +227,149 @@ impl ChangeLog {
         Self::from_segments(text, &[])
     }
 
-    /// Load the legacy single blob (if any) plus append segments
-    /// (`evora-changes-v1#<first_seq>` keys, any order).
+    /// Compatibility constructor from in-memory texts (tests and
+    /// legacy callers); production open uses `from_disk` so segment
+    /// texts are never all materialised.
     pub fn from_segments(legacy: Option<&str>, segments: &[(String, String)]) -> Result<Self> {
-        let mut events = match legacy {
-            Some(text) if !text.is_empty() => deserialize(text)?,
-            _ => Vec::new(),
-        };
-        let mut segment_events: Vec<ChangeEvent> = Vec::new();
-        for (_, text) in segments {
-            segment_events.extend(deserialize(text)?);
+        let mut map: std::collections::HashMap<String, String> = segments.iter().cloned().collect();
+        if let Some(text) = legacy {
+            map.insert(CHANGES_BLOB_KEY.to_string(), text.to_string());
         }
-        segment_events.sort_by_key(|e| e.seq);
-        events.extend(segment_events);
-        events.sort_by_key(|e| e.seq);
-        events.dedup_by_key(|e| e.seq);
-        let next_seq = events.last().map(|e| e.seq + 1).unwrap_or(1);
+        let keys: Vec<String> = segments.iter().map(|(k, _)| k.clone()).collect();
+        Self::from_disk(
+            legacy.is_some_and(|t| !t.is_empty()),
+            keys,
+            std::sync::Arc::new(move |key| map.get(key).cloned()),
+        )
+    }
+
+    /// Open from segment keys only: the loader fetches one
+    /// segment's text by blob key on demand. Only the legacy blob
+    /// (if any) and the last segment are scanned (seq fields only)
+    /// to establish `next_seq`; earlier segment ranges derive from
+    /// the next segment's first seq (seqs are contiguous).
+    pub fn from_disk(
+        legacy_present: bool,
+        mut segment_keys: Vec<String>,
+        loader: SegmentLoader,
+    ) -> Result<Self> {
+        segment_keys.sort();
+        segment_keys.dedup();
+        let mut segments: Vec<SegmentMeta> = Vec::new();
+        let mut total = 0usize;
+        if legacy_present {
+            if let Some(text) = loader(CHANGES_BLOB_KEY) {
+                if let Some((first, last, count)) = seq_range(&text) {
+                    segments.push(SegmentMeta {
+                        key: CHANGES_BLOB_KEY.to_string(),
+                        first_seq: first,
+                        last_seq: last,
+                    });
+                    total += count;
+                }
+            }
+        }
+        let firsts: Vec<u64> = segment_keys
+            .iter()
+            .filter_map(|key| {
+                key.rsplit('#')
+                    .next()
+                    .and_then(|suffix| suffix.parse::<u64>().ok())
+                    .map(|first| (key.clone(), first))
+            })
+            .map(|(_, first)| first)
+            .collect();
+        let parsed_keys: Vec<String> = segment_keys
+            .into_iter()
+            .filter(|key| {
+                key.rsplit('#')
+                    .next()
+                    .is_some_and(|suffix| suffix.parse::<u64>().is_ok())
+            })
+            .collect();
+        for (i, (key, first)) in parsed_keys.iter().zip(firsts.iter()).enumerate() {
+            let last = if i + 1 < firsts.len() {
+                firsts[i + 1].saturating_sub(1)
+            } else {
+                // Last segment: scan its seq fields for the true end.
+                match loader(key).and_then(|text| seq_range(&text)) {
+                    Some((_, last, _)) => last,
+                    None => *first,
+                }
+            };
+            if last >= *first {
+                total += (last - first + 1) as usize;
+            }
+            segments.push(SegmentMeta {
+                key: key.clone(),
+                first_seq: *first,
+                last_seq: last,
+            });
+        }
+        segments.sort_by_key(|s| s.first_seq);
+        // Legacy blob and segments should not overlap (segments start
+        // after the legacy log ends), but a crash-era duplicate range
+        // must not double-count: `since` dedups by seq, and total is
+        // corrected for a contiguous overlap here.
+        if segments.len() > 1 {
+            let legacy = &segments[0];
+            let next = &segments[1];
+            if legacy.key == CHANGES_BLOB_KEY && next.first_seq <= legacy.last_seq {
+                let overlap = legacy.last_seq.min(next.last_seq) - next.first_seq + 1;
+                total = total.saturating_sub(overlap as usize);
+            }
+        }
+        let next_seq = segments.iter().map(|s| s.last_seq + 1).max().unwrap_or(1);
         Ok(Self {
-            state: Mutex::new(ChangeState { events, next_seq }),
+            state: Mutex::new(ChangeState {
+                segments,
+                tail: Vec::new(),
+                next_seq,
+                total,
+            }),
             changed: Condvar::new(),
+            loader,
         })
     }
 
     pub fn latest_seq(&self) -> u64 {
         let state = self.state.lock().unwrap();
-        state.events.last().map(|e| e.seq).unwrap_or(0)
+        state.next_seq.saturating_sub(1)
     }
 
     pub fn commit_seq_at_timestamp(&self, micros: i64) -> u64 {
-        let state = self.state.lock().unwrap();
-        state
-            .events
-            .iter()
-            .filter(|e| e.committed_at_micros > 0 && e.committed_at_micros <= micros)
-            .map(|e| e.commit_seq)
-            .max()
-            .unwrap_or(0)
+        // Flashback path: scan segment texts on demand (transient),
+        // plus the in-RAM tail.
+        let (segments, tail) = {
+            let state = self.state.lock().unwrap();
+            (state.segments.clone(), state.tail.clone())
+        };
+        let tail_first = tail.first().map(|e| e.seq).unwrap_or(u64::MAX);
+        let mut best = 0u64;
+        for segment in &segments {
+            if segment.first_seq >= tail_first {
+                continue;
+            }
+            if let Some(text) = (self.loader)(&segment.key) {
+                if let Ok(events) = deserialize(&text) {
+                    for e in events {
+                        if e.committed_at_micros > 0 && e.committed_at_micros <= micros {
+                            best = best.max(e.commit_seq);
+                        }
+                    }
+                }
+            }
+        }
+        for e in &tail {
+            if e.committed_at_micros > 0 && e.committed_at_micros <= micros {
+                best = best.max(e.commit_seq);
+            }
+        }
+        best
     }
 
     pub fn len(&self) -> usize {
-        self.state.lock().unwrap().events.len()
+        self.state.lock().unwrap().total
     }
 
     pub fn is_empty(&self) -> bool {
@@ -228,21 +377,70 @@ impl ChangeLog {
     }
 
     /// Events with `seq > since`, optionally filtered by table
-    /// (case-insensitive), oldest first, at most `limit`.
+    /// (case-insensitive), oldest first, at most `limit`. Segments
+    /// older than the in-RAM tail are loaded on demand, in order,
+    /// stopping once `limit` matches are collected.
     pub fn since(&self, since: u64, table: Option<&str>, limit: usize) -> Vec<ChangeEvent> {
-        let state = self.state.lock().unwrap();
-        state
-            .events
-            .iter()
-            .filter(|e| e.seq > since)
-            .filter(|e| {
-                table
+        let (segments, tail) = {
+            let state = self.state.lock().unwrap();
+            (state.segments.clone(), state.tail.clone())
+        };
+        let tail_first = tail.first().map(|e| e.seq).unwrap_or(u64::MAX);
+        let matches = |e: &ChangeEvent| {
+            e.seq > since
+                && table
                     .map(|t| e.table.eq_ignore_ascii_case(t))
                     .unwrap_or(true)
-            })
-            .take(limit)
-            .cloned()
-            .collect()
+        };
+        let mut out: Vec<ChangeEvent> = Vec::new();
+        for segment in &segments {
+            if out.len() >= limit {
+                break;
+            }
+            if segment.last_seq <= since || segment.first_seq >= tail_first {
+                continue;
+            }
+            let text = (self.loader)(&segment.key).unwrap_or_else(|| {
+                panic!(
+                    "change log segment {} missing from storage (corrupt database)",
+                    segment.key
+                )
+            });
+            let events = deserialize(&text).unwrap_or_else(|e| {
+                panic!(
+                    "change log segment {} unreadable: {}",
+                    segment.key, e.message
+                )
+            });
+            for event in events {
+                // Segment may overlap the in-RAM tail (tail holds the
+                // newest events, which also live in their segments):
+                // segment copies at/after tail_first are served from
+                // the tail below, never twice. Seq dedup also covers
+                // a legacy/segment overlap range.
+                if event.seq >= tail_first {
+                    continue;
+                }
+                if out.last().is_some_and(|last| event.seq <= last.seq) {
+                    continue;
+                }
+                if matches(&event) {
+                    out.push(event);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        for event in tail {
+            if out.len() >= limit {
+                break;
+            }
+            if matches(&event) {
+                out.push(event);
+            }
+        }
+        out
     }
 
     /// Block until at least one event with `seq > since` exists or the
@@ -255,20 +453,12 @@ impl ChangeLog {
         timeout: Duration,
     ) -> Vec<ChangeEvent> {
         let deadline = std::time::Instant::now() + timeout;
-        let mut state = self.state.lock().unwrap();
+        // Latest seq already checked by since() and found to have no
+        // matching event (e.g. table filter): waiting must not
+        // busy-spin re-checking it until the deadline.
+        let mut checked_latest = since;
         loop {
-            let out: Vec<ChangeEvent> = state
-                .events
-                .iter()
-                .filter(|e| e.seq > since)
-                .filter(|e| {
-                    table
-                        .map(|t| e.table.eq_ignore_ascii_case(t))
-                        .unwrap_or(true)
-                })
-                .take(limit)
-                .cloned()
-                .collect();
+            let out = self.since(since, table, limit);
             if !out.is_empty() {
                 return out;
             }
@@ -276,8 +466,17 @@ impl ChangeLog {
             if now >= deadline {
                 return Vec::new();
             }
-            let (guard, _) = self.changed.wait_timeout(state, deadline - now).unwrap();
-            state = guard;
+            let state = self.state.lock().unwrap();
+            // Re-check under the lock so an append between since()
+            // and waiting cannot be missed (append notifies after
+            // publishing under the same lock).
+            let latest = state.next_seq.saturating_sub(1);
+            if latest > checked_latest {
+                checked_latest = latest;
+                drop(state);
+                continue;
+            }
+            let _ = self.changed.wait_timeout(state, deadline - now).unwrap();
         }
     }
 
@@ -325,7 +524,17 @@ impl ChangeLog {
             .collect();
         let segment_key = format!("{CHANGES_BLOB_KEY}#{:020}", new_events[0].seq);
         persist(&segment_key, &serialize(&new_events))?;
-        state.events.extend(new_events.iter().cloned());
+        state.segments.push(SegmentMeta {
+            key: segment_key,
+            first_seq: new_events[0].seq,
+            last_seq: seq - 1,
+        });
+        state.total += new_events.len();
+        state.tail.extend(new_events.iter().cloned());
+        if state.tail.len() > TAIL_CAPACITY {
+            let excess = state.tail.len() - TAIL_CAPACITY;
+            state.tail.drain(..excess);
+        }
         state.next_seq = seq;
         drop(state);
         self.changed.notify_all();
@@ -523,5 +732,66 @@ mod tests {
         );
         assert!(failed.is_err());
         assert_eq!(reopened.latest_seq(), 3);
+    }
+
+    #[test]
+    fn tail_eviction_reads_old_events_from_segments() {
+        // Disk-backed log: after the bounded tail evicts, old events
+        // still read correctly from their segment blobs, and reopen
+        // needs only segment keys.
+        let store = std::sync::Arc::new(Mutex::new(
+            std::collections::HashMap::<String, String>::new(),
+        ));
+        let loader_store = std::sync::Arc::clone(&store);
+        let log = ChangeLog::from_disk(
+            false,
+            Vec::new(),
+            std::sync::Arc::new(move |key| loader_store.lock().unwrap().get(key).cloned()),
+        )
+        .unwrap();
+        for batch in 0..10u64 {
+            let pending: Vec<PendingChange> = (0..1000u64)
+                .map(|i| pending(ChangeOp::Insert, batch * 1000 + i + 1, i as i64))
+                .collect();
+            let store2 = std::sync::Arc::clone(&store);
+            log.append(pending, batch + 1, batch + 1, None, |key, text| {
+                store2
+                    .lock()
+                    .unwrap()
+                    .insert(key.to_string(), text.to_string());
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(log.len(), 10_000);
+        assert_eq!(log.latest_seq(), 10_000);
+        assert!(log.state.lock().unwrap().tail.len() <= TAIL_CAPACITY);
+        let first = log.since(0, None, 5);
+        assert_eq!(first.len(), 5);
+        assert_eq!(first[0].seq, 1);
+        let middle = log.since(5_000, None, 3);
+        assert_eq!(middle[0].seq, 5_001);
+        // Reopen from keys only.
+        let keys: Vec<String> = store.lock().unwrap().keys().cloned().collect();
+        let loader_store = std::sync::Arc::clone(&store);
+        let reopened = ChangeLog::from_disk(
+            false,
+            keys,
+            std::sync::Arc::new(move |key| loader_store.lock().unwrap().get(key).cloned()),
+        )
+        .unwrap();
+        assert_eq!(reopened.len(), 10_000);
+        assert_eq!(reopened.latest_seq(), 10_000);
+        assert_eq!(reopened.since(9_998, None, 10).len(), 2);
+        assert_eq!(reopened.since(0, None, 2)[1].seq, 2);
+        // No duplicates across segment/tail boundary.
+        let all = log.since(0, None, 20_000);
+        assert_eq!(all.len(), 10_000);
+        assert!(all.windows(2).all(|w| w[1].seq == w[0].seq + 1));
+        // Table filter with newer non-matching events must wait out
+        // the timeout, not busy-spin (returns empty either way; the
+        // spin would burn CPU for the whole timeout).
+        let waited = log.wait_since(0, Some("other"), 10, Duration::from_millis(50));
+        assert!(waited.is_empty());
     }
 }

@@ -1,6 +1,6 @@
 # VAZI-DB — known limits (honest list)
 
-Last updated: 2026-12-21 (production-hardening Phase 5).
+Last updated: 2026-12-21 (lazy versions after production-hardening Phase 5).
 This page states plainly what VAZI-DB does **not** do yet, or does
 only within bounds. If a claim elsewhere contradicts this page, this
 page wins and the other text is a bug. Sources:
@@ -15,36 +15,44 @@ whose schema-evolution core is its strength; not yet a production
 replacement for PostgreSQL/MySQL, not a proven multi-host
 distributed database, and not an analytical engine.
 
-## Memory and scale (the biggest limit)
+## Memory and scale
 
-- MVCC version chains and indexes are **resident in RAM**. Measured
-  Phase 4 (2026-12-21, shared VM, `items` table): **≈2.9 KiB RSS per
-  row** after load (361 MiB @100k rows, 2,873 MiB @1M rows).
-- **10M rows did not complete** on the 8 GiB benchmark VM: load was
-  aborted by the RSS guard after 1,460,000 rows at ≈4.2 GiB RSS.
-  Extrapolating the two measured points, 10M rows would need
-  ≈29 GiB. There are no 10M VAZI numbers; none are estimated in the
-  benchmark tables.
-- Lazy versions via the buffer pool (metadata-only RAM) are designed
-  (Phase 2) but **not implemented**. Practical dataset size today is
-  bounded by RAM, with headroom for version history.
-- Reopen/recovery rebuilds version chains and indexes in RAM:
-  3.2 s @100k rows, **36.8 s @1M rows** (clean restart; SQLite ~ms,
-  PostgreSQL ~3 s process restart in the same run).
-- Disk footprint is large: 697 MiB @1M rows vs SQLite 51 MiB (13.6×)
-  and PostgreSQL 101 MiB in the same run (triple write:
-  WAL + heap + change-log, plus record encoding). Shrinking it needs
-  a format/downgrade decision that has not been taken.
-- Load throughput 6.0–6.7k rows/s vs 34–58k for the comparators in
-  that run; write/txn throughput is fsync-bound for everyone and
-  VAZI is roughly 2× behind (extra fsync per commit; merging the
-  change-log into the storage transaction is future work).
-- Index `COUNT` scans materialise matching rows (no index-only
-  path): 598/s @100k, 38/s @1M vs SQLite 34k/3.1k.
-- Concurrent readers scale **negatively** in the Phase 4 run
-  (4 readers slower than 1: read-path lock contention). Joins are
-  ~5× behind SQLite, ~10× behind PostgreSQL there. Point reads are
-  the competitive path (59.7k ops/s embedded @100k).
+- **Lazy versions are implemented** (2026-12-21,
+  `docs/LAZY_VERSIONS_DESIGN.md`): MVCC chains keep metadata only
+  in RAM; version payloads fetch through the storage buffer pool
+  (default 1024 pages = 8 MiB) with a bounded payload cache
+  (default 16,384 records, `VAZI_VERSION_CACHE_RECORDS`). Blob
+  texts and the change log are likewise disk-backed (segment
+  metadata + an 8,192-event tail in RAM). Measured after, same
+  suite/VM class (shared, contended; single runs): RSS after load
+  **139 MiB @100k rows** (was 353) and **540 MiB @1M rows** (was
+  2,873); peak RSS 403 MiB @100k, 2,748 MiB @1M (analytic scans
+  and recovery still materialise result rows). Metadata +
+  indexes still grow ~0.45 KiB/row between those scales, so RAM
+  still bounds dataset size — at a far higher ceiling.
+- 10M rows: see `docs/LAZY_VERSIONS_DESIGN.md` for the load-probe
+  attempt and its measured outcome; the full Phase 4 suite at
+  10M (analytic workloads included) has not been run.
+- Reopen/recovery is **not** improved yet: 4.2 s @100k rows,
+  56.2 s @1M rows in the lazy run (WAL replay of the un-checkpointed
+  load + `COUNT(*)` fetching payloads; clean restart). Checkpoint
+  before shutdown and an index-only count path are future work.
+- Disk footprint is large: ~697 MiB @1M rows vs SQLite 51 MiB
+  (13.6×) and PostgreSQL 101 MiB in the Phase 4 run (triple write:
+  WAL + heap + change-log, plus record encoding). Shrinking it
+  needs a format/downgrade decision that has not been taken.
+- Load throughput in the lazy runs was 2.8–2.9k rows/s on a
+  contended shared VM (Phase 4 measured 6.0–6.7k); write/txn
+  throughput is fsync-bound for everyone and VAZI is roughly 2×
+  behind (extra fsync per commit; merging the change-log into the
+  storage transaction is future work).
+- Payload-fetching scans are slower than the old all-in-RAM
+  engine: point reads 15.5k ops/s @100k / 10.7k @1M in the lazy
+  runs (Phase 4: 59.7k / 40.3k, less contended VM), index `COUNT`
+  still materialises matching rows (no index-only path), and
+  GROUP BY/JOIN full scans decode every payload (~7 s per 1M-row
+  scan in the lazy run). Parallel payload decode and index-only
+  count are the documented next steps.
 - Benchmark caveats: single run per workload on a shared VM,
   PostgreSQL defaults, no dedicated-hardware or long-soak claims.
   See the benchmark doc for methodology before quoting numbers.

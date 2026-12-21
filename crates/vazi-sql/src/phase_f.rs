@@ -648,7 +648,7 @@ impl VaziDb {
                 .collect();
             let rows = self
                 .engine
-                .scan_at_commit_seq(table.id, commit_seq)
+                .scan_at_commit_seq(table.id, commit_seq)?
                 .into_iter()
                 .map(|(_, record)| {
                     table

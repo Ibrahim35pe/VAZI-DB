@@ -210,7 +210,7 @@ pub struct DatabaseConfig {
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
-            buffer_pool_pages: 256,
+            buffer_pool_pages: 1024,
             encryption: None,
             encryption_kdf_params: Argon2Params::default(),
             max_record_bytes: MAX_RECORD_BYTES,
@@ -290,15 +290,16 @@ impl DatabaseConfig {
     /// WAL frame compression from `VAZI_WAL_COMPRESSION`
     /// (`off`/`false`/`0`/`no` disables; anything else, including
     /// unset, keeps the default on).
-    /// Buffer pool capacity from `VAZI_BUFFER_POOL_PAGES` (Phase 2:
-    /// was fixed at 256 pages = 2 MiB with no way to tune it).
+    /// Buffer pool capacity from `VAZI_BUFFER_POOL_PAGES` (default
+    /// 1024 pages = 8 MiB since lazy versions made the pool the
+    /// payload cache; Phase 2 made it tunable).
     /// Invalid/out-of-range values fall back to the default.
     pub fn buffer_pool_pages_from_env() -> usize {
         std::env::var("VAZI_BUFFER_POOL_PAGES")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|n| (16..=1_048_576).contains(n))
-            .unwrap_or(256)
+            .unwrap_or(1024)
     }
 
     pub fn wal_compression_from_env() -> bool {
@@ -1600,7 +1601,93 @@ impl Database {
         }
     }
 
+    /// Encoded record bytes behind a heap slot payload (resolving an
+    /// overflow stub), validating the slot's record id and the
+    /// overflow CRC exactly as `decode_payload` does.
+    fn payload_encoded(&mut self, payload: &[u8], record_id: RecordId) -> Result<Vec<u8>> {
+        if payload.len() < 8
+            || RecordId(u64::from_le_bytes(payload[0..8].try_into().unwrap())) != record_id
+        {
+            return Err(VaziError::corrupt(format!(
+                "record {}: slot payload id mismatch",
+                record_id.0
+            )));
+        }
+        if is_overflow_stub(payload) {
+            let (total, first, crc) = parse_stub(payload)?;
+            let bytes = self.read_overflow_chain(first, total)?;
+            if crc32(&bytes) != crc {
+                return Err(VaziError::corrupt(format!(
+                    "record {}: overflow chain CRC mismatch",
+                    record_id.0
+                )));
+            }
+            Ok(bytes)
+        } else {
+            Ok(payload[8..].to_vec())
+        }
+    }
+
     pub fn get(&mut self, record_id: RecordId) -> Result<Option<Record>> {
+        self.get_inner(record_id, self.promote_on_access)
+    }
+
+    /// Fetch one record through the buffer pool WITHOUT promoting a
+    /// cold-tier record back to the heap (lazy versions): a read
+    /// must not turn into a heap write + manifest flush. Explicit
+    /// promotion stays available via `promote_records`.
+    pub fn fetch_record(&mut self, record_id: RecordId) -> Result<Option<Record>> {
+        self.get_inner(record_id, false)
+    }
+
+    /// Batch form of [`Database::fetch_record`], in argument order.
+    /// Heap records are grouped by page so each buffer-pool page is
+    /// pinned once per batch (table scans fetch thousands of rows
+    /// from the same pages); cold records fetch individually and
+    /// are not promoted.
+    pub fn fetch_records(&mut self, record_ids: &[RecordId]) -> Result<Vec<Option<Record>>> {
+        let _ = self.drain_pending_apply();
+        let mut out: Vec<Option<Record>> = Vec::with_capacity(record_ids.len());
+        out.resize_with(record_ids.len(), || None);
+        let mut by_page: std::collections::BTreeMap<PageId, Vec<(usize, u16, RecordId)>> =
+            std::collections::BTreeMap::new();
+        for (i, rid) in record_ids.iter().enumerate() {
+            if self.cold.contains(*rid) {
+                let encoded = self
+                    .cold
+                    .fetch(*rid)?
+                    .ok_or_else(|| VaziError::corrupt("cold index without segment entry"))?;
+                out[i] = Some(decode_record(&encoded)?);
+            } else if let Some((page_id, slot)) = self.index.get(rid).copied() {
+                by_page.entry(page_id).or_default().push((i, slot, *rid));
+            }
+        }
+        for (page_id, slots) in by_page {
+            let payloads: Vec<(usize, RecordId, Option<Vec<u8>>)> =
+                self.pool.with_pinned(page_id, |img| {
+                    slots
+                        .iter()
+                        .map(|(i, slot, rid)| {
+                            (*i, *rid, page::get_record(img, *slot).map(|p| p.to_vec()))
+                        })
+                        .collect()
+                })?;
+            for (i, rid, payload) in payloads {
+                match payload {
+                    Some(payload) => out[i] = Some(self.decode_payload(&payload, rid)?),
+                    None => {
+                        return Err(VaziError::corrupt(format!(
+                            "record {}: index points at dead slot",
+                            rid.0
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn get_inner(&mut self, record_id: RecordId, promote_cold: bool) -> Result<Option<Record>> {
         // Best-effort: land any disk-full-deferred committed ops
         // now that space may have been freed. While still full,
         // prior committed data stays readable.
@@ -1616,7 +1703,7 @@ impl Database {
                 .fetch(record_id)?
                 .ok_or_else(|| VaziError::corrupt("cold index without segment entry"))?;
             let record = decode_record(&encoded)?;
-            if self.promote_on_access {
+            if promote_cold {
                 let was_deferred = self.cold_deferred;
                 self.cold_deferred = true;
                 let result = self.apply_put_encoded(record_id, &encoded);
@@ -1632,9 +1719,9 @@ impl Database {
             Some(loc) => *loc,
             None => return Ok(None),
         };
-        let img = self.pool.fetch(page_id)?;
-        let result = page::get_record(&img, slot).map(|payload| payload.to_vec());
-        self.pool.unpin(page_id);
+        let result = self.pool.with_pinned(page_id, |img| {
+            page::get_record(img, slot).map(|payload| payload.to_vec())
+        })?;
         match result {
             Some(payload) => Ok(Some(self.decode_payload(&payload, record_id)?)),
             None => Err(VaziError::corrupt(format!(
@@ -1705,6 +1792,71 @@ impl Database {
         for rid in self.cold.record_ids() {
             if let Some(encoded) = self.cold.fetch(rid)? {
                 f(rid, decode_record(&encoded)?)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Streaming scan over encoded record bytes (lazy versions):
+    /// like `scan_each`, but the callback receives the encoded
+    /// record (`vazi_types::encode_record` form) so callers can
+    /// extract metadata fields without materialising every payload
+    /// record. Overflow chains are resolved and CRC-checked; cold
+    /// records are decompressed and not promoted.
+    pub fn scan_each_encoded<F: FnMut(RecordId, &[u8]) -> Result<()>>(
+        &mut self,
+        mut f: F,
+    ) -> Result<()> {
+        let _ = self.drain_pending_apply();
+        let mut by_page: std::collections::BTreeMap<PageId, Vec<(u16, RecordId)>> =
+            std::collections::BTreeMap::new();
+        for (rid, (page_id, slot)) in &self.index {
+            by_page.entry(*page_id).or_default().push((*slot, *rid));
+        }
+        for (page_id, mut slots) in by_page {
+            slots.sort();
+            // Non-overflow records are handed to the callback as a
+            // slice of the pinned page image (no payload copy);
+            // overflow stubs are collected and resolved after unpin.
+            let mut stubs: Vec<(RecordId, Vec<u8>)> = Vec::new();
+            let result = self.pool.with_pinned(page_id, |img| {
+                for (slot, rid) in &slots {
+                    match page::get_record(img, *slot) {
+                        Some(payload) => {
+                            if payload.len() < 8
+                                || RecordId(u64::from_le_bytes(payload[0..8].try_into().unwrap()))
+                                    != *rid
+                            {
+                                return Err(VaziError::corrupt(format!(
+                                    "record {}: slot payload id mismatch",
+                                    rid.0
+                                )));
+                            }
+                            if is_overflow_stub(payload) {
+                                stubs.push((*rid, payload.to_vec()));
+                            } else {
+                                f(*rid, &payload[8..])?;
+                            }
+                        }
+                        None => {
+                            return Err(VaziError::corrupt(format!(
+                                "record {}: index points at dead slot",
+                                rid.0
+                            )));
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            result?;
+            for (rid, payload) in stubs {
+                let encoded = self.payload_encoded(&payload, rid)?;
+                f(rid, &encoded)?;
+            }
+        }
+        for rid in self.cold.record_ids() {
+            if let Some(encoded) = self.cold.fetch(rid)? {
+                f(rid, &encoded)?;
             }
         }
         Ok(())
