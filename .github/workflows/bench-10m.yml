@@ -1,0 +1,178 @@
+# VAZI-DB 10M-row load test on GitHub Actions.
+#
+# Why: the local VM ran out of available RAM during the 10M attempt
+# (stopped by the RSS guard at 848k rows; see
+# docs/LAZY_10M_ATTEMPT_2026-12-21.md). A GitHub-hosted
+# ubuntu-latest runner has ~16 GiB RAM, enough for the estimated
+# ~4 GiB RSS at 10M rows (estimate from measured 0.41 KiB/row slope,
+# not a measurement above 848k).
+#
+# Runs automatically when this file is uploaded/pushed (the path
+# pattern also matches phone-renamed copies like "bench-10m (1).yml"),
+# and manually via workflow_dispatch.
+#
+# This measures LOAD + RSS + reopen/COUNT only (lazy_load_probe),
+# not the full perf_suite analytic workloads. It fails loudly if
+# the load does not complete all rows.
+
+name: Bench 10M rows
+
+on:
+  push:
+    paths:
+      - ".github/workflows/bench-10m*.yml"
+  workflow_dispatch:
+    inputs:
+      rows:
+        description: "Rows to load"
+        required: false
+        default: "10000000"
+      rss_limit_kb:
+        description: "RSS guard limit in kB (0 = no limit)"
+        required: false
+        default: "12582912"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-10m-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  ROWS: ${{ inputs.rows || '10000000' }}
+  # 12 GiB guard on a ~16 GiB runner: leaves headroom for the OS
+  # and build tools while still proving the ~4 GiB estimate.
+  RSS_LIMIT_KB: ${{ inputs.rss_limit_kb || '12582912' }}
+
+jobs:
+  bench-10m:
+    name: Load ${{ inputs.rows || '10000000' }} rows (lazy versions)
+    runs-on: ubuntu-latest
+    # Load at the locally measured ~5k rows/s is ~35 min for 10M,
+    # plus reopen+COUNT. 240 min leaves generous headroom.
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Runner resources (before)
+        run: |
+          echo "== CPU =="; nproc
+          echo "== Memory =="; free -h
+          echo "== Disk =="; df -h .
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build lazy_load_probe (release)
+        run: cargo build --release -p vazi-sql --example lazy_load_probe
+
+      - name: Load rows
+        run: |
+          mkdir -p bench-results
+          echo "Loading $ROWS rows, RSS guard ${RSS_LIMIT_KB} kB"
+          # Live tee: run #1 (2026-12-21) was SIGTERM'd by the runner
+          # after 27 min and produced no artifact/log at all, so the
+          # progress checkpoints must reach the job log as they happen.
+          VAZI_PERF_RSS_LIMIT_KB="$RSS_LIMIT_KB" \
+            ./target/release/examples/lazy_load_probe \
+              --rows "$ROWS" \
+              --dir "$RUNNER_TEMP/vazi-bench-10m" \
+            2>&1 | tee bench-results/lazy_load_probe.log &
+          # Disk/memory monitor: triple-write disk growth is the
+          # suspected runner-kill cause; record it every minute.
+          ( while true; do echo "[monitor] $(date -u +%H:%M:%S) $(df -h "$RUNNER_TEMP" | tail -1) $(free -m | awk 'NR==2{print "mem_used_mb="$3" mem_free_mb="$4}')"; sleep 60; done ) &
+          probe_pid=$!
+          peak_kb=0
+          while kill -0 "$probe_pid" 2>/dev/null; do
+            rss_kb=$(awk '/^VmRSS:/ {print $2}' "/proc/$probe_pid/status" 2>/dev/null || echo 0)
+            if [ "${rss_kb:-0}" -gt "$peak_kb" ]; then peak_kb=$rss_kb; fi
+            sleep 5
+          done
+          set +e
+          wait "$probe_pid"
+          probe_exit=$?
+          set -e
+          cat bench-results/lazy_load_probe.log
+          echo "$peak_kb" > bench-results/peak_rss_kb.txt
+          echo "Peak sampled RSS: ${peak_kb} kB, probe exit: ${probe_exit}"
+          exit "$probe_exit"
+
+      - name: Verify completion and summarise
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys
+
+          rows_target = int(os.environ["ROWS"])
+          log = open("bench-results/lazy_load_probe.log").read()
+
+          # The probe prints one JSON line: success or aborted.
+          result = None
+          for line in log.splitlines():
+              line = line.strip()
+              if line.startswith('{"kind":'):
+                  result = json.loads(line)
+          if result is None:
+              print("FAIL: no result JSON from lazy_load_probe")
+              sys.exit(1)
+          if result.get("kind") != "lazy_load_probe":
+              print(f"FAIL: load did not complete: {result}")
+              sys.exit(1)
+          if result.get("rows") != rows_target:
+              print(f"FAIL: rows {result.get('rows')} != target {rows_target}")
+              sys.exit(1)
+
+          # Peak RSS sampled by the load step, if present.
+          peak_kb = None
+          try:
+              peak_kb = int(open("bench-results/peak_rss_kb.txt").read().strip()) or None
+          except (OSError, ValueError):
+              pass
+          # Sampling can miss the final peak; never report below the
+          # probe's own RSS-after-load reading.
+          peak_kb = max(peak_kb or 0, result["rss_after_load_kb"])
+
+          summary = {
+              "rows": result["rows"],
+              "load_secs": result["load_secs"],
+              "load_rows_per_s": result["load_rows_per_s"],
+              "rss_after_load_kb": result["rss_after_load_kb"],
+              "rss_after_load_mib": round(result["rss_after_load_kb"] / 1024, 1),
+              "peak_rss_kb": peak_kb,
+              "peak_rss_mib": round(peak_kb / 1024, 1) if peak_kb else None,
+              "recovery_reopen_count_secs": result["recovery_reopen_count_secs"],
+          }
+          with open("bench-results/summary.json", "w") as f:
+              json.dump(summary, f, indent=2)
+
+          lines = [
+              "## VAZI-DB 10M-row load test",
+              "",
+              f"- Rows loaded: **{summary['rows']:,}**",
+              f"- Load time: **{summary['load_secs']:.1f} s** "
+              f"({summary['load_rows_per_s']:,.0f} rows/s)",
+              f"- RSS after load: **{summary['rss_after_load_mib']} MiB**",
+              f"- Peak RSS: **{summary['peak_rss_mib']} MiB**",
+              f"- Reopen + COUNT: **{summary['recovery_reopen_count_secs']:.1f} s**",
+          ]
+          text = "\n".join(lines) + "\n"
+          print(text)
+          with open("bench-results/summary.md", "w") as f:
+              f.write(text)
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a") as f:
+                  f.write(text)
+          PY
+          echo "== Disk used by database =="
+          du -sh "$RUNNER_TEMP/vazi-bench-10m" | tee bench-results/disk.txt
+          echo "== Runner resources (after) =="
+          free -h; df -h .
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-10m-results
+          path: bench-results/
+          if-no-files-found: warn
