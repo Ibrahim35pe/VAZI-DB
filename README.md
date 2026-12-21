@@ -37,10 +37,45 @@ cryptography/TLS (Argon2id, ChaCha20-Poly1305, rustls — see SECURITY.md).
 > SDK + 21 TypeScript integration + 7 Prisma-adapter tests +
 > 143-check ODBC harness, plus a 10-check real-browser test and the
 > 17-check demo-game end-to-end verification).
+> **Production-hardening mission (2026-12-21), five phases approved
+> phase by phase:** (1) critical security & data integrity —
+> loopback-only plaintext by default, dual meta pages, index/snapshot
+> race root-fixed; (2) memory & storage — lock split, streaming open,
+> 100k-row reopen 239.1 s → 1.7 s; (3) distributed — per-node Raft
+> identity, pooled mTLS transport, pre-vote/CheckQuorum, streaming
+> snapshots, LSN replication; (4) measured performance vs SQLite and
+> PostgreSQL 16 on the same machine; (5) release readiness —
+> permission/change-feed leak fixes, pre-auth DoS caps, cargo-audit
+> clean, 1.2M fuzz cases. Then **lazy versions** cut 1M-row RSS from
+> **2,873 MiB to 540 MiB**, bare `COUNT(*)` now answers from MVCC
+> metadata without materialising rows, a **10,000,000-row load
+> completed on GitHub Actions** (RSS 7,129,920 kB, disk 4,725 MiB,
+> 5,258 s — the full green load+reopen+count run is **not yet
+> proven**), two real devices replicated over Tailscale (phone
+> primary → VM standby), and GitHub CI #47 passed all 16 jobs.
 > **v0.1.0 Rust crates are published on crates.io** (all 17 crates,
 > 2026-12-21). npm / PyPI / Docker Hub and other registries are not
 > published yet.
 > Known limits are listed plainly [below](#honest-status--limits).
+
+### Proof, at a glance (2026-12-21)
+
+| Claim | Evidence | Honest boundary |
+|---|---|---|
+| Schema evolution with old + new clients live | Automated §27 demo + Compatibility Fabric tests | — |
+| All 17 Rust crates published | crates.io, v0.1.0, 2026-12-21 | Other registries not yet published |
+| Full CI green | GitHub Actions CI #47, all 16 jobs, 8m34s | — |
+| Memory after lazy versions | 1M rows RSS **2,873 MiB → 540 MiB** | Metadata still RAM-resident |
+| 10,000,000-row load | GitHub Actions: RSS 7,129,920 kB, disk 4,725 MiB, 5,258 s | Full green load+reopen+count run **not yet proven** |
+| Two real devices | Phone primary → VM standby over Tailscale, row replicated | 2 devices, async, no Raft failover proof |
+| First real app | Arabic RTL e-commerce store on embedded Vazi, 19/19 e2e checks | On-phone run pending owner verdict |
+
+**Contents:** [Problem](#the-problem) · [Central idea](#the-central-idea) ·
+[Architecture](#architecture) · [Features](#features) ·
+[Quickstart](#quickstart) · [SDKs](#sdks--honest-status) ·
+[Benchmarks](#measured-benchmarks) ·
+[Honest status & limits](#honest-status--limits) ·
+[Documentation](#documentation)
 
 <!-- The promo video and poster ship with the release/folder; the paths below
      are referenced ahead of that binary delivery. -->
@@ -115,8 +150,10 @@ an isolated copy before they touch real data.
 workloads, or production use that needs registry-published packages —
 v0.1.0 is pre-production (Rust crates on crates.io, other registries
 pending); WAL replication is manual
-failover, while opt-in Raft consensus mode is tested on local nodes
-but not yet proven across real multi-device/multi-region deployments
+failover, two-device async replication is proven over Tailscale
+(phone primary → VM standby), while opt-in Raft consensus mode is
+tested on local nodes but not yet proven across real
+multi-device/multi-region deployments
 (limits stated plainly in
 [Honest status & limits](#honest-status--limits)). Each developer runs
 their own instance and data; on a shared server, users/roles/grants
@@ -378,10 +415,35 @@ The strongest features in 30 seconds — Compatibility Fabric, Verified Evolutio
   [docs/BRANCHING_VERIFICATION.md](docs/BRANCHING_VERIFICATION.md),
   [docs/UNIFIED_MULTIMODEL.md](docs/UNIFIED_MULTIMODEL.md)
 - Release engineering: full CI for all 10 SDKs + JDBC/ODBC + Docker
-  ([docs/CI.md](docs/CI.md); run #3 passed all 16 jobs), production
+  ([docs/CI.md](docs/CI.md); run #47 passed all 16 jobs), production
   Dockerfile/compose, publishing metadata +
   checklist ([packaging/PUBLISHING.md](packaging/PUBLISHING.md)),
   Prisma runtime adapter (tested vs real server; real-Prisma check in CI)
+
+**Production hardening (2026-12-21)** — five approved phases, see
+[docs/ENGINEERING_REVIEW_2026-12-20.md](docs/ENGINEERING_REVIEW_2026-12-20.md),
+[docs/LAZY_VERSIONS_DESIGN.md](docs/LAZY_VERSIONS_DESIGN.md),
+[docs/LAZY_10M_ATTEMPT_2026-12-21.md](docs/LAZY_10M_ATTEMPT_2026-12-21.md)
+- Security & integrity: non-loopback plaintext refused by default
+  (TLS required), dual meta pages with generation+CRC recovery,
+  Argon2id concurrency/rate limits, fault injection behind an
+  off-by-default feature
+- Memory & storage: **lazy versions** — version metadata only in RAM,
+  row data fetched through the buffer pool; 1M-row RSS
+  **2,873 MiB → 540 MiB**; bare `SELECT COUNT(*)` answered from MVCC
+  metadata, no row materialisation
+- Distributed: per-node Raft identity, pooled TCP transport with real
+  mTLS, pre-vote/CheckQuorum, streaming snapshots, LSN replication
+  with promotion checks, network sharding with SQL routing;
+  **two-device proof**: a row written on a phone (Termux primary)
+  appeared on a VM standby via Tailscale replication
+- Scale proof: **10,000,000 rows loaded on GitHub Actions**
+  (RSS 7,129,920 kB ≈ 6.8 GiB, disk 4,725 MiB, 5,258 s); the full
+  green load+reopen+count run is not yet proven — stated plainly
+- First real application: an Arabic RTL e-commerce store built on
+  embedded Vazi only (Arabic FTS search, cart, cash-on-delivery
+  orders, phone accounts, admin panel, live schema-evolution demo;
+  19/19 end-to-end checks including restart persistence)
 
 **Access**
 - VZP/1 native binary protocol (revision pin, prepared statements, streamed
@@ -464,8 +526,8 @@ alternatively create users first with `vazi user create <data-dir>
 The shipped `dist/` binaries in this folder are Linux binaries built and
 tested on the build machine. Windows and macOS use the same Rust source and
 Cargo commands; their release builds are configured in CI, but this folder
-does not claim a locally tested Windows/macOS binary. Termux/Android is a
-source-build path and is **untested** here.
+does not claim a locally tested Windows/macOS binary. Termux/Android binaries are built for aarch64 and **proven running
+on a real phone** (2026-12-21 multi-host test).
 
 #### Linux (bash/zsh) — built and tested here
 
@@ -522,7 +584,7 @@ VAZI_PASSWORD='<choose-one>' ./target/release/vazi \
 ./target/release/vazi server stop --data-dir ./data
 ```
 
-#### Termux / Android — source build, untested
+#### Termux / Android — proven on a real phone (2026-12-21)
 
 ```bash
 pkg update
@@ -537,7 +599,8 @@ VAZI_PASSWORD='<choose-one>' ./target/release/vazi \
 ```
 
 Android background-process limits may stop a detached server; keep Termux
-in the foreground for a first test. This path has not been device-tested.
+in the foreground for a first test. Copy binaries into the Termux home
+directory first — Android shared storage is mounted noexec.
 
 ### Connect from code
 
@@ -669,15 +732,15 @@ including the §27 cross-version read/write through two pinned connections.
 | Rust (`sdk/rust`) | ✅ implemented + tested |
 | TypeScript (`sdk/typescript`) | ✅ implemented + tested |
 | Python (`sdk/python`, incl. DB-API 2.0) | ✅ implemented + tested |
-| Go (`sdk/go`), Java (`sdk/java`), .NET (`sdk/dotnet`) | ✅ compiled and tested green in GitHub CI run #3 (2026-12-20) |
-| Kotlin (`sdk/kotlin`) | ✅ green in GitHub CI run #3 (2026-12-20) |
-| PHP (`sdk/php`), Swift (`sdk/swift`), Dart (`sdk/dart`) | ✅ green in GitHub CI run #3 (2026-12-20) |
-| JDBC driver (`drivers/jdbc`) | ✅ green in GitHub CI run #3 (2026-12-20) |
-| ODBC driver (`drivers/odbc`) | ✅ real VZP/1 C driver, 143-check direct-API harness green vs live server, and green in GitHub CI run #3 |
-| ADO.NET provider (`sdk/dotnet/Vazi/AdoNet`) | ✅ implemented and green in GitHub CI run #3 |
+| Go (`sdk/go`), Java (`sdk/java`), .NET (`sdk/dotnet`) | ✅ compiled and tested green in GitHub CI (run #3, 2026-12-20; latest green run #47, 2026-12-21) |
+| Kotlin (`sdk/kotlin`) | ✅ green in GitHub CI (run #3, 2026-12-20; latest green run #47, 2026-12-21) |
+| PHP (`sdk/php`), Swift (`sdk/swift`), Dart (`sdk/dart`) | ✅ green in GitHub CI (run #3, 2026-12-20; latest green run #47, 2026-12-21) |
+| JDBC driver (`drivers/jdbc`) | ✅ green in GitHub CI (run #3, 2026-12-20; latest green run #47, 2026-12-21) |
+| ODBC driver (`drivers/odbc`) | ✅ real VZP/1 C driver, 143-check direct-API harness green vs live server, and green in GitHub CI (latest green run #47, 2026-12-21) |
+| ADO.NET provider (`sdk/dotnet/Vazi/AdoNet`) | ✅ implemented and green in GitHub CI (latest green run #47, 2026-12-21) |
 | VS Code extension (`tools/vscode-vazi`) | 🟡 manifest/grammar validated, activation tested vs mock, `vsce package` OK; not loaded in a real VS Code host |
-| Docker image / compose | ✅ Docker job green in GitHub CI run #3 |
-| CI (`.github/workflows/ci.yml`) | ✅ run #3 passed all 16 jobs in 2m55s on 2026-12-20 (see docs/CI.md) |
+| Docker image / compose | ✅ Docker job green in GitHub CI (latest green run #47, 2026-12-21) |
+| CI (`.github/workflows/ci.yml`) | ✅ run #47 passed all 16 jobs in 8m34s on 2026-12-21 (see docs/CI.md) |
 
 ## Measured benchmarks
 
@@ -703,6 +766,14 @@ single-engine figures: [benchmarks/RESULTS.md](benchmarks/RESULTS.md).
 | Range scan, 10k rows | 112 ms |
 | Compatibility overhead (pinned-old read, projected) | **+13.2%** vs new-revision read |
 | Recovery reopen (43 MB WAL) | 2.0 s |
+| RSS at 1M rows, lazy versions | **540 MiB** (was 2,873 MiB) |
+| 10,000,000-row load (GitHub Actions) | 5,258 s, RSS 7,129,920 kB, disk 4,725 MiB |
+
+Full hardening-phase measurements, including where SQLite and
+PostgreSQL 16 were faster on the same machine:
+[docs/PERFORMANCE_BENCHMARKS_2026-12-21.md](docs/PERFORMANCE_BENCHMARKS_2026-12-21.md).
+The 10M figure proves the load; a full green load+reopen+count run
+is not yet proven ([docs/LAZY_10M_ATTEMPT_2026-12-21.md](docs/LAZY_10M_ATTEMPT_2026-12-21.md)).
 
 ## Honest status & limits
 
@@ -739,17 +810,21 @@ What is **not** there yet, claimed nowhere (full list:
 [docs/LIMITS.md](docs/LIMITS.md); RC status:
 [docs/RELEASE_CANDIDATE.md](docs/RELEASE_CANDIDATE.md)):
 
-- **Memory ceiling**: MVCC versions/indexes are RAM-resident,
-  measured ≈2.9 KiB/row (Phase 4, 2026-12-21); 10M rows did not
-  complete on an 8 GiB VM (≈29 GiB extrapolated). Lazy versions via
-  the buffer pool are designed, not implemented. Reopen at 1M rows
-  took 36.8 s in that run
-- **Multi-host is not proven**: Raft/replication/sharding/SQL
-  routing are tested on loopback and multiple processes on one
-  host (plus a local fault proxy); independent-machine/WAN proof is
-  planned in docs/MULTI_HOST_TEST_PLAN.md, not executed
-- **Blobs/PITR bounds**: streaming blobs are node-local plaintext
-  files outside WAL, replication, hot backups and PITR; PITR goes
+- **Memory ceiling**: lazy versions are implemented — version
+  metadata only in RAM, data via the buffer pool; 1M-row RSS
+  **540 MiB** (was 2,873 MiB). Metadata/indexes are still
+  RAM-resident (≈0.45 KiB/row slope), so very large tables still
+  need proportional RAM. A 10,000,000-row load completed on GitHub
+  Actions (RSS 7,129,920 kB, disk 4,725 MiB, 5,258 s); the full
+  green load+reopen+count run is **not yet proven**
+- **Multi-host**: two-device async replication is proven (phone
+  primary in Termux → VM standby over Tailscale, 2026-12-21).
+  Raft failover across real machines, multi-region and WAN proof
+  remain unproven; see docs/MULTI_HOST_TEST_PLAN.md
+- **Blobs/PITR bounds**: streaming blobs are inside full/hot backup
+  and PITR since hardening Phase 5, but incremental backups and WAL
+  archives still exclude them, and they are not replicated by
+  consensus; PITR goes
   to a target LSN (not wall-clock time), not before the base
   backup, with RPO bounded by the WAL-archive interval (default
   60 s)
@@ -774,10 +849,8 @@ What is **not** there yet, claimed nowhere (full list:
   extended protocol/COPY/LISTEN-NOTIFY/catalog subset implemented;
   md5/SCRAM auth impossible against Argon2id, catalog joins and
   psql \d unsupported
-- GitHub CI run #3 passed all 16 jobs, but registry publishing still
-  needs Ibrahim's accounts and package-name checks; the Advanced
-  Evolution changes in this tree still need their own CI run after
-  upload/push
+- GitHub CI run #47 passed all 16 jobs (2026-12-21); registry
+  publishing beyond crates.io still needs Ibrahim's accounts
 - **v0.1.0 Rust crates are published on crates.io** (17/17,
   2026-12-21); other registries still need Ibrahim's accounts — see
   [packaging/PUBLISHING.md](packaging/PUBLISHING.md)
@@ -789,9 +862,8 @@ round-trip/idempotence property checks and a corpus of regression
 seeds. It is mutation fuzzing, not coverage-guided fuzzing, and its
 known recursion caps are documented there.
 `.github/workflows/fuzz-audit.yml` adds short fuzz + `cargo audit`
-on pull requests and a longer weekly/manual run — that workflow
-file must be uploaded to GitHub by Ibrahim himself (the GitHub
-connector refuses workflow files).
+on pull requests and a longer weekly/manual run (uploaded to GitHub
+2026-12-21, together with the updated `ci.yml` and `bench-10m.yml`).
 
 ## Documentation
 
@@ -805,6 +877,11 @@ connector refuses workflow files).
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Troubleshooting and FAQ |
 | [docs/LIMITS.md](docs/LIMITS.md) | Known limits, plainly: memory ceiling, multi-host proof, blobs/PITR, security defaults |
 | [docs/RELEASE_CANDIDATE.md](docs/RELEASE_CANDIDATE.md) | Release-candidate gates and status |
+| [docs/ENGINEERING_REVIEW_2026-12-20.md](docs/ENGINEERING_REVIEW_2026-12-20.md) | Engineering review that drove the five hardening phases |
+| [docs/LAZY_VERSIONS_DESIGN.md](docs/LAZY_VERSIONS_DESIGN.md) | Lazy versions: 1M-row RSS 2,873 MiB → 540 MiB |
+| [docs/LAZY_10M_ATTEMPT_2026-12-21.md](docs/LAZY_10M_ATTEMPT_2026-12-21.md) | 10,000,000-row load evidence and honest boundary |
+| [docs/PERFORMANCE_BENCHMARKS_2026-12-21.md](docs/PERFORMANCE_BENCHMARKS_2026-12-21.md) | Measured comparison vs SQLite / PostgreSQL 16 |
+| [docs/MULTI_HOST_TEST_PLAN.md](docs/MULTI_HOST_TEST_PLAN.md) | Two-device replication proof and remaining gaps |
 
 **Guides**
 
