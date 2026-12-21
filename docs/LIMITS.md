@@ -30,8 +30,15 @@ distributed database, and not an analytical engine.
   and recovery still materialise result rows). Metadata +
   indexes still grow ~0.45 KiB/row between those scales, so RAM
   still bounds dataset size — at a far higher ceiling.
-- 10M rows: see `docs/LAZY_VERSIONS_DESIGN.md` for the load-probe
-  attempt and its measured outcome; the full Phase 4 suite at
+- 10M rows: **not completed**. A guarded retry on 2026-12-21
+  (`docs/LAZY_10M_ATTEMPT_2026-12-21.md`) loaded **848,000 rows
+  in 162.2 s** and stopped by its own RSS guard at 450,652 kB,
+  because only ~0.55 GiB was actually available on the shared VM
+  (balloon holding ~6.3 GiB of 8 GiB); the stop point is a
+  guard/VM bound, not a measured engine ceiling. Measured RSS
+  slope 100k→848k was ~0.41 KiB/row, so 10M RSS is *estimated*
+  (not measured) at ~4.0 GiB; completing 10M needs a machine
+  with >~4.5 GiB actually available. The full Phase 4 suite at
   10M (analytic workloads included) has not been run.
 - Reopen/recovery is **not** improved yet: 4.2 s @100k rows,
   56.2 s @1M rows in the lazy run (WAL replay of the un-checkpointed
@@ -159,8 +166,14 @@ distributed database, and not an analytical engine.
   (`docs/PG_COMPATIBILITY.md`): md5/SCRAM auth is impossible against
   Argon2id password storage, catalog joins and psql `\d` are
   unsupported.
-- Transactional DDL has no DDL isolation (other sessions can see
-  uncommitted catalog changes).
+- Transactional DDL is isolated by committed snapshot: while a
+  DDL transaction is open, other sessions and new connections read
+  the pre-transaction catalog/schema; only the owner sees its
+  uncommitted DDL (2026-12-22, see
+  `docs/EXTERNAL_REVIEW_FIXES_2026-12-22.md`). Grant/compat meta
+  changed by another session mid-DDL-transaction is not rolled
+  back with the DDL snapshot, and the COMMIT crash window (meta
+  persisted before the data transaction) remains.
 - SERIALIZABLE validation is table-level (false aborts possible);
   READ COMMITTED aborts write conflicts instead of waiting;
   `FOR UPDATE` is no-wait.

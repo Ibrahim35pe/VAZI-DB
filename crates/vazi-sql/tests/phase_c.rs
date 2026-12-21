@@ -573,3 +573,68 @@ fn property_window_rank_matches_rust_oracle_generated() {
         assert_eq!(got, vec![n * (n + 1) / 2], "sum 1..={n}");
     }
 }
+
+#[test]
+fn ddl_transaction_is_isolated_from_other_sessions() {
+    // Regression: other sessions used to see the uncommitted
+    // catalog immediately. Now they read the committed snapshot
+    // until COMMIT; only the owner sees its own DDL.
+    let dir = temp_dir("ddl-isolation");
+    let db = VaziDb::open(&dir).unwrap();
+    let mut s1 = db.session();
+    let mut s2 = db.session();
+    s1.execute("CREATE TABLE base (id BIGINT PRIMARY KEY)", &[])
+        .unwrap();
+    s1.execute("INSERT INTO base VALUES (1)", &[]).unwrap();
+    let committed_rev = db.active_schema_revision().unwrap().id;
+
+    s1.execute("BEGIN", &[]).unwrap();
+    s1.execute("CREATE TABLE owned (id BIGINT PRIMARY KEY)", &[])
+        .unwrap();
+    s1.execute("ALTER TABLE base ADD COLUMN extra BIGINT DEFAULT 7", &[])
+        .unwrap();
+    // Owner sees its uncommitted DDL.
+    assert!(s1.execute("SELECT id FROM owned", &[]).is_ok());
+    assert_eq!(ints(&mut s1, "SELECT extra FROM base"), vec![7]);
+    // Other session: no new table, no new column, committed
+    // catalog/revision APIs unchanged, data on the old catalog
+    // still works.
+    assert!(s2.execute("SELECT id FROM owned", &[]).is_err());
+    assert!(s2.execute("SELECT extra FROM base", &[]).is_err());
+    assert_eq!(ints(&mut s2, "SELECT id FROM base"), vec![1]);
+    s2.execute("INSERT INTO base VALUES (2)", &[]).unwrap();
+    assert!(db.catalog_snapshot().table("owned").is_none());
+    assert_eq!(db.active_schema_revision().unwrap().id, committed_rev);
+    let shown = rows(&mut s2, "SHOW TABLES");
+    assert!(
+        !shown
+            .iter()
+            .flatten()
+            .any(|v| format!("{v:?}").contains("owned")),
+        "SHOW TABLES leaked uncommitted table: {shown:?}"
+    );
+    // A session connecting mid-transaction pins the committed
+    // revision and cannot see the uncommitted table either.
+    let mut s3 = db.session();
+    assert_eq!(s3.schema_revision(), Some(committed_rev));
+    assert!(s3.execute("SELECT id FROM owned", &[]).is_err());
+
+    s1.execute("COMMIT", &[]).unwrap();
+    // After COMMIT a fresh session sees the new catalog.
+    let mut s4 = db.session();
+    assert!(s4.execute("SELECT id FROM owned", &[]).is_ok());
+    assert_eq!(
+        ints(&mut s4, "SELECT extra FROM base ORDER BY id"),
+        vec![7, 7]
+    );
+    assert!(db.catalog_snapshot().table("owned").is_some());
+
+    // DROP is isolated too: others keep reading the table until
+    // the owner commits (here: rolls back, table survives).
+    s1.execute("BEGIN", &[]).unwrap();
+    s1.execute("DROP TABLE base", &[]).unwrap();
+    assert!(s1.execute("SELECT id FROM base", &[]).is_err());
+    assert_eq!(ints(&mut s4, "SELECT id FROM base ORDER BY id"), vec![1, 2]);
+    s1.execute("ROLLBACK", &[]).unwrap();
+    assert_eq!(ints(&mut s4, "SELECT id FROM base ORDER BY id"), vec![1, 2]);
+}

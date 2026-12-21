@@ -11,11 +11,15 @@
 //! rollback/disconnect: the catalog+schema snapshot taken at the first
 //! DDL statement is restored on rollback, meta persistence is deferred
 //! until COMMIT, and only one session may hold a DDL transaction at a
-//! time. Limits (documented, not hidden): other sessions see the
-//! uncommitted catalog immediately (no DDL isolation), and COMMIT
-//! persists meta before the data transaction, so a crash exactly
-//! mid-COMMIT can leave DDL applied without its data writes. Autocommit
-//! DDL applies and persists immediately, as before.
+//! time. DDL isolation: while a DDL transaction is open, every other
+//! session (and the public catalog/schema APIs, and new connections'
+//! revision pin) reads the committed pre-transaction snapshot; only
+//! the owning session sees its uncommitted catalog. Data statements
+//! in other sessions keep working against the committed catalog.
+//! Remaining limit (documented, not hidden): COMMIT persists meta
+//! before the data transaction, so a crash exactly mid-COMMIT can
+//! leave DDL applied without its data writes. Autocommit DDL applies
+//! and persists immediately, as before.
 //!
 //! Phase 4: every DDL change also commits an immutable schema revision
 //! (see `vazi-schema`). Catalog + schema history persist atomically as
@@ -304,6 +308,12 @@ pub struct VaziDb {
     /// Phase C: lease id of the session holding a DDL transaction
     /// (meta persistence deferred until its COMMIT/ROLLBACK).
     ddl_txn_owner: Mutex<Option<u64>>,
+    /// Committed catalog+schema snapshot taken when a DDL
+    /// transaction opens. While present, non-owner sessions and
+    /// public catalog/schema readers see this snapshot instead of
+    /// the live (uncommitted) meta — DDL isolation. Cleared on
+    /// COMMIT (after persist) and on ROLLBACK/disconnect.
+    ddl_committed: Mutex<Option<(Catalog, vazi_schema::SchemaStore)>>,
     /// Phase D sidecar state (contracts/TTL/materialized views/capture).
     pub(crate) phase_d: Mutex<phase_d::PhaseDState>,
     pub(crate) phase_f: Mutex<phase_f::PhaseFState>,
@@ -413,7 +423,7 @@ impl VaziDb {
         let engine = Arc::new(MvccEngine::open_with_config(dir, config)?);
         let database_name = database_name.to_string();
         let (catalog, schema, compat_state, grant_store) =
-            if let Some(blob) = engine.load_blob(META_BLOB_KEY) {
+            if let Some(blob) = engine.try_load_blob(META_BLOB_KEY)? {
                 let (cat_text, rest) = blob.split_once(META_SEPARATOR).ok_or_else(|| {
                     VaziError::encoding("corrupt vazi meta blob: missing schema separator")
                 })?;
@@ -473,7 +483,7 @@ impl VaziDb {
             changes::ChangeLog::from_disk(
                 engine.blob_exists(changes::CHANGES_BLOB_KEY),
                 engine.blob_keys_with_prefix(&format!("{}#", changes::CHANGES_BLOB_KEY)),
-                Arc::new(move |key: &str| loader_engine.load_blob(key)),
+                Arc::new(move |key: &str| loader_engine.try_load_blob(key)),
             )?
         };
         let db = Arc::new(Self {
@@ -486,6 +496,7 @@ impl VaziDb {
             }),
             leases: Mutex::new(load_leases(dir)?),
             ddl_txn_owner: Mutex::new(None),
+            ddl_committed: Mutex::new(None),
             phase_d: Mutex::new(phase_d::PhaseDState::load(dir)),
             phase_f: Mutex::new(phase_f::PhaseFState::load(dir)),
             max_sessions: std::sync::atomic::AtomicUsize::new(0),
@@ -519,7 +530,18 @@ impl VaziDb {
         &self.engine
     }
 
+    /// Committed pre-DDL-transaction snapshot, while one is open.
+    pub(crate) fn ddl_committed_snapshot(&self) -> Option<(Catalog, vazi_schema::SchemaStore)> {
+        self.ddl_committed.lock().unwrap().clone()
+    }
+
+    /// Catalog as committed readers see it: during an open DDL
+    /// transaction this is the pre-transaction snapshot, never the
+    /// owner's uncommitted catalog.
     pub fn catalog_snapshot(&self) -> Catalog {
+        if let Some((catalog, _)) = self.ddl_committed_snapshot() {
+            return catalog;
+        }
         self.meta.lock().unwrap().catalog.clone()
     }
 
@@ -551,14 +573,14 @@ impl VaziDb {
     // -- Phase 4 schema API -------------------------------------------------
 
     pub fn schema_store(&self) -> vazi_schema::SchemaStore {
+        if let Some((_, schema)) = self.ddl_committed_snapshot() {
+            return schema;
+        }
         self.meta.lock().unwrap().schema.clone()
     }
 
     pub fn schema_revisions(&self) -> Vec<vazi_schema::SchemaRevision> {
-        self.meta
-            .lock()
-            .unwrap()
-            .schema
+        self.schema_store()
             .revisions()
             .into_iter()
             .cloned()
@@ -569,11 +591,11 @@ impl VaziDb {
         &self,
         id: vazi_core::RevisionId,
     ) -> Result<vazi_schema::SchemaRevision> {
-        Ok(self.meta.lock().unwrap().schema.revision(id)?.clone())
+        Ok(self.schema_store().revision(id)?.clone())
     }
 
     pub fn active_schema_revision(&self) -> Option<vazi_schema::SchemaRevision> {
-        self.meta.lock().unwrap().schema.active().cloned()
+        self.schema_store().active().cloned()
     }
 
     pub fn schema_diff(
@@ -581,11 +603,11 @@ impl VaziDb {
         from: vazi_core::RevisionId,
         to: vazi_core::RevisionId,
     ) -> Result<vazi_schema::SchemaDiff> {
-        self.meta.lock().unwrap().schema.diff(from, to)
+        self.schema_store().diff(from, to)
     }
 
     pub fn schema_branches(&self) -> Vec<(String, vazi_core::RevisionId)> {
-        self.meta.lock().unwrap().schema.branches()
+        self.schema_store().branches()
     }
 
     /// Create an experimental schema branch (metadata only; the live
@@ -839,6 +861,17 @@ impl VaziDb {
         self.change_log.since(since, table, limit)
     }
 
+    /// Fallible [`Self::changes_since`]: corrupt change-log
+    /// segments surface as errors instead of partial results.
+    pub fn try_changes_since(
+        &self,
+        since: u64,
+        table: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ChangeEvent>> {
+        self.change_log.try_since(since, table, limit)
+    }
+
     /// Grant-filter change events for one identity: restricted
     /// users (and non-admins under strict_permissions) only receive
     /// events on tables/columns they hold SELECT on, so the change
@@ -973,8 +1006,13 @@ impl VaziDb {
                 ));
             }
         }
+        let committed_schema = self.ddl_committed_snapshot().map(|(_, schema)| schema);
         let (pinned, ttl_millis) = {
             let meta = self.meta.lock().unwrap();
+            // During an open DDL transaction a new connection pins
+            // and validates against the committed schema, never the
+            // owner's uncommitted revision.
+            let schema = committed_schema.as_ref().unwrap_or(&meta.schema);
             let ttl = options
                 .lease_ttl_millis
                 .unwrap_or(meta.compat.config.lease_ttl_millis);
@@ -983,7 +1021,7 @@ impl VaziDb {
             }
             let pinned = match options.schema_revision {
                 Some(revision) => {
-                    let rev = meta.schema.revision(revision)?;
+                    let rev = schema.revision(revision)?;
                     match rev.status {
                         vazi_schema::RevisionStatus::Active
                         | vazi_schema::RevisionStatus::Serving => {}
@@ -1023,7 +1061,7 @@ impl VaziDb {
                     }
                     Some(revision)
                 }
-                None => meta.schema.active_id(),
+                None => schema.active_id(),
             };
             (pinned, ttl)
         };
@@ -1526,7 +1564,32 @@ impl Session {
     /// Catalog as this session sees it: TEMP tables shadow permanent
     /// tables/views of the same name.
     fn session_catalog(&self) -> Catalog {
-        let mut catalog = self.db.effective_catalog(self.pinned_revision);
+        // DDL isolation: a non-owner session reads the committed
+        // pre-transaction catalog while a DDL transaction is open;
+        // the owner (ddl_snapshot held) reads the live catalog.
+        let mut catalog = if self.ddl_snapshot.is_none() {
+            match self.db.ddl_committed_snapshot() {
+                Some((committed_catalog, committed_schema)) => match self.pinned_revision {
+                    Some(rev) if Some(rev) != committed_schema.active_id() => {
+                        match committed_schema.revision(rev) {
+                            Ok(snapshot) => {
+                                let mut catalog = vazi_schema::catalog_from_revision(
+                                    snapshot,
+                                    &committed_catalog,
+                                );
+                                preserve_advanced(&committed_catalog, &mut catalog);
+                                catalog
+                            }
+                            Err(_) => committed_catalog,
+                        }
+                    }
+                    _ => committed_catalog,
+                },
+                None => self.db.effective_catalog(self.pinned_revision),
+            }
+        } else {
+            self.db.effective_catalog(self.pinned_revision)
+        };
         if !self.temp_tables.is_empty() {
             let mut tables: Vec<TableDef> =
                 self.temp_tables.iter().map(|t| t.table.clone()).collect();
@@ -1648,6 +1711,10 @@ impl Session {
             meta.schema.clone(),
             self.pinned_revision,
         ));
+        // Publish the committed snapshot before any DDL mutation:
+        // from here until COMMIT/ROLLBACK, other sessions read
+        // this, not the live meta the owner is about to change.
+        *self.db.ddl_committed.lock().unwrap() = Some((meta.catalog.clone(), meta.schema.clone()));
         Ok(())
     }
 
@@ -1666,6 +1733,11 @@ impl Session {
         }
         self.ddl_snapshot = None;
         *self.db.ddl_txn_owner.lock().unwrap() = None;
+        *self.db.ddl_committed.lock().unwrap() = None;
+        // Other sessions may have cached plans against the
+        // committed snapshot; force re-binding against the newly
+        // committed catalog.
+        self.db.bump_catalog_version();
         Ok(())
     }
 
@@ -1685,6 +1757,7 @@ impl Session {
                 // In-memory state is already restored; surface via audit
                 // (rollback paths here cannot return errors).
                 drop(meta);
+                *self.db.ddl_committed.lock().unwrap() = None;
                 self.db
                     .audit("schema", "ddl-rollback", "persist", "failure", &e.message);
                 self.pinned_revision = pinned;
@@ -1692,6 +1765,7 @@ impl Session {
             }
             old
         };
+        *self.db.ddl_committed.lock().unwrap() = None;
         let current: Vec<u64> = self
             .db
             .meta
@@ -1717,7 +1791,14 @@ impl Session {
     /// active head on first use.
     fn ensure_pin(&mut self) {
         if self.pinned_revision.is_none() {
-            self.pinned_revision = self.db.active_revision_id();
+            self.pinned_revision = if self.ddl_snapshot.is_none() {
+                match self.db.ddl_committed_snapshot() {
+                    Some((_, schema)) => schema.active_id(),
+                    None => self.db.active_revision_id(),
+                }
+            } else {
+                self.db.active_revision_id()
+            };
         }
     }
 
@@ -2383,7 +2464,7 @@ impl Session {
                 })
             }
             Statement::ShowTriggers => {
-                let catalog = self.db.effective_catalog(self.pinned_revision);
+                let catalog = self.session_catalog();
                 let rows = catalog
                     .triggers
                     .iter()
@@ -2570,7 +2651,7 @@ impl Session {
     ) -> Result<QueryResult> {
         // Validate table/columns (except the * / ALL TABLES forms).
         if table != "*" {
-            let catalog = self.db.catalog_snapshot();
+            let catalog = self.session_catalog();
             let columns = catalog
                 .table(table)
                 .map(|t| {
@@ -2608,7 +2689,7 @@ impl Session {
         let stored_table = if table == "*" {
             table.to_string()
         } else {
-            let catalog = self.db.catalog_snapshot();
+            let catalog = self.session_catalog();
             catalog
                 .table(table)
                 .map(|t| t.name.clone())

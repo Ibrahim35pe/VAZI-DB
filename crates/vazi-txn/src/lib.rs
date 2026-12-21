@@ -963,11 +963,25 @@ impl MvccEngine {
     /// (Phase 13 segmented change log: one blob per append segment).
     /// Materialises each matching blob's text — callers that only
     /// need the key set should use `blob_keys_with_prefix`.
+    /// Corrupt blobs are skipped loudly (see `load_blob`); use
+    /// `try_load_blobs_with_prefix` to fail on corruption.
     pub fn load_blobs_with_prefix(&self, prefix: &str) -> Vec<(String, String)> {
         self.blob_keys_with_prefix(prefix)
             .into_iter()
             .filter_map(|key| self.load_blob(&key).map(|text| (key, text)))
             .collect()
+    }
+
+    /// Fallible [`Self::load_blobs_with_prefix`]: the first corrupt
+    /// blob is an error, never silently skipped.
+    pub fn try_load_blobs_with_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        for key in self.blob_keys_with_prefix(prefix) {
+            if let Some(text) = self.try_load_blob(&key)? {
+                out.push((key, text));
+            }
+        }
+        Ok(out)
     }
 
     /// Keys of blobs starting with `prefix`, sorted, without
@@ -988,33 +1002,62 @@ impl MvccEngine {
     }
 
     /// Fetch a blob's text from its heap chunks (lazy: text is not
-    /// retained in RAM). `None` only when the key is absent; a
-    /// present-but-unreadable chunk is storage corruption and is
-    /// reported loudly rather than as a missing blob.
-    pub fn load_blob(&self, key: &str) -> Option<String> {
-        let ids = self.inner.read().unwrap().blobs.get(key).cloned()?;
+    /// retained in RAM). `Ok(None)` only when the key is absent; a
+    /// present-but-unreadable chunk (missing record, missing text
+    /// payload, storage error) is corruption and returns `Err` —
+    /// it used to `panic!`, turning data corruption into a process
+    /// crash on paths like database open and change-log reads.
+    pub fn try_load_blob(&self, key: &str) -> Result<Option<String>> {
+        let Some(ids) = self.inner.read().unwrap().blobs.get(key).cloned() else {
+            return Ok(None);
+        };
         let mut db = self.db.lock().unwrap();
         let mut text = String::new();
         for id in ids {
             match db.fetch_record(id) {
                 Ok(Some(rec)) => match rec.get(F_BLOB_DATA) {
                     Some(Value::Text(chunk)) => text.push_str(chunk),
-                    _ => panic!(
-                        "blob {key}: chunk record {} has no text payload (corrupt database)",
-                        id.0
-                    ),
+                    _ => {
+                        return Err(VaziError::corrupt(format!(
+                            "blob {key}: chunk record {} has no text payload (corrupt database)",
+                            id.0
+                        )))
+                    }
                 },
-                Ok(None) => panic!(
-                    "blob {key}: chunk record {} missing from storage (corrupt database)",
-                    id.0
-                ),
-                Err(e) => panic!(
-                    "blob {key}: cannot fetch chunk record {}: {}",
-                    id.0, e.message
-                ),
+                Ok(None) => {
+                    return Err(VaziError::corrupt(format!(
+                        "blob {key}: chunk record {} missing from storage (corrupt database)",
+                        id.0
+                    )))
+                }
+                Err(e) => {
+                    return Err(VaziError::new(
+                        e.code,
+                        format!(
+                            "blob {key}: cannot fetch chunk record {}: {}",
+                            id.0, e.message
+                        ),
+                    ))
+                }
             }
         }
-        Some(text)
+        Ok(Some(text))
+    }
+
+    /// Compatibility wrapper over [`Self::try_load_blob`] for
+    /// callers where a corrupt blob has a safe fallback (derived
+    /// ANN assignments rebuild; diagnostics report absence).
+    /// Corruption is logged loudly and reported as absence —
+    /// never a panic. Callers without a safe fallback (meta blob,
+    /// change log) must use `try_load_blob` and propagate.
+    pub fn load_blob(&self, key: &str) -> Option<String> {
+        match self.try_load_blob(key) {
+            Ok(value) => value,
+            Err(e) => {
+                eprintln!("vazi: load_blob({key}) failed: {}", e.message);
+                None
+            }
+        }
     }
 
     /// Persist an opaque text blob of any size as chunked heap records in
@@ -3581,5 +3624,32 @@ mod tests {
         let t = engine.begin(Isolation::ReadCommitted);
         assert_eq!(val(&engine.get(t, 1, rows[3]).unwrap().unwrap()), 300);
         engine.commit(t).unwrap();
+    }
+    #[test]
+    fn corrupt_blob_is_an_error_not_a_panic() {
+        let engine = MvccEngine::open(&temp_dir("blob-corrupt")).unwrap();
+        engine.save_blob("good", "hello").unwrap();
+        assert_eq!(
+            engine.try_load_blob("good").unwrap().as_deref(),
+            Some("hello")
+        );
+        assert_eq!(engine.try_load_blob("absent").unwrap(), None);
+        // Simulate corruption: blob index points at a chunk record
+        // that does not exist in storage.
+        engine
+            .inner
+            .write()
+            .unwrap()
+            .blobs
+            .insert("broken".to_string(), vec![RecordId(999_999)]);
+        let err = engine.try_load_blob("broken").unwrap_err();
+        assert_eq!(err.code, ErrorCode::PageCorrupt);
+        assert!(err.message.contains("broken"), "{}", err.message);
+        // The compatibility wrapper reports absence, never panics.
+        assert_eq!(engine.load_blob("broken"), None);
+        // Prefix load: fallible variant errors, wrapper skips loudly.
+        assert!(engine.try_load_blobs_with_prefix("b").is_err());
+        assert!(engine.load_blobs_with_prefix("b").is_empty());
+        assert_eq!(engine.load_blobs_with_prefix("g").len(), 1);
     }
 }

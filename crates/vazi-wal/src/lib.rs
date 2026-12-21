@@ -279,53 +279,178 @@ pub fn replay(path: &Path) -> Result<ReplayResult> {
     replay_with_key(path, None)
 }
 
+/// Summary of a streaming WAL scan (everything [`ReplayResult`]
+/// carries except the entries themselves).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReplaySummary {
+    pub valid_len: u64,
+    pub torn_tail: bool,
+    pub max_lsn: u64,
+    pub max_txn: u64,
+    pub max_record_id: u64,
+    pub entries: u64,
+}
+
 /// Like [`replay`], for an encrypted WAL. Opening an encrypted WAL
 /// without a key (or a plaintext WAL with one) is an error, never a
 /// silent fallback.
+///
+/// The file is scanned frame by frame (see
+/// [`replay_each_with_key`]); the raw file is never materialised.
+/// The returned entries still are — callers recovering a large WAL
+/// should stream with `replay_each_with_key` instead.
 pub fn replay_with_key(path: &Path, key: Option<&AeadKey>) -> Result<ReplayResult> {
-    let mut result = ReplayResult::default();
-    let mut file = match File::open(path) {
+    let mut entries = Vec::new();
+    let summary = replay_each_with_key(path, key, &mut |entry| entries.push(entry))?;
+    Ok(ReplayResult {
+        entries,
+        valid_len: summary.valid_len,
+        torn_tail: summary.torn_tail,
+        max_lsn: summary.max_lsn,
+        max_txn: summary.max_txn,
+        max_record_id: summary.max_record_id,
+    })
+}
+
+/// Streaming WAL scan: reads one frame at a time and hands each
+/// decoded entry to `on_entry`, so peak memory is one frame
+/// (bounded by `MAX_WAL_FRAME_BYTES`) plus whatever the callback
+/// retains — never the whole file. Previously `replay_with_key`
+/// did `read_to_end` on the entire WAL before parsing, so recovery
+/// memory grew with WAL size on top of the decoded entries.
+///
+/// Semantics are identical to [`replay_with_key`]: stop at the
+/// first torn/corrupt tail frame, fail closed on AEAD errors.
+pub fn replay_each_with_key(
+    path: &Path,
+    key: Option<&AeadKey>,
+    on_entry: &mut dyn FnMut(WalEntry),
+) -> Result<ReplaySummary> {
+    scan_frames(path, key, &mut |entry, _start, _end| {
+        on_entry(entry);
+        true
+    })
+}
+
+/// Frame scanner behind [`replay_each_with_key`] and
+/// [`frame_ranges`]: callback receives (entry, frame_start,
+/// frame_end) and returns false to stop scanning early.
+fn scan_frames(
+    path: &Path,
+    key: Option<&AeadKey>,
+    on_entry: &mut dyn FnMut(WalEntry, u64, u64) -> bool,
+) -> Result<ReplaySummary> {
+    use std::io::BufReader;
+    let mut summary = ReplaySummary::default();
+    let file = match File::open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(result),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(summary),
         Err(e) => return Err(e.into()),
     };
-    let mut data = Vec::new();
-    file.read_to_end(&mut data)?;
-    let encrypted = data.len() >= 16 && &data[..16] == ENC_WAL_HEADER;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    // Peek the first 16 bytes for the encrypted header without
+    // consuming plaintext frame bytes.
+    let mut head = [0u8; 16];
+    let mut head_len = 0usize;
+    while head_len < 16 {
+        match reader.read(&mut head[head_len..]) {
+            Ok(0) => break,
+            Ok(n) => head_len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let encrypted = head_len == 16 && &head == ENC_WAL_HEADER;
     if encrypted && key.is_none() {
         return Err(VaziError::new(
             ErrorCode::AuthenticationFailed,
             "WAL is encrypted but no encryption key/passphrase was supplied (set VAZI_ENCRYPTION_PASSPHRASE)",
         ));
     }
-    if !encrypted && key.is_some() && !data.is_empty() {
+    if !encrypted && key.is_some() && head_len > 0 {
         return Err(VaziError::new(
             ErrorCode::AuthenticationFailed,
             "encryption key supplied but WAL is plaintext; refusing to mix (convert the database first)",
         ));
     }
-    let mut pos = if encrypted { 16usize } else { 0usize };
-    result.valid_len = pos as u64;
-    while pos < data.len() {
-        if data.len() - pos < 8 {
-            result.torn_tail = true;
+    // Bytes already read that belong to the frame stream.
+    let mut pending: Vec<u8> = if encrypted {
+        Vec::new()
+    } else {
+        head[..head_len].to_vec()
+    };
+    let mut pos: u64 = if encrypted { 16 } else { 0 };
+    summary.valid_len = pos;
+    let mut header = [0u8; 8];
+    loop {
+        // Frame header: 8 bytes, partly from `pending` at first.
+        let mut got = 0usize;
+        if !pending.is_empty() {
+            let take = pending.len().min(8);
+            header[..take].copy_from_slice(&pending[..take]);
+            pending.drain(..take);
+            got = take;
+        }
+        while got < 8 {
+            match reader.read(&mut header[got..]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if got == 0 {
+            break; // clean EOF at a frame boundary
+        }
+        if got < 8 {
+            summary.torn_tail = true;
             break;
         }
-        let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-        let expected_crc = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
-        if len > MAX_WAL_FRAME_BYTES || pos + 8 + len > data.len() {
-            result.torn_tail = true;
+        let len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        let expected_crc = u32::from_le_bytes(header[4..].try_into().unwrap());
+        if len > MAX_WAL_FRAME_BYTES {
+            summary.torn_tail = true;
             break;
         }
-        let payload = &data[pos + 8..pos + 8 + len];
-        if crc32(payload) != expected_crc {
-            result.torn_tail = true;
+        let mut payload = Vec::with_capacity(len);
+        if !pending.is_empty() {
+            let take = pending.len().min(len);
+            payload.extend_from_slice(&pending[..take]);
+            pending.drain(..take);
+        }
+        // Read exactly `len` payload bytes; a short read is a torn
+        // tail (crash mid-append), not an error.
+        let mut short = false;
+        while payload.len() < len {
+            let want = len - payload.len();
+            let start = payload.len();
+            payload.resize(start + want.min(64 * 1024), 0);
+            match reader.read(&mut payload[start..]) {
+                Ok(0) => {
+                    payload.truncate(start);
+                    short = true;
+                    break;
+                }
+                Ok(n) => payload.truncate(start + n),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    payload.truncate(start);
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if short || payload.len() < len {
+            summary.torn_tail = true;
+            break;
+        }
+        if crc32(&payload) != expected_crc {
+            summary.torn_tail = true;
             break;
         }
         let plain;
-        let payload = match key {
+        let payload_ref: &[u8] = match key {
             Some(key) => {
-                plain = vazi_crypto::open(key, &wal_aad(pos as u64), payload).map_err(|e| {
+                plain = vazi_crypto::open(key, &wal_aad(pos), &payload).map_err(|e| {
                     VaziError::new(
                         e.code,
                         format!("encrypted WAL frame at offset {pos} failed authentication (wrong key or tampering): {}", e.message),
@@ -333,33 +458,56 @@ pub fn replay_with_key(path: &Path, key: Option<&AeadKey>) -> Result<ReplayResul
                 })?;
                 &plain[..]
             }
-            None => payload,
+            None => &payload[..],
         };
-        match decode_payload(payload) {
+        match decode_payload(payload_ref) {
             Ok(entry) => {
-                result.max_lsn = result.max_lsn.max(entry.lsn.0);
-                result.max_txn = result.max_txn.max(entry.txn.0);
+                summary.max_lsn = summary.max_lsn.max(entry.lsn.0);
+                summary.max_txn = summary.max_txn.max(entry.txn.0);
                 if let WalOp::Put { record_id, .. } | WalOp::Delete { record_id } = entry.op {
-                    result.max_record_id = result.max_record_id.max(record_id.0);
+                    summary.max_record_id = summary.max_record_id.max(record_id.0);
                 }
-                result.entries.push(entry);
-                pos += 8 + len;
-                result.valid_len = pos as u64;
+                summary.entries += 1;
+                let frame_start = pos;
+                pos += 8 + len as u64;
+                summary.valid_len = pos;
+                if !on_entry(entry, frame_start, pos) {
+                    break;
+                }
             }
             Err(_) => {
-                result.torn_tail = true;
+                summary.torn_tail = true;
                 break;
             }
         }
     }
-    Ok(result)
+    Ok(summary)
 }
 
 /// Frame byte ranges with their LSNs (for PITR filtering / archiving).
 /// Works for plaintext and encrypted WALs (key required for the latter).
 pub fn frame_ranges(path: &Path, key: Option<&AeadKey>) -> Result<Vec<(u64, usize, usize)>> {
-    let data = std::fs::read(path)?;
-    frames_in_snapshot(&data, key)
+    // Streamed frame by frame like replay; previously this read
+    // the whole WAL into memory first. A missing file is an error
+    // here, as before (`fs::read` propagated NotFound).
+    if !path.exists() {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+    }
+    let mut frames: Vec<(u64, usize, usize)> = Vec::new();
+    scan_frames(path, key, &mut |entry, start, end| {
+        // LSNs strictly increase within a segment; a
+        // non-increasing LSN means the scan raced a checkpoint
+        // truncate + rewrite — stop before the mixed-in frames,
+        // matching frames_in_snapshot.
+        if let Some((prev_lsn, _, _)) = frames.last() {
+            if entry.lsn.0 <= *prev_lsn {
+                return false;
+            }
+        }
+        frames.push((entry.lsn.0, start as usize, end as usize));
+        true
+    })?;
+    Ok(frames)
 }
 
 /// Complete, verified frames in a WAL byte snapshot: `(lsn, start,
@@ -1084,5 +1232,55 @@ mod tests {
         assert!(!r.torn_tail, "no torn bytes may remain mid-file");
         assert_eq!(r.committed_ops().len(), 2, "both commits replay");
         assert_eq!(r.max_record_id, 2);
+    }
+    #[test]
+    fn streaming_replay_matches_collecting_replay() {
+        // Many frames (incl. a large compressible put and a torn
+        // tail): the streaming scan must produce identical entries
+        // and summary to the collecting replay, frame by frame.
+        let path = temp_wal("streaming");
+        let _ = std::fs::remove_file(&path);
+        let mut w = WalWriter::open(&path, 0, 0).unwrap();
+        for i in 0..500i64 {
+            let txn = TxnId((i + 1) as u64);
+            w.append(txn, &WalOp::Begin).unwrap();
+            w.append(
+                txn,
+                &WalOp::Put {
+                    record_id: RecordId((i + 1) as u64),
+                    record: Record::new()
+                        .set(FieldId(1), Value::Int64(i))
+                        .set(FieldId(2), Value::Text("payload ".repeat(50))),
+                },
+            )
+            .unwrap();
+            w.append(txn, &WalOp::Commit).unwrap();
+        }
+        w.sync().unwrap();
+        drop(w);
+        // Torn tail after the last complete frame.
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(&[200, 0, 0, 0, 1, 2]).unwrap();
+        drop(f);
+
+        let collected = replay(&path).unwrap();
+        let mut streamed: Vec<WalEntry> = Vec::new();
+        let summary = replay_each_with_key(&path, None, &mut |e| streamed.push(e)).unwrap();
+        assert_eq!(streamed, collected.entries);
+        assert_eq!(summary.entries, 1500);
+        assert_eq!(summary.valid_len, collected.valid_len);
+        assert!(summary.torn_tail && collected.torn_tail);
+        assert_eq!(summary.max_lsn, collected.max_lsn);
+        assert_eq!(summary.max_record_id, 500);
+        // frame_ranges agrees with the snapshot parser and the
+        // ranges tile the valid prefix exactly.
+        let ranges = frame_ranges(&path, None).unwrap();
+        let data = std::fs::read(&path).unwrap();
+        assert_eq!(ranges, frames_in_snapshot(&data, None).unwrap());
+        assert_eq!(ranges.len(), 1500);
+        assert_eq!(ranges.last().unwrap().2 as u64, collected.valid_len);
+        for pair in ranges.windows(2) {
+            assert_eq!(pair[0].2, pair[1].1, "frames tile without gaps");
+        }
     }
 }

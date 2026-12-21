@@ -91,7 +91,7 @@ use vazi_core::{
 };
 use vazi_crypto::{AeadKey, Argon2Params};
 use vazi_types::{decode_record, encode_record, encoded_record_len, Record};
-use vazi_wal::{replay_with_key, WalOp, WalWriter};
+use vazi_wal::{replay_each_with_key, WalOp, WalWriter};
 
 pub use btree::{BPlusTree, UniqueIndex};
 
@@ -684,7 +684,18 @@ impl Database {
                 }
             },
         };
-        let replayed = replay_with_key(&wal_path, key.as_ref())?;
+        // Streaming recovery, pass 1: scan the WAL frame by frame
+        // collecting only the summary and the committed-transaction
+        // set. Recovery memory no longer grows with WAL size (the
+        // old path read the whole file and materialised every
+        // decoded entry before applying any of them). Pass 2 below
+        // re-scans and applies committed ops one at a time.
+        let mut committed_txns: HashSet<TxnId> = HashSet::new();
+        let replayed = replay_each_with_key(&wal_path, key.as_ref(), &mut |entry| {
+            if entry.op == WalOp::Commit {
+                committed_txns.insert(entry.txn);
+            }
+        })?;
         let pm = PageManager::open_with_key(&data_path, key.clone(), new_header)?;
         let mut pool = BufferPool::new(pm, config.buffer_pool_pages);
 
@@ -978,7 +989,7 @@ impl Database {
             key,
         )?;
         wal.set_compression_enabled(config.wal_compression);
-        let cold = ColdStore::open(dir, cold_key)?;
+        let cold = ColdStore::open(dir, cold_key.clone())?;
         // Record ids must never be reused, including cold-only ids.
         for rid in cold.record_ids() {
             next_record_id = next_record_id.max(rid.0 + 1);
@@ -1019,14 +1030,42 @@ impl Database {
         // unless a committed WAL op for that record is about to replay
         // and rewrite it (crash between overflow writeback and heap
         // writeback), in which case replay below fixes it.
-        let wal_rewrites: HashSet<RecordId> = replayed
-            .committed_ops()
-            .iter()
-            .filter_map(|e| match &e.op {
-                WalOp::Put { record_id, .. } | WalOp::Delete { record_id } => Some(*record_id),
-                _ => None,
-            })
-            .collect();
+        // Pass 2 (streaming): apply committed ops one frame at a
+        // time, collecting the rewritten record ids the stub
+        // validation and cold reconciliation below need. Applying
+        // before stub validation is safe: a rewritten record's old
+        // stub is skipped via wal_rewrites, and untouched stubs
+        // still validate against their original chains.
+        let mut wal_rewrites: HashSet<RecordId> = HashSet::new();
+        let mut apply_error: Option<VaziError> = None;
+        {
+            let committed = &committed_txns;
+            let rewrites = &mut wal_rewrites;
+            let err_slot = &mut apply_error;
+            let db_ref = &mut db;
+            replay_each_with_key(&wal_path, cold_key.as_ref(), &mut |entry| {
+                if err_slot.is_some() || !committed.contains(&entry.txn) {
+                    return;
+                }
+                let applied = match &entry.op {
+                    WalOp::Put { record_id, record } => {
+                        rewrites.insert(*record_id);
+                        db_ref.apply_put(*record_id, record)
+                    }
+                    WalOp::Delete { record_id } => {
+                        rewrites.insert(*record_id);
+                        db_ref.apply_delete(*record_id)
+                    }
+                    _ => Ok(()),
+                };
+                if let Err(e) = applied {
+                    *err_slot = Some(e);
+                }
+            })?;
+        }
+        if let Some(e) = apply_error {
+            return Err(e);
+        }
         for (rid, total, first, crc) in stubs {
             if wal_rewrites.contains(&rid) {
                 continue;
@@ -1041,17 +1080,6 @@ impl Database {
             decode_record(&bytes)?;
         }
 
-        for entry in replayed.committed_ops() {
-            match &entry.op {
-                WalOp::Put { record_id, record } => {
-                    db.apply_put(*record_id, record)?;
-                }
-                WalOp::Delete { record_id } => {
-                    db.apply_delete(*record_id)?;
-                }
-                _ => {}
-            }
-        }
         // Cold-tier reconciliation: a cold entry that is also in the
         // heap (crash mid-demotion/promotion) or was rewritten by WAL
         // replay (crash after a committed update/delete of a cold
@@ -1236,7 +1264,7 @@ impl Database {
         let old_key = resolve_existing_key(dir, old)?;
         // Also authenticate the WAL under the old key (read-only
         // replay) so a mismatched WAL fails before the checkpoint.
-        vazi_wal::replay_with_key(&dir.join("wal.log"), Some(&old_key))?;
+        vazi_wal::replay_each_with_key(&dir.join("wal.log"), Some(&old_key), &mut |_| {})?;
         // 2. Checkpoint under the old key: all committed work lands
         //    in the data file, WAL restarts header-only.
         let records_before = {

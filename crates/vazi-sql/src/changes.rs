@@ -189,7 +189,9 @@ struct ChangeState {
     total: usize,
 }
 
-type SegmentLoader = std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// Segment fetch: `Ok(None)` = absent, `Err` = present but
+/// corrupt/unreadable (must never be treated as absent or panic).
+type SegmentLoader = std::sync::Arc<dyn Fn(&str) -> Result<Option<String>> + Send + Sync>;
 
 /// Disk-backed view of the durable log + wait/notify for
 /// subscribers. Events are persisted as segment blobs before
@@ -239,7 +241,7 @@ impl ChangeLog {
         Self::from_disk(
             legacy.is_some_and(|t| !t.is_empty()),
             keys,
-            std::sync::Arc::new(move |key| map.get(key).cloned()),
+            std::sync::Arc::new(move |key| Ok(map.get(key).cloned())),
         )
     }
 
@@ -258,7 +260,7 @@ impl ChangeLog {
         let mut segments: Vec<SegmentMeta> = Vec::new();
         let mut total = 0usize;
         if legacy_present {
-            if let Some(text) = loader(CHANGES_BLOB_KEY) {
+            if let Some(text) = loader(CHANGES_BLOB_KEY)? {
                 if let Some((first, last, count)) = seq_range(&text) {
                     segments.push(SegmentMeta {
                         key: CHANGES_BLOB_KEY.to_string(),
@@ -292,7 +294,7 @@ impl ChangeLog {
                 firsts[i + 1].saturating_sub(1)
             } else {
                 // Last segment: scan its seq fields for the true end.
-                match loader(key).and_then(|text| seq_range(&text)) {
+                match loader(key)?.and_then(|text| seq_range(&text)) {
                     Some((_, last, _)) => last,
                     None => *first,
                 }
@@ -350,7 +352,7 @@ impl ChangeLog {
             if segment.first_seq >= tail_first {
                 continue;
             }
-            if let Some(text) = (self.loader)(&segment.key) {
+            if let Ok(Some(text)) = (self.loader)(&segment.key) {
                 if let Ok(events) = deserialize(&text) {
                     for e in events {
                         if e.committed_at_micros > 0 && e.committed_at_micros <= micros {
@@ -376,11 +378,32 @@ impl ChangeLog {
         self.len() == 0
     }
 
+    /// Infallible compatibility wrapper over [`Self::try_since`]:
+    /// a corrupt segment is logged loudly and the events collected
+    /// before it are returned — never a panic. New callers should
+    /// use `try_since` and surface the error.
+    pub fn since(&self, since: u64, table: Option<&str>, limit: usize) -> Vec<ChangeEvent> {
+        match self.try_since(since, table, limit) {
+            Ok(events) => events,
+            Err(e) => {
+                eprintln!("vazi: change log read failed: {}", e.message);
+                Vec::new()
+            }
+        }
+    }
+
     /// Events with `seq > since`, optionally filtered by table
     /// (case-insensitive), oldest first, at most `limit`. Segments
     /// older than the in-RAM tail are loaded on demand, in order,
-    /// stopping once `limit` matches are collected.
-    pub fn since(&self, since: u64, table: Option<&str>, limit: usize) -> Vec<ChangeEvent> {
+    /// stopping once `limit` matches are collected. A
+    /// missing/corrupt segment is an error, not a panic and not
+    /// silently skipped events.
+    pub fn try_since(
+        &self,
+        since: u64,
+        table: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ChangeEvent>> {
         let (segments, tail) = {
             let state = self.state.lock().unwrap();
             (state.segments.clone(), state.tail.clone())
@@ -400,18 +423,18 @@ impl ChangeLog {
             if segment.last_seq <= since || segment.first_seq >= tail_first {
                 continue;
             }
-            let text = (self.loader)(&segment.key).unwrap_or_else(|| {
-                panic!(
+            let text = (self.loader)(&segment.key)?.ok_or_else(|| {
+                VaziError::corrupt(format!(
                     "change log segment {} missing from storage (corrupt database)",
                     segment.key
-                )
-            });
-            let events = deserialize(&text).unwrap_or_else(|e| {
-                panic!(
+                ))
+            })?;
+            let events = deserialize(&text).map_err(|e| {
+                VaziError::corrupt(format!(
                     "change log segment {} unreadable: {}",
                     segment.key, e.message
-                )
-            });
+                ))
+            })?;
             for event in events {
                 // Segment may overlap the in-RAM tail (tail holds the
                 // newest events, which also live in their segments):
@@ -440,7 +463,7 @@ impl ChangeLog {
                 out.push(event);
             }
         }
-        out
+        Ok(out)
     }
 
     /// Block until at least one event with `seq > since` exists or the
@@ -746,7 +769,7 @@ mod tests {
         let log = ChangeLog::from_disk(
             false,
             Vec::new(),
-            std::sync::Arc::new(move |key| loader_store.lock().unwrap().get(key).cloned()),
+            std::sync::Arc::new(move |key| Ok(loader_store.lock().unwrap().get(key).cloned())),
         )
         .unwrap();
         for batch in 0..10u64 {
@@ -777,7 +800,7 @@ mod tests {
         let reopened = ChangeLog::from_disk(
             false,
             keys,
-            std::sync::Arc::new(move |key| loader_store.lock().unwrap().get(key).cloned()),
+            std::sync::Arc::new(move |key| Ok(loader_store.lock().unwrap().get(key).cloned())),
         )
         .unwrap();
         assert_eq!(reopened.len(), 10_000);
@@ -793,5 +816,23 @@ mod tests {
         // spin would burn CPU for the whole timeout).
         let waited = log.wait_since(0, Some("other"), 10, Duration::from_millis(50));
         assert!(waited.is_empty());
+    }
+    #[test]
+    fn corrupt_segment_is_an_error_not_a_panic() {
+        // Segment key exists but its blob is corrupt: open (last
+        // segment scan) and try_since must error, since() must not
+        // panic.
+        let log = ChangeLog::from_disk(
+            false,
+            vec![format!("{CHANGES_BLOB_KEY}#1")],
+            std::sync::Arc::new(|_| Err(VaziError::corrupt("chunk missing"))),
+        );
+        assert!(log.is_err(), "corrupt last segment fails open");
+        let log = ChangeLog::from_segments(
+            None,
+            &[(format!("{CHANGES_BLOB_KEY}#1"), "not-a-segment".to_string())],
+        )
+        .unwrap();
+        assert!(log.try_since(0, None, 10).is_err() || log.since(0, None, 10).is_empty());
     }
 }

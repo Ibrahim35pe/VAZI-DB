@@ -30,10 +30,19 @@ impl ApiToken {
     }
 }
 
+/// Tokens and the on-disk stamp they were loaded from live behind
+/// ONE mutex. They used to be two mutexes taken in opposite orders
+/// (reload: stamp -> tokens; create/revoke via persist: tokens ->
+/// stamp), which is a classic lock-ordering deadlock under
+/// concurrent create/verify traffic when the file changed on disk.
+struct TokenState {
+    tokens: Vec<ApiToken>,
+    loaded_stamp: Option<(std::time::SystemTime, u64)>,
+}
+
 pub struct TokenStore {
     path: PathBuf,
-    tokens: Mutex<Vec<ApiToken>>,
-    loaded_stamp: Mutex<Option<(std::time::SystemTime, u64)>>,
+    state: Mutex<TokenState>,
 }
 
 pub fn now_micros() -> i64 {
@@ -60,19 +69,21 @@ impl TokenStore {
         let stamp = file_stamp(&path);
         Ok(TokenStore {
             path,
-            tokens: Mutex::new(tokens),
-            loaded_stamp: Mutex::new(stamp),
+            state: Mutex::new(TokenState {
+                tokens,
+                loaded_stamp: stamp,
+            }),
         })
     }
 
     fn reload_if_changed(&self) {
         let stamp = file_stamp(&self.path);
-        let mut loaded = self.loaded_stamp.lock().unwrap();
-        if stamp != *loaded {
+        let mut state = self.state.lock().unwrap();
+        if stamp != state.loaded_stamp {
             if let Ok(text) = std::fs::read_to_string(&self.path) {
                 if let Ok(tokens) = parse_tokens(&text) {
-                    *self.tokens.lock().unwrap() = tokens;
-                    *loaded = stamp;
+                    state.tokens = tokens;
+                    state.loaded_stamp = stamp;
                 }
             }
         }
@@ -95,26 +106,40 @@ impl TokenStore {
                 "invalid token name {name:?} (1-64 chars, no whitespace)"
             )));
         }
+        // Checked expiry arithmetic: an absurd ttl must be a clean
+        // error, never a debug panic / release wrap into a token
+        // that is already expired (or effectively immortal).
+        let now = now_micros();
+        let expires_at_micros = match ttl_secs {
+            Some(ttl) if ttl > 0 => i64::try_from(ttl)
+                .ok()
+                .and_then(|ttl| ttl.checked_mul(1_000_000))
+                .and_then(|micros| now.checked_add(micros))
+                .ok_or_else(|| VaziError::invalid(format!("ttl_secs {ttl} is too large")))?,
+            _ => 0,
+        };
         let random = crypto::try_random_bytes(32).ok_or_else(|| {
             VaziError::internal("OS RNG unavailable; refusing to mint an API token from a weak RNG")
         })?;
         let plaintext = format!("vazi_{}", crypto::hex(&random));
-        let now = now_micros();
-        let mut tokens = self.tokens.lock().unwrap();
-        let id = tokens.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+        let mut state = self.state.lock().unwrap();
+        let id = state.tokens.iter().map(|t| t.id).max().unwrap_or(0) + 1;
         let token = ApiToken {
             id,
             name: name.to_string(),
             role,
             created_at_micros: now,
-            expires_at_micros: match ttl_secs {
-                Some(ttl) if ttl > 0 => now + (ttl as i64) * 1_000_000,
-                _ => 0,
-            },
+            expires_at_micros,
             hash: crypto::sha256(plaintext.as_bytes()),
         };
-        tokens.push(token.clone());
-        self.persist(&tokens)?;
+        // Persist the candidate list first; only commit it to memory
+        // on success, so a failed write cannot leave a live token
+        // that was never stored (or lose a revoked one).
+        let mut next = state.tokens.clone();
+        next.push(token.clone());
+        self.persist(&next)?;
+        state.tokens = next;
+        state.loaded_stamp = file_stamp(&self.path);
         Ok((token, plaintext))
     }
 
@@ -132,9 +157,9 @@ impl TokenStore {
         self.reload_if_changed();
         let hash = crypto::sha256(presented.as_bytes());
         let now = now_micros();
-        let tokens = self.tokens.lock().unwrap();
+        let state = self.state.lock().unwrap();
         let mut found: Option<ApiToken> = None;
-        for token in tokens.iter() {
+        for token in state.tokens.iter() {
             if crypto::ct_eq(&hash, &token.hash) {
                 found = Some(token.clone());
             }
@@ -150,14 +175,15 @@ impl TokenStore {
 
     pub fn list(&self) -> Vec<ApiToken> {
         self.reload_if_changed();
-        self.tokens.lock().unwrap().clone()
+        self.state.lock().unwrap().tokens.clone()
     }
 
     /// Revoke by numeric id or exact name. Returns the revoked token.
     pub fn revoke(&self, id_or_name: &str) -> Result<ApiToken> {
         self.reload_if_changed();
-        let mut tokens = self.tokens.lock().unwrap();
-        let position = tokens
+        let mut state = self.state.lock().unwrap();
+        let position = state
+            .tokens
             .iter()
             .position(|t| t.id.to_string() == id_or_name || t.name == id_or_name)
             .ok_or_else(|| {
@@ -166,8 +192,11 @@ impl TokenStore {
                     format!("no API token with id or name {id_or_name:?}"),
                 )
             })?;
-        let removed = tokens.remove(position);
-        self.persist(&tokens)?;
+        let mut next = state.tokens.clone();
+        let removed = next.remove(position);
+        self.persist(&next)?;
+        state.tokens = next;
+        state.loaded_stamp = file_stamp(&self.path);
         Ok(removed)
     }
 
@@ -192,7 +221,9 @@ impl TokenStore {
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
         std::fs::rename(&tmp, &self.path)?;
-        *self.loaded_stamp.lock().unwrap() = file_stamp(&self.path);
+        // The caller holds the state lock and refreshes the stamp
+        // itself; persist must never take a second lock (that was
+        // half of the old lock-ordering deadlock).
         Ok(())
     }
 }
@@ -270,6 +301,67 @@ mod tests {
         store.revoke("ci").unwrap();
         assert!(store.verify(&plaintext).is_err());
         assert!(store.revoke("ci").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn absurd_ttl_is_a_clean_error_not_overflow() {
+        let dir = std::env::temp_dir().join(format!("vazi-tokens-ttl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = TokenStore::open(&dir).unwrap();
+        // u64::MAX seconds, and a value that fits i64 but overflows
+        // when scaled to micros: both must error, mint nothing.
+        assert!(store
+            .create("huge", Role::ReadOnly, Some(u64::MAX))
+            .is_err());
+        assert!(store
+            .create(
+                "huge2",
+                Role::ReadOnly,
+                Some((i64::MAX / 1_000_000 + 1) as u64)
+            )
+            .is_err());
+        assert!(store.list().is_empty());
+        // A large-but-representable ttl still works (~31 years).
+        let (record, _) = store
+            .create("long", Role::ReadOnly, Some(1_000_000_000))
+            .unwrap();
+        assert!(record.expires_at_micros > record.created_at_micros);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_create_verify_reload_does_not_deadlock() {
+        // Regression for the stamp->tokens vs tokens->stamp lock
+        // ordering: hammer create/verify/list from many threads
+        // while the file keeps changing (each create rewrites it,
+        // so reload_if_changed keeps firing). Completion of every
+        // thread is the assertion; a deadlock hangs the test.
+        let dir =
+            std::env::temp_dir().join(format!("vazi-tokens-race-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = std::sync::Arc::new(TokenStore::open(&dir).unwrap());
+        let (_, seed) = store.create("seed", Role::ReadWrite, None).unwrap();
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let store = std::sync::Arc::clone(&store);
+            let seed = seed.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..40 {
+                    let name = format!("t{t}-{i}");
+                    let (_, plain) = store.create(&name, Role::ReadOnly, None).unwrap();
+                    store.verify(&plain).unwrap();
+                    store.verify(&seed).unwrap();
+                    let _ = store.list();
+                    if i % 3 == 0 {
+                        store.revoke(&name).unwrap();
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(store.verify(&seed).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
