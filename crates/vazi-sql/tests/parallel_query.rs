@@ -285,9 +285,12 @@ fn parallel_explain_and_threshold() {
     assert!(text.contains("partial_aggregate=true"), "plan: {text}");
 
     // Below threshold: serial, and EXPLAIN ANALYZE says why.
+    // (sum(val), not bare count(*): the latter is answered from
+    // metadata without a scan, so it never reaches the parallel
+    // threshold check this assertion is about.)
     s.execute("SET parallel_min_rows = 100000", &[]).unwrap();
     let plan = s
-        .execute("EXPLAIN ANALYZE SELECT count(*) FROM t", &[])
+        .execute("EXPLAIN ANALYZE SELECT sum(val) FROM t", &[])
         .unwrap();
     let text: Vec<String> = plan
         .rows

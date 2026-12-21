@@ -210,3 +210,12 @@
   metadata itself remains RAM-resident (storage index + chains +
   index tree); only the COUNT spike and the per-row Vec
   allocations were removed. The next run is the proof.
+- Follow-up (2026-12-21): `parallel_explain_and_threshold` in
+  `crates/vazi-sql/tests/parallel_query.rs` asserted the
+  below-threshold serial plan via bare `SELECT count(*) FROM t`,
+  which the metadata-count fix now answers without a scan, so it
+  never reaches the parallel threshold check. The assertion now
+  uses `SELECT sum(val) FROM t` (a real scan aggregate); the count
+  fix itself is untouched. Verified locally: the named test
+  passes, `count_star_fast_path` 2/2 passes, and the full
+  `parallel_query` suite passes 8/8.
