@@ -1,0 +1,1 @@
+{"id":"blob_0123456789abcdef0123456789abcdef","owner":"fixture","name":"fixture.bin","content_type":"application/octet-stream","size":40000,"chunk_size":16384,"chunk_count":3,"crc32":"50721f61","chunk_crc32":["32d90572","32d90572","9fc717bf"],"created_at_micros":1766000000000000}

@@ -1,0 +1,2 @@
+1797818793771904	schema	vazi-cli	create_table:media	success	revision=1
+1797818795802103	backup	vazi-cli	create	success	base_lsn=9 dest=backup-0.1.0

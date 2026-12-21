@@ -1,0 +1,11 @@
+format=vazi-backup-v1
+type=full
+created_at_micros=1797818795804393
+database=db
+base_lsn=9
+through_lsn=9
+schema_revision=1
+encrypted=false
+vazi_version=0.1.0
+blobs=1,40000
+files=data.vazi,wal.log,audit.log,logical.sql,schema.sql,blobs/blob_0123456789abcdef0123456789abcdef.blob,blobs/blob_0123456789abcdef0123456789abcdef.meta.json
