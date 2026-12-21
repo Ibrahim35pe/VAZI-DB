@@ -27,15 +27,26 @@ fn rss_kb() -> u64 {
 
 fn main() {
     let mut rows: i64 = 1_000_000;
+    let mut batch: i64 = 1000;
+    let mut checkpoint_every: i64 = 500_000;
     let mut dir: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--rows" => rows = args.next().expect("--rows value").parse().expect("rows"),
+            "--batch" => batch = args.next().expect("--batch value").parse().expect("batch"),
+            "--checkpoint-every" => {
+                checkpoint_every = args
+                    .next()
+                    .expect("--checkpoint-every value")
+                    .parse()
+                    .expect("checkpoint-every")
+            }
             "--dir" => dir = Some(PathBuf::from(args.next().expect("--dir value"))),
             other => panic!("unknown argument: {other}"),
         }
     }
+    assert!(batch > 0 && checkpoint_every > 0);
     let dir = dir.expect("--dir PATH is required");
     let rss_limit_kb: u64 = std::env::var("VAZI_PERF_RSS_LIMIT_KB")
         .ok()
@@ -52,7 +63,6 @@ fn main() {
         &[],
     )
     .unwrap();
-    let batch = 1000i64;
     let mut id = 1i64;
     while id <= rows {
         let end = (id + batch - 1).min(rows);
@@ -69,13 +79,23 @@ fn main() {
         }
         s.execute(&sql, &[]).unwrap();
         id = end + 1;
-        if (id - 1) % 500_000 == 0 || id > rows {
+        if (id - 1) % checkpoint_every == 0 || id > rows {
             let rss = rss_kb();
+            let disk_bytes: u64 = std::fs::read_dir(&dir)
+                .map(|entries| {
+                    entries
+                        .filter_map(|e| e.ok())
+                        .filter_map(|e| e.metadata().ok())
+                        .map(|m| m.len())
+                        .sum()
+                })
+                .unwrap_or(0);
             eprintln!(
-                "[probe] load {}/{} rows RSS {} kB elapsed {:.1}s",
+                "[probe] load {}/{} rows RSS {} kB disk {} MiB elapsed {:.1}s",
                 id - 1,
                 rows,
                 rss,
+                disk_bytes / (1024 * 1024),
                 started.elapsed().as_secs_f64()
             );
             // Bound WAL/change-log disk growth on long loads: the
