@@ -26,6 +26,12 @@ services:
       VAZI_PORT: "7654"
       VAZI_HTTP_PORT: "7655"
       VAZI_DATA_DIR: "/data"
+      # The container binds 0.0.0.0 (required for port publishing);
+      # the server refuses non-loopback plaintext by default, so the
+      # override is explicit here and in the image. Safe only
+      # because the ports below publish to host loopback; configure
+      # TLS before exposing them beyond a trusted network.
+      VAZI_ALLOW_INSECURE_PLAINTEXT_REMOTE: "1"
       VAZI_ADMIN_USER: "${VAZI_ADMIN_USER:-admin}"
       # DEV-ONLY default — override in your shell/.env for real use.
       VAZI_ADMIN_PASSWORD: "${VAZI_ADMIN_PASSWORD:-vazi-dev-password-change-me}"

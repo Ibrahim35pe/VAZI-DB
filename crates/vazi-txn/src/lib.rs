@@ -791,7 +791,9 @@ impl MvccEngine {
     /// `inner.write()`. Caller must hold the write gate, which
     /// keeps commit_seq and the trees stable across the phases.
     fn persist_indexes_releasing_inner(&self) {
-        let pending: Vec<(u64, Vec<(Vec<u8>, Vec<u64>)>, u64)> = {
+        // (index id, tree entries, commit_seq stamp)
+        type PendingIndex = (u64, Vec<(Vec<u8>, Vec<u64>)>, u64);
+        let pending: Vec<PendingIndex> = {
             let inner = self.inner.read().unwrap();
             inner
                 .indexes
@@ -1368,6 +1370,7 @@ impl MvccEngine {
     /// 3. publish (commit_seq, chains, indexes) under
     ///    `inner.write()`, then release locks. Readers therefore
     ///    see either all of this commit or none of it.
+    ///
     /// On any storage error the storage transaction is aborted,
     /// nothing is published, locks are released, and the error
     /// propagates (atomicity via WAL replay, as before).

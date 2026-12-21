@@ -1,5 +1,26 @@
 # CI and release automation
 
+**Run #30 (2026-12-21, after the five Hardening phases were
+pushed):** two jobs failed. (1) Rust/Clippy `-D warnings`: a
+complex type + doc-list indentation in `vazi-txn`, and dead-code in
+the `shard_routing` test, which included `shard_router.rs` by path
+instead of using the now-registered `vazi_server::shard_router`
+module — all fixed in code, no lint suppression. (2) Docker: the
+image built but the container never became healthy because
+Hardening Phase 1 refuses non-loopback plaintext and the image
+binds `0.0.0.0` (required for Docker port publishing). The image
+now sets `VAZI_ALLOW_INSECURE_PLAINTEXT_REMOTE=1` explicitly with
+the boundary documented in the `Dockerfile` (publish to host
+loopback / TLS proxy / configure TLS before wider exposure); the
+server default itself is unchanged and still warns loudly.
+Also: the two binary files of the `backup-0.1.0` test fixture
+cannot travel through the text-only GitHub connector, so
+`fixture_backup_0_1_0_restores` skips loudly when they are absent
+and verifies byte-for-byte when present. One stale fuzz-corpus
+file from before the Phase 5 corpus reorganisation may remain in
+the repository (the connector push does not delete); it is a
+harmless extra seed, documented here rather than deleted.
+
 **Status: first run completed on 2026-12-20; rerun pending.** The first
 GitHub Actions run on Ibrahim's repository produced mixed results:
 manifest/version, Rust, TypeScript, Python, TypeScript integrations,

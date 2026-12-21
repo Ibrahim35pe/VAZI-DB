@@ -6,23 +6,16 @@
 //! endpoints, each with its own database directory and the real
 //! `vazi-sql` engine.
 //!
-//! The router module is included by path because it is not yet
-//! registered in `vazi-server`'s `lib.rs` (the integrator wires
-//! it; see the module docs in `src/shard_router.rs`).
-//!
 //! Proof level: loopback, one host. Not multi-host/WAN.
 
-#[path = "../src/shard_router.rs"]
-mod shard_router;
-
-use shard_router::{
-    RouterShardMap, ShardMember, ShardRouter, ShardRouterOptions, ShardSqlNode,
-    ShardSqlNodeOptions, ShardSqlServer,
-};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use vazi_server::shard_router::{
+    RouterShardMap, ShardMember, ShardRouter, ShardRouterOptions, ShardSqlNode,
+    ShardSqlNodeOptions, ShardSqlServer,
+};
 use vazi_sql::VaziDb;
 use vazi_types::Value;
 

@@ -11,8 +11,21 @@
 # stale. Enable with VAZI_TLS_CERT + VAZI_TLS_KEY (PEM paths inside
 # the container, e.g. mounted read-only) or VAZI_TLS_SELF_SIGNED=true
 # (dev cert generated in /data/tls, clients must pin it), and
-# VAZI_TLS_REQUIRE=true to refuse plaintext. Without TLS, bind only
-# to loopback/trusted networks.
+# VAZI_TLS_REQUIRE=true to refuse plaintext.
+#
+# Plaintext policy (Hardening Phase 1): the server refuses a
+# non-loopback plaintext bind by default. A container must bind
+# 0.0.0.0 for Docker port publishing to reach it (publishing to a
+# loopback-only container listener does not work), so this image
+# sets VAZI_ALLOW_INSECURE_PLAINTEXT_REMOTE=1 explicitly below.
+# That override is scoped to this container image only; the server
+# still logs a loud SECURITY WARNING on every plaintext start.
+# The container network namespace + the operator's port-publishing
+# choice are the boundary: publish to host loopback only
+# (-p 127.0.0.1:7655:7655, as docker-compose.yml does), put a
+# TLS-terminating proxy in front, or configure TLS above before
+# exposing the ports beyond a trusted private network. With TLS
+# configured the override is inert (no warning, no plaintext).
 #
 # Config is env-driven (vazi-server reads VAZI_*; see
 # crates/vazi-server/src/lib.rs apply_env): VAZI_HOST, VAZI_PORT,
@@ -59,7 +72,8 @@ COPY LICENSE /usr/share/doc/vazi-db/LICENSE
 ENV VAZI_HOST=0.0.0.0 \
     VAZI_PORT=7654 \
     VAZI_HTTP_PORT=7655 \
-    VAZI_DATA_DIR=/data
+    VAZI_DATA_DIR=/data \
+    VAZI_ALLOW_INSECURE_PLAINTEXT_REMOTE=1
 USER vazi
 VOLUME ["/data"]
 EXPOSE 7654 7655
