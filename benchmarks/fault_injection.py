@@ -32,8 +32,13 @@ mid-activation crashes) with sweeps that test file does not do:
 Each case runs against a fresh database directory on the workspace
 disk. Exit code is nonzero if any case fails its contract.
 
+  cargo build --release -p vazi-cli -p vazi-server --features fault-injection
   python3 benchmarks/fault_injection.py
   python3 benchmarks/fault_injection.py --kill-rounds 10
+
+NOTE: the VAZI_FAULT_POINT hook is behind the opt-in `fault-injection`
+Cargo feature (off by default; production binaries ignore the env var
+entirely), so the binaries under test MUST be built as above.
 """
 import argparse
 import datetime

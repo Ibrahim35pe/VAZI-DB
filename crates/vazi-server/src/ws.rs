@@ -24,6 +24,11 @@
 //! `change` (event object, same shape as GET /v1/changes entries),
 //! `migration`, `server`, `error` ({code,message}).
 //!
+//! Change events are grant-filtered per subscriber (restricted
+//! users only see tables/columns they hold SELECT on; admins and
+//! unrestricted users keep the role-baseline view), exactly like
+//! `GET /v1/changes`.
+//!
 //! Delivery guarantee: at-least-once with resume. Events are read
 //! from the durable change log; the server advances its cursor only
 //! after writing the frame. If the connection drops, reconnect and
@@ -35,11 +40,12 @@ use crate::codec;
 use crate::http::{change_event_json, migration_json, Request};
 use crate::json::Json;
 use crate::tls::ConnStream;
-use crate::{log, Shared};
+use crate::{log, Identity, Shared};
 use std::io::{BufReader, Read, Write};
 use std::sync::mpsc;
 use std::time::Duration;
 use vazi_core::{ErrorCode, Result, VaziError};
+use vazi_protocol::Role;
 
 const OP_CONTINUATION: u8 = 0x0;
 const OP_TEXT: u8 = 0x1;
@@ -65,6 +71,7 @@ pub(crate) fn handle_websocket(
     let identity = match shared.authenticate(
         request.header("authorization"),
         request.query_param("token"),
+        Some(peer_ip),
     ) {
         Ok(identity) => identity,
         Err(e) => return reject(reader.get_mut(), 401, &e),
@@ -148,12 +155,9 @@ pub(crate) fn handle_websocket(
     let _ = reader
         .get_ref()
         .set_read_timeout(Some(Duration::from_millis(50)));
-    let idle_limit = if shared.config.read_timeout_secs > 0 {
-        Some(Duration::from_secs(shared.config.read_timeout_secs))
-    } else {
-        None
-    };
+    let idle_limit = shared.config.read_timeout();
     let mut last_activity = std::time::Instant::now();
+    let mut last_ping = std::time::Instant::now();
     let mut parser = FrameParser::default();
     let mut close_after_flush = false;
     let result = (|| -> Result<()> {
@@ -180,6 +184,24 @@ pub(crate) fn handle_websocket(
             if let Some(limit) = idle_limit {
                 if last_activity.elapsed() > limit {
                     break;
+                }
+                // Keep quiet-but-live subscriptions (change feed on
+                // a table with no writes) from hitting the idle
+                // limit: protocol ping at half the limit; a live
+                // client's pong counts as activity, a dead peer
+                // still times out.
+                if last_activity.elapsed() > limit / 2 && last_ping.elapsed() > limit / 2 {
+                    if reader
+                        .get_mut()
+                        .write_all(&encode_frame(OP_PING, b"vazi"))
+                        .is_err()
+                        || reader.get_mut().flush().is_err()
+                    {
+                        break;
+                    }
+                    // Do not reset last_activity: only the client's
+                    // pong (or any inbound frame) proves liveness.
+                    last_ping = std::time::Instant::now();
                 }
             }
             match reader.read(&mut chunk) {
@@ -248,6 +270,7 @@ pub(crate) fn handle_websocket(
                         };
                         handle_client_message(
                             shared,
+                            &identity,
                             &text,
                             &out_tx,
                             &mut subscriptions,
@@ -325,6 +348,7 @@ fn send_error(tx: &mpsc::Sender<Vec<u8>>, code: u32, message: &str) {
 #[allow(clippy::too_many_arguments)]
 fn handle_client_message(
     shared: &Shared,
+    identity: &Identity,
     text: &str,
     out_tx: &mpsc::Sender<Vec<u8>>,
     subscriptions: &mut Vec<u64>,
@@ -395,6 +419,12 @@ fn handle_client_message(
                     let (stop_tx, stop_rx) = mpsc::channel::<()>();
                     let db = shared.db();
                     let tx = out_tx.clone();
+                    // Grant filtering, same rule as GET /v1/changes:
+                    // restricted users only receive events on
+                    // tables/columns they hold SELECT on. The cursor
+                    // still advances past filtered events.
+                    let subscriber = identity.name.clone();
+                    let subscriber_is_admin = identity.role == Role::Admin;
                     *change_pump = Some(std::thread::spawn(move || {
                         let mut cursor = since;
                         loop {
@@ -407,8 +437,12 @@ fn handle_client_message(
                                 256,
                                 Duration::from_millis(250),
                             );
+                            if let Some(last) = events.last() {
+                                cursor = last.seq;
+                            }
+                            let events =
+                                db.filter_changes_for(&subscriber, subscriber_is_admin, events);
                             for event in events {
-                                cursor = event.seq;
                                 let payload = Json::obj(vec![
                                     ("type", Json::str("change")),
                                     ("event", change_event_json(&event)),

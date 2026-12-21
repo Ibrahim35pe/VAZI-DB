@@ -23,6 +23,18 @@
 //!   DELETE grant. Selecting from a view requires grants on the view,
 //!   not its underlying tables (owner-rights, like PostgreSQL).
 //! - SHOW TABLES/DESCRIBE metadata stays visible to restricted users.
+//! - TRUNCATE is admin-only here (like DDL), for restricted and
+//!   unrestricted non-admins alike: it is a mass delete with
+//!   CASCADE / RESTART IDENTITY, and no TRUNCATE privilege exists to
+//!   grant. CALL is not gated here beyond the procedure body's own
+//!   statements (each re-checked as it executes); the server role
+//!   layer requires readwrite for CALL, since bodies are DML/SELECT
+//!   only (validated at CREATE PROCEDURE).
+//! - The change feed (REST /v1/changes, WebSocket) filters events
+//!   through [`change_event_visible`]: restricted users (and everyone
+//!   under strict_permissions) only see events on tables/columns
+//!   they hold SELECT on; admins and unrestricted users keep the
+//!   role-baseline view they could already SELECT.
 
 use crate::parser::{Expr, Privilege, Projection, SelectStmt, Statement};
 use std::collections::HashSet;
@@ -569,10 +581,11 @@ pub fn check_statement(
         | Statement::DropFunction { .. }
         | Statement::CreateProcedure { .. }
         | Statement::DropProcedure { .. }
+        | Statement::Truncate { .. }
         | Statement::Vacuum { .. } => {
             return Err(VaziError::new(
                 ErrorCode::PermissionDenied,
-                "DDL/VACUUM requires the admin role",
+                "DDL/VACUUM/TRUNCATE requires the admin role",
             ));
         }
         Statement::Explain { inner, .. } => {
@@ -714,13 +727,49 @@ pub fn check_statement(
             check_statement(store, identity, catalog, statement)
         }
         Statement::DeclareCursor { select, .. } => checker.check_select(select, &HashSet::new()),
-        Statement::Truncate { tables, .. } => {
-            for table in tables {
-                let all = table_columns(catalog, table).unwrap_or_default();
-                checker.require(Privilege::Delete, table, &all)?;
-            }
-            Ok(())
-        }
+        // CALL: no EXECUTE privilege exists; the procedure body's
+        // statements re-enter execution and are grant-checked one by
+        // one, so a restricted caller can only do through a
+        // procedure what their grants already allow directly. (The
+        // server role layer additionally requires readwrite.)
+        Statement::Call { .. } => Ok(()),
         _ => Ok(()),
     }
+}
+
+/// May `user` see a change-feed event carrying `columns` of `table`?
+/// Admins and unrestricted users (role baseline: they could SELECT
+/// the row anyway) see everything. Restricted users — and every
+/// non-admin under `strict_permissions` — need a SELECT grant
+/// covering every column present in the event row; an event with no
+/// row image needs a table-level SELECT grant. This is the filter
+/// the REST/WebSocket change feed applies so it cannot bypass
+/// table/column grants.
+pub fn change_event_visible(
+    store: &GrantStore,
+    strict_permissions: bool,
+    user: &str,
+    is_admin: bool,
+    table: &str,
+    columns: &[String],
+) -> bool {
+    if is_admin {
+        return true;
+    }
+    if !strict_permissions && !store.is_restricted(user) {
+        return true;
+    }
+    if columns.is_empty() {
+        // No row image: only a table-level (or ALL) SELECT grant
+        // proves access; a column grant proves nothing here.
+        let user_lc = user.to_ascii_lowercase();
+        let table_lc = table.to_ascii_lowercase();
+        return store.grants.iter().any(|g| {
+            (g.grantee == user_lc || g.grantee == "public")
+                && (g.table == table_lc || g.table == "*")
+                && matches!(g.privilege, Privilege::Select | Privilege::All)
+                && g.columns.is_none()
+        });
+    }
+    store.allowed(user, Privilege::Select, table, columns)
 }

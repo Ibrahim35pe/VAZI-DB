@@ -51,13 +51,21 @@
 //! continue. `recover_node` re-syncs the node from the current owners
 //! (anti-entropy by version) before it serves again.
 //!
-//! Honest limits: nodes are in-process `VaziDb` instances (the node
-//! abstraction is the seam a network transport would slot into);
-//! there is no cross-host RPC, no consensus on the shard map itself
-//! (one coordinator process owns it), writes are synchronous to all
-//! live owners (no quorum/async mode), and records are key→bytes —
-//! SQL-level sharding of arbitrary tables is future work on top of
-//! this routing/placement core.
+//! Honest limits of this local layer: nodes are in-process `VaziDb`
+//! instances, there is no consensus on the shard map itself (one
+//! coordinator owns it), writes are synchronous to all live owners
+//! (no quorum/async mode), and records are key→bytes — SQL-level
+//! sharding of arbitrary tables is future work on top of this
+//! routing/placement core.
+//!
+//! Network layer (phase 3, WP-6): [`network::NetworkCluster`] runs
+//! the same routing/rebalance/fencing semantics over independent
+//! shard-node processes reached by TCP RPC ([`remote`]), with the
+//! shard map persistent on the coordinator's disk ([`map`]) so its
+//! epoch survives coordinator restarts and a crashed rebalance
+//! resumes. The map is locally persistent, not Raft-replicated —
+//! one coordinator remains the model, and proof is loopback /
+//! multiple processes on one host, not independent machines.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -66,6 +74,16 @@ use std::sync::{Arc, Mutex, RwLock};
 use vazi_core::{ErrorCode, Result, VaziError};
 use vazi_sql::{Session, VaziDb};
 use vazi_types::Value;
+
+pub mod map;
+pub mod network;
+pub mod remote;
+
+pub use map::{MemberAddr, PendingRebalance, PersistedShardMap, ShardMapStore};
+pub use network::{NetworkCluster, NetworkClusterOptions, PutReport};
+pub use remote::{
+    NodeStatus, RemoteShardNode, ScanPage, ShardNode, ShardNodeServer, ShardNodeServerOptions,
+};
 
 pub type NodeId = String;
 
@@ -330,7 +348,7 @@ impl Node {
         self.fenced_epoch.fetch_max(epoch, Ordering::SeqCst);
     }
 
-    fn check_epoch(&self, epoch: u64) -> Result<()> {
+    pub(crate) fn check_epoch(&self, epoch: u64) -> Result<()> {
         let fenced = self.fenced_epoch();
         if epoch < fenced {
             return Err(VaziError::new(
@@ -418,6 +436,37 @@ impl Node {
             &format!("SELECT k, v, ver, epoch, del FROM {KV_TABLE}"),
             &[],
         )?;
+        Ok(result
+            .rows
+            .iter()
+            .filter_map(|r| Self::row_to_record(r))
+            .collect())
+    }
+
+    /// One raw page of records in ascending key order, strictly
+    /// after `after` (WP-6: bounded-memory scans for network copy /
+    /// anti-entropy / verify, instead of materialising the table).
+    pub fn scan_page_raw(&self, after: Option<&str>, limit: usize) -> Result<Vec<Record>> {
+        if limit == 0 {
+            return Err(VaziError::invalid("scan limit must be >= 1"));
+        }
+        let mut session = self.session.lock().unwrap();
+        let result = match after {
+            Some(cursor) => session.execute(
+                &format!(
+                    "SELECT k, v, ver, epoch, del FROM {KV_TABLE} \
+                     WHERE k > $1 ORDER BY k LIMIT {limit}"
+                ),
+                &[Value::Text(cursor.to_string())],
+            )?,
+            None => session.execute(
+                &format!(
+                    "SELECT k, v, ver, epoch, del FROM {KV_TABLE} \
+                     ORDER BY k LIMIT {limit}"
+                ),
+                &[],
+            )?,
+        };
         Ok(result
             .rows
             .iter()

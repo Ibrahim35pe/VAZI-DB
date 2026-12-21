@@ -130,6 +130,32 @@ impl<K: Ord + Clone, V: Clone> BPlusTree<K, V> {
         self.search(key).is_some()
     }
 
+    /// Mutable reference to the value for `key`, if present. Lets
+    /// callers update a posting list in place instead of cloning it
+    /// out and re-inserting (O(list) copy per write on low-cardinality
+    /// index keys). Structure is unchanged: no split/merge can result
+    /// from mutating a value.
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let mut idx = self.root;
+        loop {
+            let is_leaf = matches!(self.node(idx), Node::Leaf { .. });
+            if is_leaf {
+                return match self.node_mut(idx) {
+                    Node::Leaf { keys, vals, .. } => match keys.binary_search(key) {
+                        Ok(i) => Some(&mut vals[i]),
+                        Err(_) => None,
+                    },
+                    _ => unreachable!(),
+                };
+            }
+            let child = match self.node(idx) {
+                Node::Internal { keys, children } => children[Self::child_index(keys, key)],
+                _ => unreachable!(),
+            };
+            idx = child;
+        }
+    }
+
     /// Insert or replace. Returns the previous value if the key existed.
     pub fn insert(&mut self, key: K, val: V) -> Option<V> {
         let (old, split) = self.insert_rec(self.root, key, val);
@@ -625,6 +651,23 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             self.0 >> 33
         }
+    }
+
+    #[test]
+    fn get_mut_updates_posting_list_in_place() {
+        let mut t: BPlusTree<i64, Vec<u64>> = BPlusTree::new(4);
+        for i in 0..100 {
+            t.insert(i, vec![i as u64]);
+        }
+        // Existing key across split leaves: mutate in place.
+        t.get_mut(&50).unwrap().push(999);
+        assert_eq!(t.search(&50), Some(&vec![50, 999]));
+        t.get_mut(&50).unwrap().retain(|r| *r != 50);
+        assert_eq!(t.search(&50), Some(&vec![999]));
+        // Absent key: None, tree unchanged.
+        assert!(t.get_mut(&1000).is_none());
+        assert_eq!(t.len(), 100);
+        t.validate().unwrap();
     }
 
     #[test]

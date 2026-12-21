@@ -10,5 +10,13 @@ categories.workspace = true
 publish = true
 description = "Vazi DB core: identifiers, error model, CRC32, format constants"
 
+[features]
+default = []
+# Crash-test fault injection (VAZI_FAULT_POINT env hook in fault_point).
+# OFF by default: production builds compile fault_point to a no-op that
+# never reads the environment and can never abort the process. Enable
+# explicitly only for fault tests: --features fault-injection
+fault-injection = []
+
 [lints]
 workspace = true

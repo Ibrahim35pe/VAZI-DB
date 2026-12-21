@@ -5,12 +5,12 @@
   "name": "vazi-db-0.1.0",
   "documentNamespace": "https://vazi-db.invalid/spdx/vazi-db-0.1.0",
   "creationInfo": {
-    "created": "2026-12-19T00:00:00Z",
+    "created": "2026-12-21T00:00:00Z",
     "creators": [
       "Tool: vazi-phaseB-sbom"
     ]
   },
-  "comment": "Phase B: external Rust crates are used only for vetted cryptography/TLS (argon2, chacha20poly1305, rustls+ring, rcgen, zeroize and transitive deps, incl. platform-conditional windows/wasi entries from Cargo.lock). All database code is VAZI's own. TypeScript/Python SDKs use only their standard libraries. Other-language SDK sources are UNTESTED-NO-TOOLCHAIN and declare no third-party dependencies.",
+  "comment": "Regenerated 2026-12-21 (hardening Phase 5) from Cargo.lock: 78 packages. External Rust crates are used only for vetted cryptography/TLS; all database code is VAZI own. License fields for newly added entries are NOASSERTION pending per-crate review; cargo audit was clean on this lockfile 2026-12-21.",
   "packages": [
     {
       "SPDXID": "SPDXRef-Package-aead",
@@ -341,132 +341,6 @@
           "referenceLocator": "pkg:cargo/digest@0.10.7"
         }
       ]
-    },
-    {
-      "SPDXID": "SPDXRef-Package-vazi-catalog",
-      "name": "vazi-catalog",
-      "versionInfo": "0.1.0",
-      "downloadLocation": "NOASSERTION",
-      "filesAnalyzed": false,
-      "licenseConcluded": "Apache-2.0",
-      "supplier": "Organization: Vazi DB project"
-    },
-    {
-      "SPDXID": "SPDXRef-Package-vazi-cli",
-      "name": "vazi-cli",
-      "versionInfo": "0.1.0",
-      "downloadLocation": "NOASSERTION",
-      "filesAnalyzed": false,
-      "licenseConcluded": "Apache-2.0",
-      "supplier": "Organization: Vazi DB project"
-    },
-    {
-      "SPDXID": "SPDXRef-Package-vazi-core",
-      "name": "vazi-core",
-      "versionInfo": "0.1.0",
-      "downloadLocation": "NOASSERTION",
-      "filesAnalyzed": false,
-      "licenseConcluded": "Apache-2.0",
-      "supplier": "Organization: Vazi DB project"
-    },
-    {
-      "SPDXID": "SPDXRef-Package-vazi-crypto",
-      "name": "vazi-crypto",
-      "versionInfo": "0.1.0",
-      "downloadLocation": "NOASSERTION",
-      "filesAnalyzed": false,
-      "licenseConcluded": "Apache-2.0",
-      "supplier": "Organization: Vazi DB project"
-    },
-    {
-      "SPDXID": "SPDXRef-Package-vazi-protocol",
-      "name": "vazi-protocol",
-      "versionInfo": "0.1.0",
-      "downloadLocation": "NOASSERTION",
-      "filesAnalyzed": false,
-      "licenseConcluded": "Apache-2.0",
-      "supplier": "Organization: Vazi DB project"
-    },
-    {
-      "SPDXID": "SPDXRef-Package-vazi-rs",
-      "name": "vazi-rs",
-      "versionInfo": "0.1.0",
-      "downloadLocation": "NOASSERTION",
-      "filesAnalyzed": false,
-      "licenseConcluded": "Apache-2.0",
-      "supplier": "Organization: Vazi DB project"
-    },
-    {
-      "SPDXID": "SPDXRef-Package-vazi-schema",
-      "name": "vazi-schema",
-      "versionInfo": "0.1.0",
-      "downloadLocation": "NOASSERTION",
-      "filesAnalyzed": false,
-      "licenseConcluded": "Apache-2.0",
-      "supplier": "Organization: Vazi DB project"
-    },
-    {
-      "SPDXID": "SPDXRef-Package-vazi-server",
-      "name": "vazi-server",
-      "versionInfo": "0.1.0",
-      "downloadLocation": "NOASSERTION",
-      "filesAnalyzed": false,
-      "licenseConcluded": "Apache-2.0",
-      "supplier": "Organization: Vazi DB project"
-    },
-    {
-      "SPDXID": "SPDXRef-Package-vazi-sql",
-      "name": "vazi-sql",
-      "versionInfo": "0.1.0",
-      "downloadLocation": "NOASSERTION",
-      "filesAnalyzed": false,
-      "licenseConcluded": "Apache-2.0",
-      "supplier": "Organization: Vazi DB project"
-    },
-    {
-      "SPDXID": "SPDXRef-Package-vazi-storage",
-      "name": "vazi-storage",
-      "versionInfo": "0.1.0",
-      "downloadLocation": "NOASSERTION",
-      "filesAnalyzed": false,
-      "licenseConcluded": "Apache-2.0",
-      "supplier": "Organization: Vazi DB project"
-    },
-    {
-      "SPDXID": "SPDXRef-Package-vazi-transform",
-      "name": "vazi-transform",
-      "versionInfo": "0.1.0",
-      "downloadLocation": "NOASSERTION",
-      "filesAnalyzed": false,
-      "licenseConcluded": "Apache-2.0",
-      "supplier": "Organization: Vazi DB project"
-    },
-    {
-      "SPDXID": "SPDXRef-Package-vazi-txn",
-      "name": "vazi-txn",
-      "versionInfo": "0.1.0",
-      "downloadLocation": "NOASSERTION",
-      "filesAnalyzed": false,
-      "licenseConcluded": "Apache-2.0",
-      "supplier": "Organization: Vazi DB project"
-    },
-    {
-      "SPDXID": "SPDXRef-Package-vazi-types",
-      "name": "vazi-types",
-      "versionInfo": "0.1.0",
-      "downloadLocation": "NOASSERTION",
-      "filesAnalyzed": false,
-      "licenseConcluded": "Apache-2.0",
-      "supplier": "Organization: Vazi DB project"
-    },
-    {
-      "SPDXID": "SPDXRef-Package-vazi-wal",
-      "name": "vazi-wal",
-      "versionInfo": "0.1.0",
-      "downloadLocation": "NOASSERTION",
-      "filesAnalyzed": false,
-      "licenseConcluded": "Apache-2.0",
-      "supplier": "Organization: Vazi DB project"
     },
     {
       "SPDXID": "SPDXRef-Package-find-msvc-tools",
@@ -1173,6 +1047,159 @@
       ]
     },
     {
+      "SPDXID": "SPDXRef-Package-vazi-catalog",
+      "name": "vazi-catalog",
+      "versionInfo": "0.1.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0",
+      "supplier": "Organization: Vazi DB project"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-vazi-cli",
+      "name": "vazi-cli",
+      "versionInfo": "0.1.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0",
+      "supplier": "Organization: Vazi DB project"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-vazi-cluster",
+      "name": "vazi-cluster",
+      "versionInfo": "0.1.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "supplier": "NOASSERTION"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-vazi-consensus",
+      "name": "vazi-consensus",
+      "versionInfo": "0.1.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0",
+      "supplier": "Organization: Vazi DB project"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-vazi-core",
+      "name": "vazi-core",
+      "versionInfo": "0.1.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0",
+      "supplier": "Organization: Vazi DB project"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-vazi-crypto",
+      "name": "vazi-crypto",
+      "versionInfo": "0.1.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0",
+      "supplier": "Organization: Vazi DB project"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-vazi-evolution",
+      "name": "vazi-evolution",
+      "versionInfo": "0.1.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0",
+      "supplier": "Organization: Vazi DB project"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-vazi-protocol",
+      "name": "vazi-protocol",
+      "versionInfo": "0.1.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0",
+      "supplier": "Organization: Vazi DB project"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-vazi-rs",
+      "name": "vazi-rs",
+      "versionInfo": "0.1.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0",
+      "supplier": "Organization: Vazi DB project"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-vazi-schema",
+      "name": "vazi-schema",
+      "versionInfo": "0.1.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0",
+      "supplier": "Organization: Vazi DB project"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-vazi-server",
+      "name": "vazi-server",
+      "versionInfo": "0.1.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0",
+      "supplier": "Organization: Vazi DB project"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-vazi-sql",
+      "name": "vazi-sql",
+      "versionInfo": "0.1.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0",
+      "supplier": "Organization: Vazi DB project"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-vazi-storage",
+      "name": "vazi-storage",
+      "versionInfo": "0.1.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0",
+      "supplier": "Organization: Vazi DB project"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-vazi-transform",
+      "name": "vazi-transform",
+      "versionInfo": "0.1.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0",
+      "supplier": "Organization: Vazi DB project"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-vazi-txn",
+      "name": "vazi-txn",
+      "versionInfo": "0.1.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0",
+      "supplier": "Organization: Vazi DB project"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-vazi-types",
+      "name": "vazi-types",
+      "versionInfo": "0.1.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0",
+      "supplier": "Organization: Vazi DB project"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-vazi-wal",
+      "name": "vazi-wal",
+      "versionInfo": "0.1.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0",
+      "supplier": "Organization: Vazi DB project"
+    },
+    {
       "SPDXID": "SPDXRef-Package-version_check",
       "name": "version_check",
       "versionInfo": "0.9.5",
@@ -1479,24 +1506,6 @@
           "referenceLocator": "pkg:cargo/zeroize@1.9.2"
         }
       ]
-    },
-    {
-      "SPDXID": "SPDXRef-Package-vazi-consensus",
-      "name": "vazi-consensus",
-      "versionInfo": "0.1.0",
-      "downloadLocation": "NOASSERTION",
-      "filesAnalyzed": false,
-      "licenseConcluded": "Apache-2.0",
-      "supplier": "Organization: Vazi DB project"
-    },
-    {
-      "SPDXID": "SPDXRef-Package-vazi-evolution",
-      "name": "vazi-evolution",
-      "versionInfo": "0.1.0",
-      "downloadLocation": "NOASSERTION",
-      "filesAnalyzed": false,
-      "licenseConcluded": "Apache-2.0",
-      "supplier": "Organization: Vazi DB project"
     }
   ]
 }

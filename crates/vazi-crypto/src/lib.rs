@@ -41,7 +41,50 @@ impl Default for Argon2Params {
     }
 }
 
+/// Hard caps on Argon2 cost parameters, enforced both when hashing/
+/// deriving and when *parsing* stored parameters (PHC strings and
+/// encryption headers are attacker/corruption-controlled input: an
+/// unbounded `m=` would make a single login or database open try to
+/// allocate gigabytes). Generous vs. OWASP (m=19 MiB, t=2, p=1) and
+/// RFC 9106 (m=64 MiB, t=3, p=4); the combined `m * t` bound caps
+/// total memory passes so max-m/max-t cannot combine into a
+/// multi-minute derivation.
+pub const MAX_ARGON2_M_KIB: u32 = 256 * 1024;
+pub const MAX_ARGON2_T_COST: u32 = 16;
+pub const MAX_ARGON2_P_LANES: u32 = 16;
+pub const MAX_ARGON2_M_TIMES_T_KIB: u64 = 512 * 1024;
+
 impl Argon2Params {
+    /// Reject parameters outside the hard caps above (and zero
+    /// values, which Argon2 itself would reject less clearly).
+    pub fn validate(self) -> Result<Self> {
+        if self.m_kib == 0 || self.m_kib > MAX_ARGON2_M_KIB {
+            return Err(VaziError::invalid(format!(
+                "Argon2 m_kib {} out of range 1..={MAX_ARGON2_M_KIB}",
+                self.m_kib
+            )));
+        }
+        if self.t_cost == 0 || self.t_cost > MAX_ARGON2_T_COST {
+            return Err(VaziError::invalid(format!(
+                "Argon2 t_cost {} out of range 1..={MAX_ARGON2_T_COST}",
+                self.t_cost
+            )));
+        }
+        if self.p_lanes == 0 || self.p_lanes > MAX_ARGON2_P_LANES {
+            return Err(VaziError::invalid(format!(
+                "Argon2 p_lanes {} out of range 1..={MAX_ARGON2_P_LANES}",
+                self.p_lanes
+            )));
+        }
+        if u64::from(self.m_kib) * u64::from(self.t_cost) > MAX_ARGON2_M_TIMES_T_KIB {
+            return Err(VaziError::invalid(format!(
+                "Argon2 m_kib*t_cost {} exceeds cap {MAX_ARGON2_M_TIMES_T_KIB} KiB-passes",
+                u64::from(self.m_kib) * u64::from(self.t_cost)
+            )));
+        }
+        Ok(self)
+    }
+
     /// Cheap parameters for tests only (never a production default).
     pub fn fast_for_tests() -> Self {
         Self {
@@ -52,7 +95,8 @@ impl Argon2Params {
     }
 
     fn to_params(self) -> Result<Params> {
-        Params::new(self.m_kib, self.t_cost, self.p_lanes, Some(32))
+        let this = self.validate()?;
+        Params::new(this.m_kib, this.t_cost, this.p_lanes, Some(32))
             .map_err(|e| VaziError::invalid(format!("invalid Argon2 parameters: {e}")))
     }
 
@@ -106,6 +150,28 @@ pub fn hash_password(password: &str, params: Argon2Params) -> Result<String> {
 pub fn verify_password(password: &str, phc: &str) -> Result<bool> {
     let parsed = PasswordHash::new(phc).map_err(|e| {
         VaziError::encoding(format!("corrupt Argon2id PHC string in users file: {e}"))
+    })?;
+    // Cap stored cost parameters BEFORE verifying: a crafted PHC
+    // string must not turn one login attempt into a huge
+    // allocation / long derivation (see MAX_ARGON2_*).
+    let param = |name: &str| {
+        parsed
+            .params
+            .get(name)
+            .and_then(|v| v.decimal().ok())
+            .unwrap_or(0)
+    };
+    Argon2Params {
+        m_kib: param("m"),
+        t_cost: param("t"),
+        p_lanes: param("p"),
+    }
+    .validate()
+    .map_err(|e| {
+        VaziError::encoding(format!(
+            "Argon2id PHC parameters out of accepted range in users file: {}",
+            e.message
+        ))
     })?;
     if parsed.algorithm.as_str() != "argon2id" {
         return Err(VaziError::encoding(format!(
@@ -454,5 +520,53 @@ mod tests {
         let mut out = Vec::new();
         open_stream(&key, &header, cursor, &mut out).unwrap();
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn argon2_params_capped_on_hash_and_phc_parse() {
+        // Hashing/deriving with absurd parameters fails fast.
+        for params in [
+            Argon2Params {
+                m_kib: u32::MAX,
+                t_cost: 2,
+                p_lanes: 1,
+            },
+            Argon2Params {
+                m_kib: 19_456,
+                t_cost: u32::MAX,
+                p_lanes: 1,
+            },
+            Argon2Params {
+                m_kib: 19_456,
+                t_cost: 2,
+                p_lanes: u32::MAX,
+            },
+            Argon2Params {
+                m_kib: 0,
+                t_cost: 2,
+                p_lanes: 1,
+            },
+            // Individually in range, combined m*t over the cap.
+            Argon2Params {
+                m_kib: MAX_ARGON2_M_KIB,
+                t_cost: MAX_ARGON2_T_COST,
+                p_lanes: 1,
+            },
+        ] {
+            assert!(params.validate().is_err(), "{params:?}");
+            assert!(hash_password("pw", params).is_err(), "{params:?}");
+            assert!(
+                derive_key("pw", b"0123456789abcdef", params).is_err(),
+                "{params:?}"
+            );
+        }
+        assert!(Argon2Params::default().validate().is_ok());
+        // A stored PHC string claiming huge memory is rejected at
+        // parse/verify time without attempting the derivation.
+        let phc = hash_password("pw", Argon2Params::fast_for_tests()).unwrap();
+        let evil = phc.replace("m=256", "m=4294967295");
+        assert!(verify_password("pw", &evil).is_err());
+        let evil_t = phc.replace("t=1", "t=4294967295");
+        assert!(verify_password("pw", &evil_t).is_err());
     }
 }

@@ -42,6 +42,14 @@
 //! its transaction is doomed (must roll back); because nothing ever waits,
 //! deadlock is impossible by construction. Retry is the caller's job.
 //!
+//! Concurrency (Phase 2): readers run concurrently under an
+//! `RwLock` read lock and never wait on a committing writer's
+//! fsync (commit validates/plans briefly under the write lock,
+//! applies WAL under a separate storage mutex, then publishes
+//! under the write lock — all-or-nothing visibility). A write gate
+//! serialises durable-state mutations; lock order is
+//! write_gate -> inner -> db, never inverted (see `MvccEngine`).
+//!
 //! Phase A: `vacuum` garbage-collects versions no active snapshot can
 //! see (and dropped-table chains when given the live table set), then
 //! compacts storage. Indexes are composite-capable and persist as
@@ -52,7 +60,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use vazi_core::{ErrorCode, FieldId, RecordId, Result, TxnId, VaziError};
 use vazi_storage::{BPlusTree, Database, DatabaseConfig};
 use vazi_types::{encode_composite_key, encode_sortable_key, Decimal, Record, Value};
@@ -155,6 +163,19 @@ pub struct VacuumReport {
     pub bytes_after: u64,
     pub free_pages: usize,
 }
+
+/// Outcome of one bounded `vacuum_step` call.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VacuumStepReport {
+    pub versions_removed: usize,
+    pub rows_removed: usize,
+    /// True when no dead versions remain (at the horizon observed).
+    pub done: bool,
+}
+
+/// Index scan outcome: `(row_id, visible record)` pairs plus how many
+/// entries were examined to produce them.
+pub type IndexScanResult = (Vec<(u64, Record)>, usize);
 
 #[derive(Debug, Clone)]
 pub enum IndexBounds {
@@ -268,7 +289,9 @@ struct Version {
     xmin_seq: u64,
     xmax: Option<TxnId>,
     xmax_seq: Option<u64>,
-    data: Record,
+    /// Shared so scans can collect versions cheaply and clone the
+    /// `Record` only for rows actually returned (Phase 2).
+    data: Arc<Record>,
 }
 
 impl Version {
@@ -276,7 +299,7 @@ impl Version {
         self.xmin_seq <= snapshot_seq && self.xmax_seq.map(|s| s > snapshot_seq).unwrap_or(true)
     }
     fn encode(&self, table_id: u64, row_id: u64) -> Record {
-        let mut rec = self.data.clone();
+        let mut rec = (*self.data).clone();
         rec.fields.insert(F_KIND, Value::Int64(KIND_VERSION));
         rec.fields.insert(F_TABLE, Value::UInt64(table_id));
         rec.fields.insert(F_ROW, Value::UInt64(row_id));
@@ -314,8 +337,13 @@ struct TxnState {
     isolation: Isolation,
     snapshot_seq: u64,
     writes: BTreeMap<(u64, u64), WriteOp>,
-    read_rows: HashSet<(u64, u64)>,
-    read_tables: HashSet<u64>,
+    /// Serializable read sets behind their own mutexes (interior
+    /// mutability): read paths hold only `inner.read()`, so recording
+    /// a read must not need `&mut TxnState`. These are leaf locks —
+    /// held only for one insert/clone/iterate, never while acquiring
+    /// write_gate/inner/db.
+    read_rows: Mutex<HashSet<(u64, u64)>>,
+    read_tables: Mutex<HashSet<u64>>,
     doomed: Option<String>,
 }
 
@@ -340,6 +368,40 @@ fn index_key(data: &Record, fields: &[FieldId]) -> Option<Vec<u8>> {
     Some(encode_composite_key(&values))
 }
 
+/// Does a full composite index key fall inside `bounds`, using exactly
+/// the encoded-key ranges the tree lookup uses (prefix bounds are
+/// `[encode(prefix), encode(prefix) + 0xFF]`, inclusive)? This is the
+/// test a visible version's key must pass for the row to be an index
+/// match at a snapshot, independent of what the latest committed key
+/// (the one in the tree) is.
+fn index_bounds_match(key: &[u8], field_count: usize, bounds: &IndexBounds) -> bool {
+    fn prefix_end(mut key: Vec<u8>) -> Vec<u8> {
+        key.push(0xFF);
+        key
+    }
+    match bounds {
+        IndexBounds::Eq(values) => {
+            let bound = encode_composite_key(values);
+            if values.len() >= field_count {
+                key == bound.as_slice()
+            } else {
+                key >= bound.as_slice() && key <= prefix_end(bound).as_slice()
+            }
+        }
+        IndexBounds::Range { lo, hi } => {
+            let start = lo
+                .as_ref()
+                .map(|v| encode_composite_key(v))
+                .unwrap_or_default();
+            let end = hi
+                .as_ref()
+                .map(|v| prefix_end(encode_composite_key(v)))
+                .unwrap_or_else(|| vec![0xFF]);
+            key >= start.as_slice() && key <= end.as_slice()
+        }
+    }
+}
+
 fn index_values(data: &Record, fields: &[FieldId]) -> Option<Vec<Value>> {
     let mut values = Vec::with_capacity(fields.len());
     for f in fields {
@@ -356,7 +418,6 @@ fn tuples_equal(a: &[Value], b: &[Value]) -> bool {
 }
 
 struct Inner {
-    db: Database,
     /// (table_id,row_id) -> versions ordered by xmin_seq ascending.
     chains: BTreeMap<(u64, u64), Vec<Version>>,
     txns: HashMap<TxnId, TxnState>,
@@ -372,8 +433,40 @@ struct Inner {
     commit_seq: u64,
 }
 
+/// Key range covering exactly one table's chains in the BTreeMap,
+/// so table scans are O(table) not O(database) (Phase 2).
+fn table_range(table_id: u64) -> std::ops::RangeInclusive<(u64, u64)> {
+    (table_id, 0)..=(table_id, u64::MAX)
+}
+
 pub struct MvccEngine {
-    inner: Mutex<Inner>,
+    /// Serialises every operation that mutates durable state or the
+    /// index registry: commit, vacuum/vacuum_step, checkpoint,
+    /// hot_snapshot, register/unregister_index, save_catalog,
+    /// save_blob, demote/promote, rollback-with-writes. Buffering
+    /// writes (insert/update/delete) and all reads do NOT take it,
+    /// so they proceed while a commit fsyncs.
+    write_gate: Mutex<()>,
+    /// MVCC state (chains, txns, locks, indexes, catalog/blob cache).
+    /// Readers take `read()` and run concurrently; only state
+    /// mutation (begin, buffering writes, commit validate/publish,
+    /// vacuum pruning, ...) takes `write()`, briefly.
+    inner: RwLock<Inner>,
+    /// Storage kernel, separate so commit's WAL apply + fsync runs
+    /// under this lock alone — readers never wait on fsync. Every
+    /// `Database` access in this crate goes through this mutex
+    /// (metrics included), which is also what makes hot_snapshot's
+    /// file copy safe while holding it: no buffer-pool writeback
+    /// can run concurrently.
+    //
+    // LOCK ORDER (fixed, never inverted):
+    //   write_gate  ->  inner  ->  db
+    // A lock may be released and a later one taken on its own
+    // (e.g. commit drops `inner` before taking `db` for fsync, then
+    // re-takes `inner` to publish after releasing `db`), but while
+    // holding one lock only locks to its right may be acquired.
+    // TxnState read-set mutexes are leaves below all three.
+    db: Mutex<Database>,
 }
 
 fn get_u64(rec: &Record, f: FieldId) -> Option<u64> {
@@ -391,7 +484,6 @@ impl MvccEngine {
 
     pub fn open_with_config(dir: &Path, config: DatabaseConfig) -> Result<Self> {
         let mut db = Database::open_with_config(dir, config)?;
-        let heap = db.scan()?;
         let mut chains: BTreeMap<(u64, u64), Vec<Version>> = BTreeMap::new();
         let mut catalog_heap_id = None;
         let mut catalog_text = None;
@@ -399,7 +491,9 @@ impl MvccEngine {
         let mut next_txn = 1u64;
         let mut next_row = 1u64;
         let mut commit_seq = 0u64;
-        for (heap_id, mut rec) in heap {
+        // Streaming scan: one record at a time, so open does not peak
+        // at every payload + every record simultaneously (Phase 2).
+        db.scan_each(|heap_id, mut rec| {
             match rec.get(F_KIND) {
                 Some(Value::Int64(KIND_VERSION)) => {
                     let table_id = get_u64(&rec, F_TABLE).unwrap_or(0);
@@ -422,7 +516,7 @@ impl MvccEngine {
                         xmin_seq,
                         xmax: (xmax_raw != 0).then_some(TxnId(xmax_raw)),
                         xmax_seq: (xmax_seq_raw != 0).then_some(xmax_seq_raw),
-                        data: rec,
+                        data: Arc::new(rec),
                     });
                 }
                 Some(Value::Int64(KIND_CATALOG)) => {
@@ -446,7 +540,8 @@ impl MvccEngine {
                 }
                 _ => { /* legacy Phase-1 record: preserved in heap, not MVCC-visible */ }
             }
-        }
+            Ok(())
+        })?;
         for chain in chains.values_mut() {
             chain.sort_by_key(|v| v.xmin_seq);
         }
@@ -458,8 +553,9 @@ impl MvccEngine {
             blobs.insert(key, (ids, text));
         }
         Ok(Self {
-            inner: Mutex::new(Inner {
-                db,
+            write_gate: Mutex::new(()),
+            db: Mutex::new(db),
+            inner: RwLock::new(Inner {
                 chains,
                 txns: HashMap::new(),
                 row_locks: HashMap::new(),
@@ -476,44 +572,41 @@ impl MvccEngine {
     }
 
     pub fn commit_seq(&self) -> u64 {
-        self.inner.lock().unwrap().commit_seq
+        self.inner.read().unwrap().commit_seq
     }
     pub fn active_txns(&self) -> usize {
-        self.inner.lock().unwrap().txns.len()
+        self.inner.read().unwrap().txns.len()
     }
     /// WAL size in bytes (Phase 9 metrics).
     pub fn wal_bytes(&self) -> u64 {
-        self.inner.lock().unwrap().db.wal_bytes()
+        self.db.lock().unwrap().wal_bytes()
     }
     /// Latest WAL LSN (Phase 9 metrics/change feed).
     pub fn current_lsn(&self) -> u64 {
-        self.inner.lock().unwrap().db.current_lsn()
+        self.db.lock().unwrap().current_lsn()
     }
     /// WAL write-reduction counters (frames, compression, fsyncs).
     pub fn wal_stats(&self) -> vazi_storage::WalStats {
-        self.inner.lock().unwrap().db.wal_stats()
+        self.db.lock().unwrap().wal_stats()
     }
     /// Cold-tier state of the storage kernel.
     pub fn tier_stats(&self) -> vazi_storage::TierStats {
-        self.inner.lock().unwrap().db.tier_stats()
+        self.db.lock().unwrap().tier_stats()
     }
     /// Live row count of a table (latest committed versions).
     pub fn table_row_count(&self, table_id: u64) -> u64 {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.read().unwrap();
         inner
             .chains
-            .iter()
-            .filter(|((t, _), chain)| {
-                *t == table_id && chain.last().map(|v| v.xmax_seq.is_none()).unwrap_or(false)
-            })
+            .range(table_range(table_id))
+            .filter(|(_, chain)| chain.last().map(|v| v.xmax_seq.is_none()).unwrap_or(false))
             .count() as u64
     }
     /// Heap record ids backing a table's version chains.
     fn heap_ids_for_table(inner: &Inner, table_id: u64) -> Vec<vazi_core::RecordId> {
         inner
             .chains
-            .iter()
-            .filter(|((t, _), _)| *t == table_id)
+            .range(table_range(table_id))
             .flat_map(|(_, chain)| chain.iter().map(|v| v.heap_id))
             .collect()
     }
@@ -521,58 +614,73 @@ impl MvccEngine {
     /// (see `vazi_storage::tiered`). In-memory chains are untouched,
     /// so reads stay transparent; restart reloads from cold.
     pub fn demote_table(&self, table_id: u64) -> Result<usize> {
-        let mut inner = self.inner.lock().unwrap();
-        let ids = Self::heap_ids_for_table(&inner, table_id);
-        inner.db.demote_records(&ids)
+        let _gate = self.write_gate.lock().unwrap();
+        let ids = {
+            let inner = self.inner.read().unwrap();
+            Self::heap_ids_for_table(&inner, table_id)
+        };
+        // Gate held: no commit/vacuum can retire these heap ids
+        // between collecting them and demoting.
+        self.db.lock().unwrap().demote_records(&ids)
     }
     /// Promote a table's cold version records back to the heap.
     pub fn promote_table(&self, table_id: u64) -> Result<usize> {
-        let mut inner = self.inner.lock().unwrap();
-        let ids = Self::heap_ids_for_table(&inner, table_id);
-        inner.db.promote_records(&ids)
+        let _gate = self.write_gate.lock().unwrap();
+        let ids = {
+            let inner = self.inner.read().unwrap();
+            Self::heap_ids_for_table(&inner, table_id)
+        };
+        self.db.lock().unwrap().promote_records(&ids)
     }
     /// How many of a table's version records are currently cold.
     pub fn cold_records_for_table(&self, table_id: u64) -> usize {
-        let inner = self.inner.lock().unwrap();
-        Self::heap_ids_for_table(&inner, table_id)
-            .iter()
-            .filter(|id| inner.db.is_cold(**id))
-            .count()
+        let inner = self.inner.read().unwrap();
+        let ids = Self::heap_ids_for_table(&inner, table_id);
+        // inner -> db, per the fixed lock order.
+        let db = self.db.lock().unwrap();
+        ids.iter().filter(|id| db.is_cold(**id)).count()
     }
     pub fn load_catalog(&self) -> Option<String> {
-        self.inner.lock().unwrap().catalog_text.clone()
+        self.inner.read().unwrap().catalog_text.clone()
     }
 
     /// Persist the (opaque, catalog-owned) catalog text as a heap record in
     /// its own WAL-committed storage transaction.
     pub fn save_catalog(&self, text: &str) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
+        let _gate = self.write_gate.lock().unwrap();
+        let catalog_heap_id = self.inner.read().unwrap().catalog_heap_id;
         let rec = Record::new()
             .set(F_KIND, Value::Int64(KIND_CATALOG))
             .set(F_CATALOG_TEXT, Value::Text(text.to_string()));
-        let txn = inner.db.begin()?;
-        let result = match inner.catalog_heap_id {
-            Some(id) => inner.db.update(txn, id, rec).map(|_| id),
-            None => inner.db.put(txn, rec),
+        let id = {
+            let mut db = self.db.lock().unwrap();
+            let txn = db.begin()?;
+            let result = match catalog_heap_id {
+                Some(id) => db.update(txn, id, rec).map(|_| id),
+                None => db.put(txn, rec),
+            };
+            match result {
+                Ok(id) => {
+                    db.commit(txn)?;
+                    id
+                }
+                Err(e) => {
+                    let _ = db.abort(txn);
+                    return Err(e);
+                }
+            }
         };
-        match result {
-            Ok(id) => {
-                inner.db.commit(txn)?;
-                inner.catalog_heap_id = Some(id);
-                inner.catalog_text = Some(text.to_string());
-                Ok(())
-            }
-            Err(e) => {
-                let _ = inner.db.abort(txn);
-                Err(e)
-            }
-        }
+        // db released before inner.write (lock order).
+        let mut inner = self.inner.write().unwrap();
+        inner.catalog_heap_id = Some(id);
+        inner.catalog_text = Some(text.to_string());
+        Ok(())
     }
 
     /// All blobs whose key starts with `prefix`, sorted by key
     /// (Phase 13 segmented change log: one blob per append segment).
     pub fn load_blobs_with_prefix(&self, prefix: &str) -> Vec<(String, String)> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.read().unwrap();
         inner
             .blobs
             .iter()
@@ -583,7 +691,7 @@ impl MvccEngine {
 
     pub fn load_blob(&self, key: &str) -> Option<String> {
         self.inner
-            .lock()
+            .read()
             .unwrap()
             .blobs
             .get(key)
@@ -611,50 +719,59 @@ impl MvccEngine {
         if chunks.is_empty() {
             chunks.push(String::new());
         }
-        let mut inner = self.inner.lock().unwrap();
-        let old_ids: Vec<RecordId> = inner
+        let _gate = self.write_gate.lock().unwrap();
+        let old_ids: Vec<RecordId> = self
+            .inner
+            .read()
+            .unwrap()
             .blobs
             .get(key)
             .map(|(ids, _)| ids.clone())
             .unwrap_or_default();
-        let txn = inner.db.begin()?;
-        let mut new_ids = Vec::new();
-        let mut result: Result<()> = Ok(());
-        for id in &old_ids {
-            if let Err(e) = inner.db.delete(txn, *id) {
-                result = Err(e);
-                break;
+        let new_ids = {
+            let mut db = self.db.lock().unwrap();
+            let txn = db.begin()?;
+            let mut new_ids = Vec::new();
+            let mut result: Result<()> = Ok(());
+            for id in &old_ids {
+                if let Err(e) = db.delete(txn, *id) {
+                    result = Err(e);
+                    break;
+                }
             }
-        }
-        if result.is_ok() {
-            for (seq, chunk) in chunks.iter().enumerate() {
-                let rec = Record::new()
-                    .set(F_KIND, Value::Int64(KIND_BLOB))
-                    .set(F_BLOB_KEY, Value::Text(key.to_string()))
-                    .set(F_BLOB_SEQ, Value::UInt64(seq as u64))
-                    .set(F_BLOB_DATA, Value::Text(chunk.clone()));
-                match inner.db.put(txn, rec) {
-                    Ok(id) => new_ids.push(id),
-                    Err(e) => {
-                        result = Err(e);
-                        break;
+            if result.is_ok() {
+                for (seq, chunk) in chunks.iter().enumerate() {
+                    let rec = Record::new()
+                        .set(F_KIND, Value::Int64(KIND_BLOB))
+                        .set(F_BLOB_KEY, Value::Text(key.to_string()))
+                        .set(F_BLOB_SEQ, Value::UInt64(seq as u64))
+                        .set(F_BLOB_DATA, Value::Text(chunk.clone()));
+                    match db.put(txn, rec) {
+                        Ok(id) => new_ids.push(id),
+                        Err(e) => {
+                            result = Err(e);
+                            break;
+                        }
                     }
                 }
             }
-        }
-        match result {
-            Ok(()) => {
-                inner.db.commit(txn)?;
-                inner
-                    .blobs
-                    .insert(key.to_string(), (new_ids, text.to_string()));
-                Ok(())
+            match result {
+                Ok(()) => {
+                    db.commit(txn)?;
+                    new_ids
+                }
+                Err(e) => {
+                    let _ = db.abort(txn);
+                    return Err(e);
+                }
             }
-            Err(e) => {
-                let _ = inner.db.abort(txn);
-                Err(e)
-            }
-        }
+        };
+        self.inner
+            .write()
+            .unwrap()
+            .blobs
+            .insert(key.to_string(), (new_ids, text.to_string()));
+        Ok(())
     }
 
     /// Checkpoint: persist every index's B+Tree pages (stamped with the
@@ -663,52 +780,101 @@ impl MvccEngine {
     /// reported as not persisted in `index_stats` — checkpoint itself
     /// does not fail for derived data.
     pub fn checkpoint(&self) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
-        persist_all_indexes(&mut inner);
-        inner.db.checkpoint()
+        let _gate = self.write_gate.lock().unwrap();
+        self.persist_indexes_releasing_inner();
+        self.db.lock().unwrap().checkpoint()
+    }
+
+    /// Persist unpersisted indexes without holding `inner` across
+    /// storage I/O: collect entries under `inner.read()`, write
+    /// pages under the `db` lock, then stamp flags under
+    /// `inner.write()`. Caller must hold the write gate, which
+    /// keeps commit_seq and the trees stable across the phases.
+    fn persist_indexes_releasing_inner(&self) {
+        let pending: Vec<(u64, Vec<(Vec<u8>, Vec<u64>)>, u64)> = {
+            let inner = self.inner.read().unwrap();
+            inner
+                .indexes
+                .values()
+                .filter(|idx| !idx.persisted)
+                .map(|idx| (idx.def.id, idx.tree.iter_all(), inner.commit_seq))
+                .collect()
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let results: Vec<(u64, bool, u64)> = {
+            let mut db = self.db.lock().unwrap();
+            pending
+                .iter()
+                .map(|(id, entries, stamp)| {
+                    (*id, db.persist_index(*id, entries, *stamp).is_ok(), *stamp)
+                })
+                .collect()
+        };
+        let mut inner = self.inner.write().unwrap();
+        for (id, ok, stamp) in results {
+            if let Some(idx) = inner.indexes.get_mut(&id) {
+                idx.persisted = ok;
+                if ok {
+                    idx.stamp = stamp;
+                }
+            }
+        }
     }
 
     /// Hot backup snapshot (Phase B): checkpoint, then copy
-    /// `data.vazi` + `wal.log` into `dest_dir` **while holding the
-    /// engine lock**, so no commit or buffer-pool writeback can tear
-    /// the copy. Writers block for the duration of the file copy —
-    /// that is the consistency/availability trade-off, stated plainly.
+    /// `data.vazi` + `wal.log` into `dest_dir`. The write gate blocks
+    /// commits and every other durable-state mutation for the whole
+    /// copy, and the `db` lock is held while copying, so no
+    /// buffer-pool writeback (all storage access goes through that
+    /// mutex) can tear the copy. `inner` is released before the
+    /// copy, so readers and write-buffering proceed throughout.
     /// Returns the base LSN captured in the snapshot. The caller adds
     /// manifest/checksums/auth files around it.
     pub fn hot_snapshot(&self, dest_dir: &std::path::Path) -> Result<u64> {
-        let mut inner = self.inner.lock().unwrap();
-        persist_all_indexes(&mut inner);
-        inner.db.checkpoint()?;
-        let base_lsn = inner.db.current_lsn();
+        let _gate = self.write_gate.lock().unwrap();
+        self.persist_indexes_releasing_inner();
+        let mut db = self.db.lock().unwrap();
+        db.checkpoint()?;
+        let base_lsn = db.current_lsn();
+        let src_dir = db.dir().to_path_buf();
         std::fs::create_dir_all(dest_dir)?;
         for name in ["data.vazi", "wal.log"] {
-            let src = inner.db.dir().join(name);
+            let src = src_dir.join(name);
             if src.exists() {
                 std::fs::copy(&src, dest_dir.join(name))?;
             }
         }
+        // Keep the db lock (and with it, exclusion of writeback)
+        // until the copy is complete.
+        drop(db);
         Ok(base_lsn)
     }
 
     pub fn is_encrypted(&self) -> bool {
-        self.inner.lock().unwrap().db.is_encrypted()
+        self.db.lock().unwrap().is_encrypted()
     }
 
     pub fn index_stats(&self, id: u64) -> Option<IndexStats> {
-        let inner = self.inner.lock().unwrap();
-        inner.indexes.get(&id).map(|idx| IndexStats {
+        let inner = self.inner.read().unwrap();
+        let idx = inner.indexes.get(&id)?;
+        let stats = IndexStats {
             id,
             name: idx.def.name.clone(),
             entries: idx.tree.len(),
-            pages: inner.db.index_page_count(id),
+            pages: 0,
             source: idx.source,
             stamp: idx.stamp,
             persisted: idx.persisted,
-        })
+        };
+        // inner -> db, per the fixed lock order.
+        let pages = self.db.lock().unwrap().index_page_count(id);
+        Some(IndexStats { pages, ..stats })
     }
 
     pub fn all_index_stats(&self) -> Vec<IndexStats> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.read().unwrap();
         let mut out: Vec<IndexStats> = inner
             .indexes
             .values()
@@ -716,12 +882,17 @@ impl MvccEngine {
                 id: idx.def.id,
                 name: idx.def.name.clone(),
                 entries: idx.tree.len(),
-                pages: inner.db.index_page_count(idx.def.id),
+                pages: 0,
                 source: idx.source,
                 stamp: idx.stamp,
                 persisted: idx.persisted,
             })
             .collect();
+        // inner -> db, per the fixed lock order.
+        let db = self.db.lock().unwrap();
+        for stats in &mut out {
+            stats.pages = db.index_page_count(stats.id);
+        }
         out.sort_by_key(|s| s.id);
         out
     }
@@ -732,59 +903,69 @@ impl MvccEngine {
     /// `keep_tables` when given (dropped tables), then compact storage
     /// (file shrinks, free pages reused) and re-persist indexes.
     pub fn vacuum(&self, keep_tables: Option<&HashSet<u64>>) -> Result<VacuumReport> {
-        let mut inner = self.inner.lock().unwrap();
-        let horizon = inner
-            .txns
-            .values()
-            .map(|t| t.snapshot_seq)
-            .min()
-            .unwrap_or(inner.commit_seq);
-        let mut heap_ids: Vec<RecordId> = Vec::new();
-        let mut rows_removed = 0usize;
-        let keys: Vec<(u64, u64)> = inner.chains.keys().copied().collect();
-        for key in keys {
-            let drop_table = keep_tables
-                .map(|keep| !keep.contains(&key.0))
-                .unwrap_or(false);
-            let chain = inner.chains.get_mut(&key).unwrap();
-            let before = chain.len();
-            chain.retain(|v| {
-                let dead = drop_table || v.xmax_seq.map(|s| s <= horizon).unwrap_or(false);
-                if dead {
-                    heap_ids.push(v.heap_id);
+        let _gate = self.write_gate.lock().unwrap();
+        let (heap_ids, rows_removed) = {
+            let mut inner = self.inner.write().unwrap();
+            let horizon = inner
+                .txns
+                .values()
+                .map(|t| t.snapshot_seq)
+                .min()
+                .unwrap_or(inner.commit_seq);
+            let mut heap_ids: Vec<RecordId> = Vec::new();
+            let mut rows_removed = 0usize;
+            let keys: Vec<(u64, u64)> = inner.chains.keys().copied().collect();
+            for key in keys {
+                let drop_table = keep_tables
+                    .map(|keep| !keep.contains(&key.0))
+                    .unwrap_or(false);
+                let chain = inner.chains.get_mut(&key).unwrap();
+                let before = chain.len();
+                chain.retain(|v| {
+                    let dead = drop_table || v.xmax_seq.map(|s| s <= horizon).unwrap_or(false);
+                    if dead {
+                        heap_ids.push(v.heap_id);
+                    }
+                    !dead
+                });
+                if chain.is_empty() && before > 0 {
+                    rows_removed += 1;
                 }
-                !dead
-            });
-            if chain.is_empty() && before > 0 {
-                rows_removed += 1;
             }
-        }
-        inner.chains.retain(|_, chain| !chain.is_empty());
+            inner.chains.retain(|_, chain| !chain.is_empty());
+            (heap_ids, rows_removed)
+        };
+        // inner released; readers proceed during storage compaction.
+        // The gate still excludes commits, so the pruned versions
+        // (invisible at every active snapshot) cannot reappear.
         let versions_removed = heap_ids.len();
-        if !heap_ids.is_empty() {
-            let stxn = inner.db.begin()?;
-            let mut result: Result<()> = Ok(());
-            for heap_id in &heap_ids {
-                // Heap record may already be gone if a previous vacuum
-                // crashed after the storage commit; tolerate that.
-                if let Err(e) = inner.db.delete(stxn, *heap_id) {
-                    if e.code != ErrorCode::RecordNotFound {
-                        result = Err(e);
-                        break;
+        let stats = {
+            let mut db = self.db.lock().unwrap();
+            if !heap_ids.is_empty() {
+                let stxn = db.begin()?;
+                let mut result: Result<()> = Ok(());
+                for heap_id in &heap_ids {
+                    // Heap record may already be gone if a previous vacuum
+                    // crashed after the storage commit; tolerate that.
+                    if let Err(e) = db.delete(stxn, *heap_id) {
+                        if e.code != ErrorCode::RecordNotFound {
+                            result = Err(e);
+                            break;
+                        }
+                    }
+                }
+                match result {
+                    Ok(()) => db.commit(stxn)?,
+                    Err(e) => {
+                        let _ = db.abort(stxn);
+                        return Err(e);
                     }
                 }
             }
-            match result {
-                Ok(()) => inner.db.commit(stxn)?,
-                Err(e) => {
-                    let _ = inner.db.abort(stxn);
-                    return Err(e);
-                }
-            }
-        }
-        let stats = inner.db.vacuum()?;
-        persist_all_indexes(&mut inner);
-        inner.db.checkpoint()?;
+            db.vacuum()?
+        };
+        self.persist_indexes_releasing_inner();
+        self.db.lock().unwrap().checkpoint()?;
         Ok(VacuumReport {
             versions_removed,
             rows_removed,
@@ -796,11 +977,102 @@ impl MvccEngine {
         })
     }
 
+    /// Bounded incremental vacuum (Phase 2): prune at most
+    /// `max_versions` dead versions (xmax_seq <= horizon, horizon as
+    /// in `vacuum`, so active snapshots keep every version they can
+    /// see) and delete their heap records in one storage
+    /// transaction. No full-file rewrite, no checkpoint, no index
+    /// re-persist (trees hold only latest-committed keys, which dead
+    /// versions never are). Call repeatedly until `done`.
+    ///
+    /// Order is collect -> delete storage -> prune memory: if the
+    /// storage delete fails, in-memory chains are untouched, so the
+    /// step can simply be retried. The write gate is held
+    /// throughout, so chains cannot change between collect and
+    /// prune (buffering writes add no versions; commits wait).
+    pub fn vacuum_step(&self, max_versions: usize) -> Result<VacuumStepReport> {
+        let _gate = self.write_gate.lock().unwrap();
+        let (dead, done) = {
+            let inner = self.inner.read().unwrap();
+            let horizon = inner
+                .txns
+                .values()
+                .map(|t| t.snapshot_seq)
+                .min()
+                .unwrap_or(inner.commit_seq);
+            let mut dead: Vec<((u64, u64), RecordId)> = Vec::new();
+            let mut done = true;
+            'scan: for (key, chain) in &inner.chains {
+                for v in chain {
+                    if v.xmax_seq.map(|s| s <= horizon).unwrap_or(false) {
+                        if dead.len() >= max_versions {
+                            done = false;
+                            break 'scan;
+                        }
+                        dead.push((*key, v.heap_id));
+                    }
+                }
+            }
+            (dead, done)
+        };
+        if dead.is_empty() {
+            return Ok(VacuumStepReport {
+                versions_removed: 0,
+                rows_removed: 0,
+                done,
+            });
+        }
+        {
+            let mut db = self.db.lock().unwrap();
+            let stxn = db.begin()?;
+            let mut result: Result<()> = Ok(());
+            for (_, heap_id) in &dead {
+                if let Err(e) = db.delete(stxn, *heap_id) {
+                    if e.code != ErrorCode::RecordNotFound {
+                        result = Err(e);
+                        break;
+                    }
+                }
+            }
+            match result {
+                Ok(()) => db.commit(stxn)?,
+                Err(e) => {
+                    let _ = db.abort(stxn);
+                    return Err(e);
+                }
+            }
+        }
+        // Storage delete is durable; now prune exactly those versions.
+        let mut inner = self.inner.write().unwrap();
+        let dead_ids: HashSet<RecordId> = dead.iter().map(|(_, id)| *id).collect();
+        let mut versions_removed = 0usize;
+        let mut rows_removed = 0usize;
+        let mut touched: Vec<(u64, u64)> = dead.iter().map(|(key, _)| *key).collect();
+        touched.sort_unstable();
+        touched.dedup();
+        for key in touched {
+            if let Some(chain) = inner.chains.get_mut(&key) {
+                let before = chain.len();
+                chain.retain(|v| !dead_ids.contains(&v.heap_id));
+                versions_removed += before - chain.len();
+                if chain.is_empty() && before > 0 {
+                    rows_removed += 1;
+                }
+            }
+        }
+        inner.chains.retain(|_, chain| !chain.is_empty());
+        Ok(VacuumStepReport {
+            versions_removed,
+            rows_removed,
+            done,
+        })
+    }
+
     /// Drop without checkpoint: WAL-committed work survives, the rest is
     /// lost — the simulated-crash path.
     pub fn simulate_crash(self) {
-        let inner = self.inner.into_inner().unwrap();
-        inner.db.simulate_crash();
+        let db = self.db.into_inner().unwrap();
+        db.simulate_crash();
     }
 
     // ------------------------------------------------------------------
@@ -813,7 +1085,19 @@ impl MvccEngine {
     /// next open loads from disk. Re-registering an identical index is
     /// a no-op (catalog sync calls this for every index on each DDL).
     pub fn register_index(&self, def: IndexDef) {
-        let mut inner = self.inner.lock().unwrap();
+        let _gate = self.write_gate.lock().unwrap();
+        {
+            // Catalog sync re-registers every index on each DDL;
+            // the identical-def no-op must not block readers.
+            let inner = self.inner.read().unwrap();
+            if let Some(existing) = inner.indexes.get(&def.id) {
+                if existing.def == def {
+                    return;
+                }
+            }
+        }
+        let mut inner = self.inner.write().unwrap();
+        let mut db = self.db.lock().unwrap();
         if let Some(existing) = inner.indexes.get(&def.id) {
             if existing.def == def {
                 return;
@@ -821,7 +1105,7 @@ impl MvccEngine {
         }
         let commit_seq = inner.commit_seq;
         let mut tree: BPlusTree<Vec<u8>, Vec<u64>> = BPlusTree::new(64);
-        let (source, stamp) = match inner.db.load_index(def.id) {
+        let (source, stamp) = match db.load_index(def.id) {
             Ok(Some(persisted)) if persisted.stamp <= commit_seq => {
                 for (key, rows) in &persisted.entries {
                     tree.insert(key.clone(), rows.clone());
@@ -832,18 +1116,31 @@ impl MvccEngine {
                     // Delta catch-up: rows touched after the stamp.
                     let touched: Vec<u64> = inner
                         .chains
-                        .iter()
-                        .filter(|((t, _), chain)| {
-                            *t == def.table_id
-                                && chain.iter().any(|v| {
-                                    v.xmin_seq > persisted.stamp
-                                        || v.xmax_seq.map(|s| s > persisted.stamp).unwrap_or(false)
-                                })
+                        .range(table_range(def.table_id))
+                        .filter(|(_, chain)| {
+                            chain.iter().any(|v| {
+                                v.xmin_seq > persisted.stamp
+                                    || v.xmax_seq.map(|s| s > persisted.stamp).unwrap_or(false)
+                            })
                         })
                         .map(|((_, row), _)| *row)
                         .collect();
                     for row_id in &touched {
-                        remove_row_from_tree(&mut tree, *row_id);
+                        // Remove only under keys this row's versions ever had
+                        // (was: full tree scan per touched row = O(n^2) reopen).
+                        if let Some(chain) = inner.chains.get(&(def.table_id, *row_id)) {
+                            let mut old_keys: Vec<Vec<u8>> = Vec::new();
+                            for v in chain {
+                                if let Some(k) = index_key(&v.data, &def.fields) {
+                                    if !old_keys.contains(&k) {
+                                        old_keys.push(k);
+                                    }
+                                }
+                            }
+                            for k in old_keys {
+                                remove_row_from_key(&mut tree, &k, *row_id);
+                            }
+                        }
                         if let Some(chain) = inner.chains.get(&(def.table_id, *row_id)) {
                             if let Some(v) = latest_committed(chain) {
                                 if let Some(key) = index_key(&v.data, &def.fields) {
@@ -881,21 +1178,23 @@ impl MvccEngine {
             },
         );
         if needs_persist {
-            persist_one_index(&mut inner, def_id);
-            let _ = inner.db.flush();
+            persist_one_index(&mut inner, &mut db, def_id);
+            let _ = db.flush();
         }
     }
 
     pub fn unregister_index(&self, id: u64) {
-        let mut inner = self.inner.lock().unwrap();
-        if inner.indexes.remove(&id).is_some() {
-            let _ = inner.db.drop_index_pages(id);
-            let _ = inner.db.flush();
+        let _gate = self.write_gate.lock().unwrap();
+        let removed = self.inner.write().unwrap().indexes.remove(&id).is_some();
+        if removed {
+            let mut db = self.db.lock().unwrap();
+            let _ = db.drop_index_pages(id);
+            let _ = db.flush();
         }
     }
 
     pub fn indexes_for_table(&self, table_id: u64) -> Vec<IndexDef> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.read().unwrap();
         let mut out: Vec<IndexDef> = inner
             .indexes
             .values()
@@ -911,7 +1210,7 @@ impl MvccEngine {
     // ------------------------------------------------------------------
 
     pub fn begin(&self, isolation: Isolation) -> TxnId {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.write().unwrap();
         let id = TxnId(inner.next_txn);
         inner.next_txn += 1;
         let snapshot_seq = inner.commit_seq;
@@ -921,8 +1220,8 @@ impl MvccEngine {
                 isolation,
                 snapshot_seq,
                 writes: BTreeMap::new(),
-                read_rows: HashSet::new(),
-                read_tables: HashSet::new(),
+                read_rows: Mutex::new(HashSet::new()),
+                read_tables: Mutex::new(HashSet::new()),
                 doomed: None,
             },
         );
@@ -931,7 +1230,7 @@ impl MvccEngine {
 
     /// Statement boundary: READ COMMITTED takes a fresh snapshot.
     pub fn begin_statement(&self, txn: TxnId) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.write().unwrap();
         let seq = inner.commit_seq;
         let state = txn_mut(&mut inner, txn)?;
         check_doomed(state)?;
@@ -942,7 +1241,7 @@ impl MvccEngine {
     }
 
     pub fn snapshot_seq(&self, txn: TxnId) -> Result<u64> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.read().unwrap();
         inner
             .txns
             .get(&txn)
@@ -951,7 +1250,7 @@ impl MvccEngine {
     }
 
     pub fn isolation_of(&self, txn: TxnId) -> Result<Isolation> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.read().unwrap();
         inner
             .txns
             .get(&txn)
@@ -960,13 +1259,15 @@ impl MvccEngine {
     }
 
     pub fn savepoint(&self, txn: TxnId) -> Result<TxnSavepoint> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.read().unwrap();
         let state = inner.txns.get(&txn).ok_or_else(|| txn_not_found(txn))?;
+        let read_rows = state.read_rows.lock().unwrap().clone();
+        let read_tables = state.read_tables.lock().unwrap().clone();
         Ok(TxnSavepoint {
             snapshot_seq: state.snapshot_seq,
             writes: state.writes.clone(),
-            read_rows: state.read_rows.clone(),
-            read_tables: state.read_tables.clone(),
+            read_rows,
+            read_tables,
             row_locks: inner
                 .row_locks
                 .iter()
@@ -983,7 +1284,7 @@ impl MvccEngine {
     }
 
     pub fn rollback_to_savepoint(&self, txn: TxnId, savepoint: &TxnSavepoint) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.write().unwrap();
         if !inner.txns.contains_key(&txn) {
             return Err(txn_not_found(txn));
         }
@@ -997,8 +1298,8 @@ impl MvccEngine {
         let state = txn_mut(&mut inner, txn)?;
         state.snapshot_seq = savepoint.snapshot_seq;
         state.writes = savepoint.writes.clone();
-        state.read_rows = savepoint.read_rows.clone();
-        state.read_tables = savepoint.read_tables.clone();
+        *state.read_rows.lock().unwrap() = savepoint.read_rows.clone();
+        *state.read_tables.lock().unwrap() = savepoint.read_tables.clone();
         state.doomed = None;
         Ok(())
     }
@@ -1006,40 +1307,113 @@ impl MvccEngine {
     /// Historical scan at an MVCC commit sequence (Phase F flashback).
     /// Versions removed by VACUUM are gone; callers must label that.
     pub fn scan_at_commit_seq(&self, table_id: u64, commit_seq: u64) -> Vec<(u64, Record)> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.read().unwrap();
         let mut out = Vec::new();
-        for ((t, row_id), chain) in &inner.chains {
-            if *t != table_id {
-                continue;
-            }
+        for ((_, row_id), chain) in inner.chains.range(table_range(table_id)) {
             if let Some(v) = chain.iter().rev().find(|v| v.visible_at(commit_seq)) {
-                out.push((*row_id, v.data.clone()));
+                out.push((*row_id, (*v.data).clone()));
             }
         }
         out
     }
 
     pub fn rollback(&self, txn: TxnId) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
-        let state = inner.txns.remove(&txn).ok_or_else(|| txn_not_found(txn))?;
-        release_locks(&mut inner, txn);
+        // Rollback-with-writes takes the write gate (its WAL
+        // Begin/Abort frames must not interleave with a commit's
+        // storage transaction); read-only rollback needs no gate.
+        let has_writes = {
+            let inner = self.inner.read().unwrap();
+            let state = inner.txns.get(&txn).ok_or_else(|| txn_not_found(txn))?;
+            !state.writes.is_empty()
+        };
+        let mut gate = if has_writes {
+            Some(self.write_gate.lock().unwrap())
+        } else {
+            None
+        };
+        let state = {
+            let mut inner = self.inner.write().unwrap();
+            let state = inner.txns.remove(&txn).ok_or_else(|| txn_not_found(txn))?;
+            release_locks(&mut inner, txn);
+            state
+        };
         if !state.writes.is_empty() {
+            if gate.is_none() {
+                // Writes appeared between the peek and removal
+                // (concurrent use of the same txn); still serialise.
+                gate = Some(self.write_gate.lock().unwrap());
+            }
             // WAL Begin/Abort frames for the aborted write transaction.
-            let stxn = inner.db.begin()?;
-            inner.db.abort(stxn)?;
+            let mut db = self.db.lock().unwrap();
+            let stxn = db.begin()?;
+            db.abort(stxn)?;
         }
+        drop(gate);
         Ok(())
     }
 
+    /// Commit under the write gate, in three phases so readers
+    /// never wait on fsync:
+    /// 1. validate + build the change plan under `inner.write()`
+    ///    (brief; the txn leaves the registry here, its row/key
+    ///    locks stay held until publish or failure);
+    /// 2. apply to storage + WAL fsync under the `db` lock alone —
+    ///    readers and write-buffering proceed concurrently. Other
+    ///    transactions may buffer writes meanwhile; correctness is
+    ///    preserved because their own commit revalidates under the
+    ///    gate after this commit publishes (first-committer-wins,
+    ///    unique revalidation, serializable read-set validation),
+    ///    and this committer's locks still block conflicting
+    ///    buffering with LockConflict exactly as before;
+    /// 3. publish (commit_seq, chains, indexes) under
+    ///    `inner.write()`, then release locks. Readers therefore
+    ///    see either all of this commit or none of it.
+    /// On any storage error the storage transaction is aborted,
+    /// nothing is published, locks are released, and the error
+    /// propagates (atomicity via WAL replay, as before).
+    ///
+    /// Deliberately NO group-commit coalescing: batching several
+    /// committers behind one fsync would need a queue whose
+    /// validation/publish ordering interacts with first-committer-
+    /// wins and serializable validation; the gate already bounds
+    /// fsync to one committer at a time, and correctness comes
+    /// first.
     pub fn commit(&self, txn: TxnId) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
-        let state = match inner.txns.remove(&txn) {
-            Some(s) => s,
-            None => return Err(txn_not_found(txn)),
+        let _gate = self.write_gate.lock().unwrap();
+        // Phase 1: validate + plan.
+        let (seq, mut plan) = {
+            let mut inner = self.inner.write().unwrap();
+            let state = match inner.txns.remove(&txn) {
+                Some(s) => s,
+                None => return Err(txn_not_found(txn)),
+            };
+            if let Err(e) = validate_commit(&inner, txn, &state) {
+                release_locks(&mut inner, txn);
+                return Err(e);
+            }
+            if state.writes.is_empty() {
+                release_locks(&mut inner, txn);
+                return Ok(()); // read-only: snapshot was consistent
+            }
+            let seq = inner.commit_seq + 1;
+            let plan = build_commit_plan(&inner, txn, seq, state.writes);
+            (seq, plan)
         };
-        let result = commit_inner(&mut inner, txn, &state);
+        // Phase 2: storage apply + fsync, db lock only.
+        let applied = {
+            let mut db = self.db.lock().unwrap();
+            apply_commit_plan(&mut db, &mut plan)
+        };
+        if let Err(e) = applied {
+            let mut inner = self.inner.write().unwrap();
+            release_locks(&mut inner, txn);
+            return Err(e);
+        }
+        // Phase 3: publish.
+        let mut inner = self.inner.write().unwrap();
+        publish_commit(&mut inner, seq, plan);
         release_locks(&mut inner, txn);
-        result
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -1047,12 +1421,12 @@ impl MvccEngine {
     // ------------------------------------------------------------------
 
     pub fn get(&self, txn: TxnId, table_id: u64, row_id: u64) -> Result<Option<Record>> {
-        let mut inner = self.inner.lock().unwrap();
+        let inner = self.inner.read().unwrap();
         let (snapshot, own) = {
-            let state = txn_mut(&mut inner, txn)?;
+            let state = inner.txns.get(&txn).ok_or_else(|| txn_not_found(txn))?;
             check_doomed(state)?;
             if state.isolation == Isolation::Serializable {
-                state.read_rows.insert((table_id, row_id));
+                state.read_rows.lock().unwrap().insert((table_id, row_id));
             }
             (
                 state.snapshot_seq,
@@ -1066,28 +1440,25 @@ impl MvccEngine {
                 .chains
                 .get(&(table_id, row_id))
                 .and_then(|chain| chain.iter().rev().find(|v| v.visible_at(snapshot)))
-                .map(|v| v.data.clone()),
+                .map(|v| (*v.data).clone()),
         })
     }
 
     /// Snapshot scan of one table with own writes overlaid, row_id order.
     pub fn scan(&self, txn: TxnId, table_id: u64) -> Result<Vec<(u64, Record)>> {
-        let mut inner = self.inner.lock().unwrap();
+        let inner = self.inner.read().unwrap();
         let (snapshot, own) = {
-            let state = txn_mut(&mut inner, txn)?;
+            let state = inner.txns.get(&txn).ok_or_else(|| txn_not_found(txn))?;
             check_doomed(state)?;
             if state.isolation == Isolation::Serializable {
-                state.read_tables.insert(table_id);
+                state.read_tables.lock().unwrap().insert(table_id);
             }
             (state.snapshot_seq, own_writes_of(state, table_id))
         };
         let mut out: BTreeMap<u64, Record> = BTreeMap::new();
-        for ((t, row_id), chain) in &inner.chains {
-            if *t != table_id {
-                continue;
-            }
+        for ((_, row_id), chain) in inner.chains.range(table_range(table_id)) {
             if let Some(v) = chain.iter().rev().find(|v| v.visible_at(snapshot)) {
-                out.insert(*row_id, v.data.clone());
+                out.insert(*row_id, (*v.data).clone());
             }
         }
         apply_own(&mut out, own);
@@ -1098,9 +1469,10 @@ impl MvccEngine {
     /// worker threads when the visible row count reaches `min_rows`
     /// and `workers > 1`. Result (row_id order, own-write overlay,
     /// serializable read-set recording) is identical to `scan`.
-    /// The engine lock is held while workers clone, so concurrent
-    /// transactions wait for the clone either way; parallelism only
-    /// shortens that wall time.
+    /// Visible versions are collected as `Arc<Record>` under
+    /// `inner.read()` and cloned in parallel while still holding
+    /// that read lock: other readers are never blocked by it, only
+    /// state mutation waits for the clone to finish.
     pub fn scan_with_workers(
         &self,
         txn: TxnId,
@@ -1108,35 +1480,32 @@ impl MvccEngine {
         workers: usize,
         min_rows: usize,
     ) -> Result<Vec<(u64, Record)>> {
-        let mut inner = self.inner.lock().unwrap();
+        let inner = self.inner.read().unwrap();
         let (snapshot, own) = {
-            let state = txn_mut(&mut inner, txn)?;
+            let state = inner.txns.get(&txn).ok_or_else(|| txn_not_found(txn))?;
             check_doomed(state)?;
             if state.isolation == Isolation::Serializable {
-                state.read_tables.insert(table_id);
+                state.read_tables.lock().unwrap().insert(table_id);
             }
             (state.snapshot_seq, own_writes_of(state, table_id))
         };
         // Visible versions in row_id order (chains is a BTreeMap keyed
-        // by (table_id, row_id)).
-        let mut visible: Vec<(u64, &Record)> = Vec::new();
-        for ((t, row_id), chain) in &inner.chains {
-            if *t != table_id {
-                continue;
-            }
+        // by (table_id, row_id)). Arc clones only — no Record copies yet.
+        let mut visible: Vec<(u64, Arc<Record>)> = Vec::new();
+        for ((_, row_id), chain) in inner.chains.range(table_range(table_id)) {
             if let Some(v) = chain.iter().rev().find(|v| v.visible_at(snapshot)) {
-                visible.push((*row_id, &v.data));
+                visible.push((*row_id, Arc::clone(&v.data)));
             }
         }
         let cloned: Vec<(u64, Record)> = if workers <= 1 || visible.len() < min_rows {
             visible
                 .into_iter()
-                .map(|(row_id, record)| (row_id, record.clone()))
+                .map(|(row_id, record)| (row_id, (*record).clone()))
                 .collect()
         } else {
             let chunk_count = (workers * 4).min(visible.len());
             let chunk_size = visible.len().div_ceil(chunk_count);
-            let chunks: Vec<&[(u64, &Record)]> = visible.chunks(chunk_size).collect();
+            let chunks: Vec<&[(u64, Arc<Record>)]> = visible.chunks(chunk_size).collect();
             let parts: Vec<Vec<(u64, Record)>> = std::thread::scope(|scope| {
                 let handles: Vec<_> = chunks
                     .into_iter()
@@ -1144,7 +1513,7 @@ impl MvccEngine {
                         scope.spawn(move || {
                             chunk
                                 .iter()
-                                .map(|(row_id, record)| (*row_id, (*record).clone()))
+                                .map(|(row_id, record)| (*row_id, (**record).clone()))
                                 .collect::<Vec<_>>()
                         })
                     })
@@ -1164,28 +1533,80 @@ impl MvccEngine {
         Ok(out.into_iter().collect())
     }
 
-    /// Index candidate lookup. Returns visible rows plus how many index
-    /// entries were examined. Own uncommitted writes are NOT in the tree;
-    /// callers union `own_writes` and re-apply their predicate.
+    /// Index lookup consistent with the transaction's MVCC snapshot.
+    /// Returns visible rows whose *visible version's* index key matches
+    /// `bounds`, plus how many entries were examined. Own uncommitted
+    /// writes are NOT in the tree; callers union `own_writes` and
+    /// re-apply their predicate.
+    ///
+    /// The B+Tree holds only the latest committed key per row, so for a
+    /// snapshot older than the latest commit the tree alone is neither
+    /// sound nor complete: a row updated into the searched key after
+    /// the snapshot is a candidate whose visible version does not match
+    /// (filtered by re-checking the visible version's key), and a row
+    /// updated away from — or deleted out of — the searched key after
+    /// the snapshot is missing from the tree although its visible
+    /// version matches (recovered by supplementing from the version
+    /// chains). Both checks happen under the same `inner.read()`
+    /// acquisition as the tree lookup; commit publish needs
+    /// `inner.write()`, so no commit can interleave between them.
+    /// The supplement is O(table chains) and only runs for stale
+    /// snapshots; `index_scan_if_current` lets callers that prefer a
+    /// plain sequential scan for stale snapshots avoid it.
     pub fn index_scan(
         &self,
         txn: TxnId,
         index_id: u64,
         bounds: &IndexBounds,
-    ) -> Result<(Vec<(u64, Record)>, usize)> {
-        let mut inner = self.inner.lock().unwrap();
+    ) -> Result<IndexScanResult> {
+        Ok(self
+            .index_scan_inner(txn, index_id, bounds, false)?
+            .expect("unconditional index scan always runs"))
+    }
+
+    /// Like `index_scan`, but only when the transaction's snapshot is
+    /// still current (`snapshot_seq >= commit_seq`) at the moment the
+    /// `inner` read lock is taken; otherwise returns `Ok(None)` and the
+    /// caller must fall back (e.g. to a sequential MVCC scan).
+    ///
+    /// The currency decision and the tree scan are one atomic step
+    /// under that read lock (commit publish needs `inner.write()`). Checking `snapshot_seq >= commit_seq`
+    /// through separate calls and scanning afterwards races with a
+    /// concurrent commit: the commit can remove the key of a row that
+    /// is still visible to the snapshot, hiding it from the index
+    /// scan. That check-then-scan pattern must not be reintroduced.
+    pub fn index_scan_if_current(
+        &self,
+        txn: TxnId,
+        index_id: u64,
+        bounds: &IndexBounds,
+    ) -> Result<Option<IndexScanResult>> {
+        self.index_scan_inner(txn, index_id, bounds, true)
+    }
+
+    fn index_scan_inner(
+        &self,
+        txn: TxnId,
+        index_id: u64,
+        bounds: &IndexBounds,
+        only_if_current: bool,
+    ) -> Result<Option<IndexScanResult>> {
+        let inner = self.inner.read().unwrap();
         let snapshot = {
-            let state = txn_mut(&mut inner, txn)?;
+            let state = inner.txns.get(&txn).ok_or_else(|| txn_not_found(txn))?;
             check_doomed(state)?;
             state.snapshot_seq
         };
-        let (table_id, candidates) = {
+        let (table_id, fields, candidates) = {
             let idx = inner.indexes.get(&index_id).ok_or_else(|| {
                 VaziError::new(
                     ErrorCode::KeyNotFound,
                     format!("index {index_id} not registered"),
                 )
             })?;
+            if only_if_current && snapshot < inner.commit_seq {
+                return Ok(None);
+            }
             let prefix_end = |mut key: Vec<u8>| {
                 key.push(0xFF);
                 key
@@ -1219,29 +1640,65 @@ impl MvccEngine {
                         .collect()
                 }
             };
-            (idx.def.table_id, rows)
+            (idx.def.table_id, idx.def.fields.clone(), rows)
         };
         {
-            let state = txn_mut(&mut inner, txn)?;
+            let state = inner.txns.get(&txn).ok_or_else(|| txn_not_found(txn))?;
             if state.isolation == Isolation::Serializable {
                 // Conservative phantom protection for predicate reads.
-                state.read_tables.insert(table_id);
+                state.read_tables.lock().unwrap().insert(table_id);
             }
         }
-        let examined = candidates.len();
-        let mut out = Vec::new();
+        let mut examined = candidates.len();
+        let candidate_set: HashSet<u64> = candidates.iter().copied().collect();
+        // (visible key, row_id, record); the key only orders the
+        // supplemented stale-snapshot result deterministically.
+        let mut out: Vec<(Vec<u8>, u64, Record)> = Vec::new();
+        let mut seen: HashSet<u64> = HashSet::new();
         for row_id in candidates {
+            if !seen.insert(row_id) {
+                continue;
+            }
             if let Some(chain) = inner.chains.get(&(table_id, row_id)) {
                 if let Some(v) = chain.iter().rev().find(|v| v.visible_at(snapshot)) {
-                    out.push((row_id, v.data.clone()));
+                    if let Some(key) = index_key(&v.data, &fields) {
+                        if index_bounds_match(&key, fields.len(), bounds) {
+                            out.push((key, row_id, (*v.data).clone()));
+                        }
+                    }
                 }
             }
         }
-        Ok((out, examined))
+        if snapshot < inner.commit_seq {
+            // Stale snapshot: rows whose visible version matches but
+            // whose latest committed key no longer does (updated away
+            // or deleted after the snapshot) are absent from the tree.
+            // Recover them from the version chains, still under the
+            // same read lock, so the result equals a table scan filtered
+            // by the bounds at this snapshot.
+            for ((_, row_id), chain) in inner.chains.range(table_range(table_id)) {
+                if candidate_set.contains(row_id) {
+                    continue;
+                }
+                examined += 1;
+                if let Some(v) = chain.iter().rev().find(|v| v.visible_at(snapshot)) {
+                    if let Some(key) = index_key(&v.data, &fields) {
+                        if index_bounds_match(&key, fields.len(), bounds) {
+                            out.push((key, *row_id, (*v.data).clone()));
+                        }
+                    }
+                }
+            }
+            out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        }
+        Ok(Some((
+            out.into_iter().map(|(_, row_id, r)| (row_id, r)).collect(),
+            examined,
+        )))
     }
 
     pub fn own_writes(&self, txn: TxnId, table_id: u64) -> Result<Vec<(u64, Option<Record>)>> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.read().unwrap();
         let state = inner.txns.get(&txn).ok_or_else(|| txn_not_found(txn))?;
         Ok(own_writes_of(state, table_id)
             .into_iter()
@@ -1264,7 +1721,7 @@ impl MvccEngine {
         table_id: u64,
         row_id: u64,
     ) -> Vec<(u64, u64, Option<u64>, Option<u64>)> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.read().unwrap();
         inner
             .chains
             .get(&(table_id, row_id))
@@ -1282,7 +1739,7 @@ impl MvccEngine {
     // ------------------------------------------------------------------
 
     pub fn insert(&self, txn: TxnId, table_id: u64, data: Record) -> Result<u64> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.write().unwrap();
         {
             let state = txn_mut(&mut inner, txn)?;
             check_doomed(state)?;
@@ -1298,7 +1755,7 @@ impl MvccEngine {
     }
 
     pub fn update(&self, txn: TxnId, table_id: u64, row_id: u64, data: Record) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.write().unwrap();
         let snapshot = {
             let state = txn_mut(&mut inner, txn)?;
             check_doomed(state)?;
@@ -1344,7 +1801,7 @@ impl MvccEngine {
     }
 
     pub fn delete(&self, txn: TxnId, table_id: u64, row_id: u64) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.write().unwrap();
         let snapshot = {
             let state = txn_mut(&mut inner, txn)?;
             check_doomed(state)?;
@@ -1378,7 +1835,7 @@ impl MvccEngine {
         // of the same key conflicts instead of racing the delete.
         if let Some(chain) = inner.chains.get(&(table_id, row_id)) {
             if let Some(v) = chain.iter().rev().find(|v| v.visible_at(snapshot)) {
-                let data = v.data.clone();
+                let data = Arc::clone(&v.data);
                 lock_unique_keys(&mut inner, txn, table_id, &data)?;
             }
         }
@@ -1556,9 +2013,8 @@ fn unique_candidates(inner: &Inner, def: &IndexDef, table_id: u64, values: &[Val
     {
         inner
             .chains
-            .keys()
-            .filter(|(t, _)| *t == table_id)
-            .map(|(_, row_id)| *row_id)
+            .range(table_range(table_id))
+            .map(|((_, row_id), _)| *row_id)
             .collect()
     } else {
         inner
@@ -1623,10 +2079,7 @@ fn check_unique_and_lock(
 }
 
 fn build_tree_from_chains(inner: &Inner, def: &IndexDef, tree: &mut BPlusTree<Vec<u8>, Vec<u64>>) {
-    for ((table_id, row_id), chain) in &inner.chains {
-        if *table_id != def.table_id {
-            continue;
-        }
+    for ((_, row_id), chain) in inner.chains.range(table_range(def.table_id)) {
         if let Some(v) = latest_committed(chain) {
             if let Some(key) = index_key(&v.data, &def.fields) {
                 let mut rows = tree.search(&key).cloned().unwrap_or_default();
@@ -1639,31 +2092,28 @@ fn build_tree_from_chains(inner: &Inner, def: &IndexDef, tree: &mut BPlusTree<Ve
     }
 }
 
-fn remove_row_from_tree(tree: &mut BPlusTree<Vec<u8>, Vec<u64>>, row_id: u64) {
-    let keys: Vec<Vec<u8>> = tree
-        .iter_all()
-        .into_iter()
-        .filter(|(_, rows)| rows.contains(&row_id))
-        .map(|(k, _)| k)
-        .collect();
-    for key in keys {
-        if let Some(rows) = tree.search(&key).cloned() {
-            let rows: Vec<u64> = rows.into_iter().filter(|r| *r != row_id).collect();
-            if rows.is_empty() {
-                tree.delete(&key);
-            } else {
-                tree.insert(key, rows);
-            }
+fn remove_row_from_key(tree: &mut BPlusTree<Vec<u8>, Vec<u64>>, key: &[u8], row_id: u64) {
+    // In place: posting lists on low-cardinality keys can hold
+    // thousands of row ids; cloning + re-inserting per write made
+    // index maintenance O(list length) in allocations.
+    let now_empty = match tree.get_mut(&key.to_vec()) {
+        Some(rows) => {
+            rows.retain(|r| *r != row_id);
+            rows.is_empty()
         }
+        None => false,
+    };
+    if now_empty {
+        tree.delete(&key.to_vec());
     }
 }
 
-fn persist_one_index(inner: &mut Inner, id: u64) {
+fn persist_one_index(inner: &mut Inner, db: &mut Database, id: u64) {
     let (entries, stamp) = match inner.indexes.get(&id) {
         Some(idx) => (idx.tree.iter_all(), inner.commit_seq),
         None => return,
     };
-    match inner.db.persist_index(id, &entries, stamp) {
+    match db.persist_index(id, &entries, stamp) {
         Ok(_) => {
             if let Some(idx) = inner.indexes.get_mut(&id) {
                 idx.persisted = true;
@@ -1678,14 +2128,11 @@ fn persist_one_index(inner: &mut Inner, id: u64) {
     }
 }
 
-fn persist_all_indexes(inner: &mut Inner) {
-    let ids: Vec<u64> = inner.indexes.keys().copied().collect();
-    for id in ids {
-        persist_one_index(inner, id);
-    }
-}
-
-fn commit_inner(inner: &mut Inner, txn: TxnId, state: &TxnState) -> Result<()> {
+/// Commit phase 1a (under `inner.write()`, gate held): doom check,
+/// serializable read-set validation, write-write validation
+/// (first-committer-wins), unique revalidation. Read-only commits
+/// pass trivially once the doom check has run.
+fn validate_commit(inner: &Inner, txn: TxnId, state: &TxnState) -> Result<()> {
     if let Some(msg) = &state.doomed {
         return Err(VaziError::new(
             ErrorCode::SerializationFailure,
@@ -1698,7 +2145,7 @@ fn commit_inner(inner: &mut Inner, txn: TxnId, state: &TxnState) -> Result<()> {
 
     // SERIALIZABLE read-set validation (SSI-lite, see module docs).
     if state.isolation == Isolation::Serializable {
-        for (table_id, row_id) in &state.read_rows {
+        for (table_id, row_id) in state.read_rows.lock().unwrap().iter() {
             if let Some(chain) = inner.chains.get(&(*table_id, *row_id)) {
                 if chain.iter().any(|v| {
                     v.xmin_seq > state.snapshot_seq
@@ -1713,18 +2160,16 @@ fn commit_inner(inner: &mut Inner, txn: TxnId, state: &TxnState) -> Result<()> {
                 }
             }
         }
-        for table_id in &state.read_tables {
-            let changed =
-                inner
-                    .chains
-                    .iter()
-                    .filter(|((t, _), _)| t == table_id)
-                    .any(|(_, chain)| {
-                        chain.iter().any(|v| {
-                            v.xmin_seq > state.snapshot_seq
-                                || v.xmax_seq.map(|s| s > state.snapshot_seq).unwrap_or(false)
-                        })
-                    });
+        for table_id in state.read_tables.lock().unwrap().iter() {
+            let changed = inner
+                .chains
+                .range(table_range(*table_id))
+                .any(|(_, chain)| {
+                    chain.iter().any(|v| {
+                        v.xmin_seq > state.snapshot_seq
+                            || v.xmax_seq.map(|s| s > state.snapshot_seq).unwrap_or(false)
+                    })
+                });
             if changed {
                 return Err(VaziError::new(
                     ErrorCode::SerializationFailure,
@@ -1768,75 +2213,121 @@ fn commit_inner(inner: &mut Inner, txn: TxnId, state: &TxnState) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
 
-    // Materialise as ONE storage transaction: WAL Begin/Put.../Commit,
-    // fsync on commit, then heap apply. Crash before the commit frame is
-    // durable => WAL replay discards everything (atomicity).
-    let seq = inner.commit_seq + 1;
-    let stxn = inner.db.begin()?;
-    // ((table,row), old version stamped xmax, new version)
-    type VersionChange = ((u64, u64), Option<Version>, Option<Version>);
-    let mut new_versions: Vec<VersionChange> = Vec::new();
-    let mut apply = |inner: &mut Inner| -> Result<()> {
-        for ((table_id, row_id), op) in &state.writes {
-            let old = inner
-                .chains
-                .get(&(*table_id, *row_id))
-                .and_then(|chain| chain.last().cloned());
-            match op {
-                WriteOp::Insert(data) => {
-                    let mut v = Version {
-                        heap_id: RecordId(0),
-                        xmin: txn,
-                        xmin_seq: seq,
-                        xmax: None,
-                        xmax_seq: None,
-                        data: data.clone(),
-                    };
-                    v.heap_id = inner.db.put(stxn, v.encode(*table_id, *row_id))?;
-                    new_versions.push(((*table_id, *row_id), None, Some(v)));
+/// One planned version change: ((table,row), old version stamped
+/// xmax, new version). New versions get their heap_id in phase 2.
+/// (key, stamped old, new, old-required) — old-required separates
+/// update/delete (target must exist) from insert (no old version).
+type VersionChange = ((u64, u64), Option<Version>, Option<Version>, bool);
+
+/// Commit phase 1b (under `inner.write()`, gate held): snapshot the
+/// old versions to stamp and build the new versions, consuming the
+/// buffered writes. Validation has already run, so update/delete
+/// targets exist; a missing target here is an internal error
+/// surfaced in phase 2 exactly as before (plan carries no old
+/// version and apply rejects it) — see apply_commit_plan.
+fn build_commit_plan(
+    inner: &Inner,
+    txn: TxnId,
+    seq: u64,
+    writes: BTreeMap<(u64, u64), WriteOp>,
+) -> Vec<VersionChange> {
+    let mut plan = Vec::with_capacity(writes.len());
+    for ((table_id, row_id), op) in writes {
+        let old = inner
+            .chains
+            .get(&(table_id, row_id))
+            .and_then(|chain| chain.last().cloned());
+        match op {
+            WriteOp::Insert(data) => {
+                let v = Version {
+                    heap_id: RecordId(0),
+                    xmin: txn,
+                    xmin_seq: seq,
+                    xmax: None,
+                    xmax_seq: None,
+                    data: Arc::new(data),
+                };
+                plan.push(((table_id, row_id), None, Some(v), false));
+            }
+            WriteOp::Update(data) => {
+                let old_v = old.map(|mut o| {
+                    o.xmax = Some(txn);
+                    o.xmax_seq = Some(seq);
+                    o
+                });
+                let v = Version {
+                    heap_id: RecordId(0),
+                    xmin: txn,
+                    xmin_seq: seq,
+                    xmax: None,
+                    xmax_seq: None,
+                    data: Arc::new(data),
+                };
+                plan.push(((table_id, row_id), old_v, Some(v), true));
+            }
+            WriteOp::Delete => {
+                let old_v = old.map(|mut o| {
+                    o.xmax = Some(txn);
+                    o.xmax_seq = Some(seq);
+                    o
+                });
+                plan.push(((table_id, row_id), old_v, None, true));
+            }
+        }
+    }
+    plan
+}
+
+/// Commit phase 2 (`db` lock only, gate held, no `inner` lock):
+/// materialise the plan as ONE storage transaction — WAL
+/// Begin/Put.../Commit, fsync on commit, then heap apply. Crash
+/// before the commit frame is durable => WAL replay discards
+/// everything (atomicity). Any error aborts the storage
+/// transaction; the caller publishes nothing and releases locks.
+fn apply_commit_plan(db: &mut Database, plan: &mut [VersionChange]) -> Result<()> {
+    let stxn = db.begin()?;
+    let mut apply = |db: &mut Database| -> Result<()> {
+        for ((table_id, row_id), old_v, new_v, old_required) in plan.iter_mut() {
+            match (&*old_v, &mut *new_v, *old_required) {
+                (None, Some(v), false) => {
+                    v.heap_id = db.put(stxn, v.encode(*table_id, *row_id))?;
                 }
-                WriteOp::Update(data) => {
-                    let mut old_v =
-                        old.ok_or_else(|| VaziError::internal("update target vanished at commit"))?;
-                    old_v.xmax = Some(txn);
-                    old_v.xmax_seq = Some(seq);
-                    inner
-                        .db
-                        .update(stxn, old_v.heap_id, old_v.encode(*table_id, *row_id))?;
-                    let mut v = Version {
-                        heap_id: RecordId(0),
-                        xmin: txn,
-                        xmin_seq: seq,
-                        xmax: None,
-                        xmax_seq: None,
-                        data: data.clone(),
-                    };
-                    v.heap_id = inner.db.put(stxn, v.encode(*table_id, *row_id))?;
-                    new_versions.push(((*table_id, *row_id), Some(old_v), Some(v)));
+                (Some(old), Some(v), _) => {
+                    db.update(stxn, old.heap_id, old.encode(*table_id, *row_id))?;
+                    v.heap_id = db.put(stxn, v.encode(*table_id, *row_id))?;
                 }
-                WriteOp::Delete => {
-                    let mut old_v =
-                        old.ok_or_else(|| VaziError::internal("delete target vanished at commit"))?;
-                    old_v.xmax = Some(txn);
-                    old_v.xmax_seq = Some(seq);
-                    inner
-                        .db
-                        .update(stxn, old_v.heap_id, old_v.encode(*table_id, *row_id))?;
-                    new_versions.push(((*table_id, *row_id), Some(old_v), None));
+                (Some(old), None, _) => {
+                    db.update(stxn, old.heap_id, old.encode(*table_id, *row_id))?;
+                }
+                (None, _, true) | (None, None, false) => {
+                    return Err(VaziError::internal(
+                        "update/delete target vanished at commit",
+                    ));
                 }
             }
         }
-        inner.db.commit(stxn)
+        db.commit(stxn)
     };
-    if let Err(e) = apply(inner) {
-        let _ = inner.db.abort(stxn);
+    if let Err(e) = apply(db) {
+        let _ = db.abort(stxn);
         return Err(e);
     }
+    Ok(())
+}
 
-    // WAL commit is durable: now publish versions + maintain indexes.
+/// Commit phase 3 (under `inner.write()`, gate held): WAL commit is
+/// durable, so publish versions + maintain indexes atomically with
+/// respect to readers (they hold `inner.read()`).
+fn publish_commit(inner: &mut Inner, seq: u64, plan: Vec<VersionChange>) {
     inner.commit_seq = seq;
-    for ((table_id, row_id), old_v, new_v) in new_versions {
+    // Index defs per table, resolved once per commit instead of
+    // scanning/cloning the whole index registry for every row.
+    let mut defs_cache: std::collections::HashMap<u64, Vec<IndexDef>> =
+        std::collections::HashMap::new();
+    for ((table_id, row_id), old_v, new_v, _) in plan {
         let chain = inner.chains.entry((table_id, row_id)).or_default();
         if let Some(old_v) = &old_v {
             if let Some(last) = chain.last_mut() {
@@ -1848,36 +2339,32 @@ fn commit_inner(inner: &mut Inner, txn: TxnId, state: &TxnState) -> Result<()> {
             chain.push(v.clone());
         }
         // Index maintenance for this table.
-        let defs: Vec<IndexDef> = inner
-            .indexes
-            .values()
-            .filter(|i| i.def.table_id == table_id)
-            .map(|i| i.def.clone())
-            .collect();
-        for def in defs {
+        let defs = defs_cache.entry(table_id).or_insert_with(|| {
+            inner
+                .indexes
+                .values()
+                .filter(|i| i.def.table_id == table_id)
+                .map(|i| i.def.clone())
+                .collect()
+        });
+        for def in defs.clone() {
             if let Some(idx) = inner.indexes.get_mut(&def.id) {
+                idx.persisted = false; // tree changed; checkpoint must rewrite
                 if let Some(old_v) = &old_v {
                     if let Some(key) = index_key(&old_v.data, &def.fields) {
-                        {
-                            if let Some(rows) = idx.tree.search(&key).cloned() {
-                                let rows: Vec<u64> =
-                                    rows.into_iter().filter(|r| *r != row_id).collect();
-                                if rows.is_empty() {
-                                    idx.tree.delete(&key);
-                                } else {
-                                    idx.tree.insert(key, rows);
-                                }
-                            }
-                        }
+                        remove_row_from_key(&mut idx.tree, &key, row_id);
                     }
                 }
                 if let Some(new_v) = &new_v {
                     if let Some(key) = index_key(&new_v.data, &def.fields) {
-                        {
-                            let mut rows = idx.tree.search(&key).cloned().unwrap_or_default();
-                            if !rows.contains(&row_id) {
-                                rows.push(row_id);
-                                idx.tree.insert(key, rows);
+                        match idx.tree.get_mut(&key) {
+                            Some(rows) => {
+                                if !rows.contains(&row_id) {
+                                    rows.push(row_id);
+                                }
+                            }
+                            None => {
+                                idx.tree.insert(key, vec![row_id]);
                             }
                         }
                     }
@@ -1885,7 +2372,6 @@ fn commit_inner(inner: &mut Inner, txn: TxnId, state: &TxnState) -> Result<()> {
             }
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2224,6 +2710,195 @@ mod tests {
         assert_eq!(stats.entries, 5);
     }
 
+    fn register_value_index(engine: &MvccEngine) {
+        engine.register_index(IndexDef {
+            id: 1,
+            name: "idx_v".into(),
+            table_id: 1,
+            fields: vec![FieldId(1000)],
+            unique: false,
+        });
+    }
+
+    fn index_values_at(engine: &MvccEngine, txn: TxnId, bounds: &IndexBounds) -> Vec<i64> {
+        let (rows, _) = engine.index_scan(txn, 1, bounds).unwrap();
+        let mut values: Vec<i64> = rows.iter().map(|(_, r)| val(r)).collect();
+        values.sort_unstable();
+        values
+    }
+
+    /// Regression (index/snapshot race): the B+Tree holds only the
+    /// latest committed keys. A snapshot older than a commit that
+    /// updated the indexed key away — or deleted the row — must still
+    /// find the row through the index, exactly as a table scan does.
+    #[test]
+    fn index_scan_old_snapshot_sees_row_updated_away_or_deleted() {
+        for delete in [false, true] {
+            let engine = MvccEngine::open(&temp_dir(if delete {
+                "idx-old-del"
+            } else {
+                "idx-old-upd"
+            }))
+            .unwrap();
+            register_value_index(&engine);
+            let row = seed(&engine, 30);
+            seed(&engine, 40);
+
+            let reader = engine.begin(Isolation::RepeatableRead);
+            let writer = engine.begin(Isolation::ReadCommitted);
+            if delete {
+                engine.delete(writer, 1, row).unwrap();
+            } else {
+                engine.update(writer, 1, row, rec(31)).unwrap();
+            }
+            engine.commit(writer).unwrap();
+
+            // Table scan at the old snapshot still sees age=30.
+            let table: Vec<i64> = engine
+                .scan(reader, 1)
+                .unwrap()
+                .iter()
+                .map(|(_, r)| val(r))
+                .filter(|v| *v == 30)
+                .collect();
+            assert_eq!(table, vec![30], "delete={delete}");
+            // Index scan at the same snapshot must agree.
+            assert_eq!(
+                index_values_at(&engine, reader, &IndexBounds::Eq(vec![Value::Int64(30)])),
+                vec![30],
+                "delete={delete}: visible row hidden by index"
+            );
+            assert_eq!(
+                index_values_at(
+                    &engine,
+                    reader,
+                    &IndexBounds::Range {
+                        lo: Some(vec![Value::Int64(30)]),
+                        hi: Some(vec![Value::Int64(30)]),
+                    },
+                ),
+                vec![30],
+                "delete={delete}: range bounds"
+            );
+            // And the new key must not leak into the old snapshot.
+            assert_eq!(
+                index_values_at(&engine, reader, &IndexBounds::Eq(vec![Value::Int64(31)])),
+                Vec::<i64>::new(),
+                "delete={delete}"
+            );
+            engine.commit(reader).unwrap();
+
+            // Fresh snapshot sees the committed state via the index.
+            let fresh = engine.begin(Isolation::ReadCommitted);
+            assert_eq!(
+                index_values_at(&engine, fresh, &IndexBounds::Eq(vec![Value::Int64(30)])),
+                Vec::<i64>::new(),
+                "delete={delete}"
+            );
+            if !delete {
+                assert_eq!(
+                    index_values_at(&engine, fresh, &IndexBounds::Eq(vec![Value::Int64(31)])),
+                    vec![31]
+                );
+            }
+            engine.commit(fresh).unwrap();
+        }
+    }
+
+    /// The mirror image: rows inserted — or updated into the searched
+    /// key — after the snapshot must not appear through the index for
+    /// that snapshot, and an uncommitted insert must not appear at all.
+    #[test]
+    fn index_scan_old_snapshot_hides_inserted_or_updated_into() {
+        let engine = MvccEngine::open(&temp_dir("idx-old-ins")).unwrap();
+        register_value_index(&engine);
+        let row = seed(&engine, 31);
+
+        let reader = engine.begin(Isolation::RepeatableRead);
+
+        // Uncommitted insert: invisible to a concurrent fresh reader.
+        let writer = engine.begin(Isolation::ReadCommitted);
+        engine.insert(writer, 1, rec(30)).unwrap();
+        let concurrent = engine.begin(Isolation::ReadCommitted);
+        assert_eq!(
+            index_values_at(
+                &engine,
+                concurrent,
+                &IndexBounds::Eq(vec![Value::Int64(30)])
+            ),
+            Vec::<i64>::new(),
+            "uncommitted row leaked through index"
+        );
+        engine.commit(concurrent).unwrap();
+        engine.commit(writer).unwrap();
+
+        // Committed after the reader's snapshot: still invisible to it,
+        // visible to a fresh snapshot.
+        assert_eq!(
+            index_values_at(&engine, reader, &IndexBounds::Eq(vec![Value::Int64(30)])),
+            Vec::<i64>::new(),
+            "row committed after snapshot leaked through index"
+        );
+        let fresh = engine.begin(Isolation::ReadCommitted);
+        assert_eq!(
+            index_values_at(&engine, fresh, &IndexBounds::Eq(vec![Value::Int64(30)])),
+            vec![30]
+        );
+        engine.commit(fresh).unwrap();
+
+        // Update into the searched key after the snapshot: the old
+        // snapshot must keep seeing the old value under its old key
+        // only (no duplicate under the new key).
+        let writer = engine.begin(Isolation::ReadCommitted);
+        engine.update(writer, 1, row, rec(30)).unwrap();
+        engine.commit(writer).unwrap();
+        assert_eq!(
+            index_values_at(&engine, reader, &IndexBounds::Eq(vec![Value::Int64(30)])),
+            Vec::<i64>::new()
+        );
+        assert_eq!(
+            index_values_at(&engine, reader, &IndexBounds::Eq(vec![Value::Int64(31)])),
+            vec![31]
+        );
+        engine.commit(reader).unwrap();
+    }
+
+    /// `index_scan_if_current` is the atomic decide-and-scan the SQL
+    /// layer uses: current snapshot scans the tree, a snapshot made
+    /// stale by a concurrent commit declines (caller seq-scans)
+    /// instead of scanning a tree that no longer matches it.
+    #[test]
+    fn index_scan_if_current_declines_stale_snapshot() {
+        let engine = MvccEngine::open(&temp_dir("idx-if-current")).unwrap();
+        register_value_index(&engine);
+        let row = seed(&engine, 30);
+        let bounds = IndexBounds::Eq(vec![Value::Int64(30)]);
+
+        let reader = engine.begin(Isolation::RepeatableRead);
+        let (rows, examined) = engine
+            .index_scan_if_current(reader, 1, &bounds)
+            .unwrap()
+            .expect("current snapshot uses the index");
+        assert_eq!((rows.len(), examined), (1, 1));
+        assert_eq!(rows[0].0, row);
+
+        // Concurrent commit moves the row out of the key; the reader's
+        // snapshot is now stale and the index must decline atomically.
+        let writer = engine.begin(Isolation::ReadCommitted);
+        engine.update(writer, 1, row, rec(31)).unwrap();
+        engine.commit(writer).unwrap();
+        assert!(
+            engine
+                .index_scan_if_current(reader, 1, &bounds)
+                .unwrap()
+                .is_none(),
+            "stale snapshot must not scan the latest-committed tree"
+        );
+        // The unconditional scan still answers for the old snapshot.
+        assert_eq!(index_values_at(&engine, reader, &bounds), vec![30]);
+        engine.commit(reader).unwrap();
+    }
+
     #[test]
     fn vacuum_reclaims_versions_but_respects_active_snapshot() {
         let dir = temp_dir("mvcc-vacuum");
@@ -2257,5 +2932,145 @@ mod tests {
         let t = engine.begin(Isolation::ReadCommitted);
         assert_eq!(val(&engine.get(t, 1, row).unwrap().unwrap()), 99);
         engine.commit(t).unwrap();
+    }
+    /// Readers scanning while a writer commits whole generations:
+    /// every scan must see exactly one generation (all rows equal),
+    /// never a torn mix, and readers are not blocked into errors.
+    #[test]
+    fn concurrent_readers_during_writer_commits() {
+        let engine = Arc::new(MvccEngine::open(&temp_dir("conc-readers")).unwrap());
+        let rows: Vec<u64> = (0..16).map(|_| seed(&engine, 0)).collect();
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let e = engine.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for _ in 0..60 {
+                    let t = e.begin(Isolation::ReadCommitted);
+                    let scanned = e.scan(t, 1).unwrap();
+                    assert_eq!(scanned.len(), 16);
+                    let gen = val(&scanned[0].1);
+                    assert!((0..=30).contains(&gen), "generation {gen}");
+                    assert!(
+                        scanned.iter().all(|(_, r)| val(r) == gen),
+                        "torn scan: mixed generations"
+                    );
+                    e.commit(t).unwrap();
+                }
+            }));
+        }
+        let e = engine.clone();
+        let b = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            for gen in 1..=30 {
+                let t = e.begin(Isolation::ReadCommitted);
+                for row in &rows {
+                    e.update(t, 1, *row, rec(gen)).unwrap();
+                }
+                e.commit(t).unwrap();
+            }
+        }));
+        for h in handles {
+            h.join().unwrap();
+        }
+        let t = engine.begin(Isolation::ReadCommitted);
+        assert!(engine.scan(t, 1).unwrap().iter().all(|(_, r)| val(r) == 30));
+        engine.commit(t).unwrap();
+    }
+
+    /// Point reads inside one RR snapshot racing generation commits:
+    /// all rows read in the snapshot belong to one generation —
+    /// a commit is never partially visible.
+    #[test]
+    fn concurrent_commit_never_partially_visible() {
+        let engine = Arc::new(MvccEngine::open(&temp_dir("conc-atomic")).unwrap());
+        let rows: Vec<u64> = (0..16).map(|_| seed(&engine, 0)).collect();
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let e = engine.clone();
+            let b = barrier.clone();
+            let rows = rows.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for _ in 0..60 {
+                    let t = e.begin(Isolation::RepeatableRead);
+                    let values: Vec<i64> = rows
+                        .iter()
+                        .map(|row| val(&e.get(t, 1, *row).unwrap().unwrap()))
+                        .collect();
+                    assert!(
+                        values.iter().all(|v| *v == values[0]),
+                        "partial commit visible: {values:?}"
+                    );
+                    e.commit(t).unwrap();
+                }
+            }));
+        }
+        let e = engine.clone();
+        let b = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            for gen in 1..=30 {
+                let t = e.begin(Isolation::ReadCommitted);
+                for row in &rows {
+                    e.update(t, 1, *row, rec(gen)).unwrap();
+                }
+                e.commit(t).unwrap();
+            }
+        }));
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn vacuum_step_bounded_and_respects_active_snapshot() {
+        let engine = MvccEngine::open(&temp_dir("vacuum-step")).unwrap();
+        let row = seed(&engine, 0);
+        for v in 1..=9 {
+            let t = engine.begin(Isolation::ReadCommitted);
+            engine.update(t, 1, row, rec(v)).unwrap();
+            engine.commit(t).unwrap();
+        }
+        // Reader snapshot sees v=9; later updates must not let the
+        // step prune that version.
+        let reader = engine.begin(Isolation::RepeatableRead);
+        for v in 10..=12 {
+            let t = engine.begin(Isolation::ReadCommitted);
+            engine.update(t, 1, row, rec(v)).unwrap();
+            engine.commit(t).unwrap();
+        }
+        assert_eq!(engine.version_chain(1, row).len(), 13);
+        // Zero budget: nothing removed, not done (9 dead versions).
+        let report = engine.vacuum_step(0).unwrap();
+        assert_eq!((report.versions_removed, report.done), (0, false));
+        // Bounded steps: 4 + 4 + 1, then done.
+        let report = engine.vacuum_step(4).unwrap();
+        assert_eq!((report.versions_removed, report.done), (4, false));
+        let report = engine.vacuum_step(4).unwrap();
+        assert_eq!((report.versions_removed, report.done), (4, false));
+        let report = engine.vacuum_step(4).unwrap();
+        assert_eq!((report.versions_removed, report.done), (1, true));
+        assert_eq!(engine.version_chain(1, row).len(), 4);
+        assert_eq!(
+            val(&engine.get(reader, 1, row).unwrap().unwrap()),
+            9,
+            "active snapshot version preserved by vacuum_step"
+        );
+        engine.commit(reader).unwrap();
+        // Horizon advances: the rest but the live version goes.
+        let report = engine.vacuum_step(100).unwrap();
+        assert_eq!((report.versions_removed, report.done), (3, true));
+        assert_eq!(engine.version_chain(1, row).len(), 1);
+        let t = engine.begin(Isolation::ReadCommitted);
+        assert_eq!(val(&engine.get(t, 1, row).unwrap().unwrap()), 12);
+        engine.commit(t).unwrap();
+        // Idempotent when nothing is dead.
+        let report = engine.vacuum_step(100).unwrap();
+        assert_eq!((report.versions_removed, report.done), (0, true));
     }
 }

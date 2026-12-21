@@ -43,15 +43,27 @@ pub fn migrate_legacy_data_files(dir: &std::path::Path) {
     }
 }
 
-/// Phase C fault-injection hook for crash tests. When the environment
-/// variable `VAZI_FAULT_POINT` equals `name`, the process aborts
-/// immediately (simulating kill -9 / power loss at exactly this point,
-/// with no destructors run). `VAZI_FAULT_AFTER=N` aborts on the Nth
-/// hit of the named point (default 1), so tests can skip setup hits.
-/// Unset in production: one env lookup per call site, no behaviour
-/// change. Points: before_wal_fsync, after_wal_fsync,
-/// checkpoint_after_flush, backfill_chunk_committed,
-/// migration_activation_before_persist.
+/// Phase C fault-injection hook for crash tests.
+///
+/// Behind the opt-in `fault-injection` Cargo feature, which is OFF by
+/// default: without it this is a complete no-op — the environment is
+/// never read and the process can never be aborted through this hook,
+/// so production/release binaries are immune to `VAZI_FAULT_POINT`
+/// even if someone who controls the environment sets it.
+///
+/// With `--features fault-injection`: when the environment variable
+/// `VAZI_FAULT_POINT` equals `name`, the process aborts immediately
+/// (simulating kill -9 / power loss at exactly this point, with no
+/// destructors run). `VAZI_FAULT_AFTER=N` aborts on the Nth hit of
+/// the named point (default 1), so tests can skip setup hits.
+/// Points: before_wal_fsync, after_wal_fsync, checkpoint_after_flush,
+/// backfill_chunk_committed, migration_activation_before_persist.
+#[cfg(not(feature = "fault-injection"))]
+#[inline]
+pub fn fault_point(_name: &str) {}
+
+/// See the no-op variant above; this is the `fault-injection` build.
+#[cfg(feature = "fault-injection")]
 pub fn fault_point(name: &str) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static HITS: AtomicUsize = AtomicUsize::new(0);
@@ -402,6 +414,26 @@ mod tests {
         assert_eq!(ErrorCode::DuplicateKey.as_u32(), 4001);
         let e = VaziError::invalid("bad email");
         assert_eq!(format!("{e}"), "[VAZI-1001] bad email");
+    }
+
+    /// Without the opt-in `fault-injection` feature (the default,
+    /// production build), fault_point must be a no-op even when
+    /// VAZI_FAULT_POINT names the exact point being hit: no env read,
+    /// no abort. With the feature this test is compiled out (the
+    /// abort behaviour is covered by vazi-cli's phase_c_fault tests,
+    /// run with --features fault-injection).
+    #[cfg(not(feature = "fault-injection"))]
+    #[test]
+    fn fault_point_is_noop_without_feature_even_with_env_set() {
+        std::env::set_var("VAZI_FAULT_POINT", "before_wal_fsync");
+        std::env::set_var("VAZI_FAULT_AFTER", "1");
+        // Would abort the whole test process if the hook were live.
+        for _ in 0..3 {
+            fault_point("before_wal_fsync");
+        }
+        fault_point("checkpoint_after_flush");
+        std::env::remove_var("VAZI_FAULT_POINT");
+        std::env::remove_var("VAZI_FAULT_AFTER");
     }
 
     #[test]

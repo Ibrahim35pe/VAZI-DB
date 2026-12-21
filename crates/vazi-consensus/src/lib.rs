@@ -22,22 +22,48 @@
 //! secret) with per-sender sequence replay protection. Without a
 //! key the wire is plaintext and anyone reaching the port can
 //! propose writes; node startup logs an explicit insecure-mode
-//! warning in that case.
+//! warning in that case. Optionally, per-node identity
+//! (`identity`, `ClusterConfig::identity`) binds each node id and
+//! direct client to a certificate fingerprint in a local registry,
+//! so a secret holder can no longer impersonate another node and
+//! one node can be revoked without rotating the cluster secret;
+//! it needs a transport that presents peer fingerprints (mTLS).
 //!
 //! Precise guarantees and limits are documented in
 //! `docs/CONSENSUS_HA.md`. In short: single-datacenter crash-fault
-//! tolerance; no pre-vote, no TLS (AEAD envelope instead when a
-//! secret is configured), optional integration into the
-//! `vazi-server` write paths (see the server's consensus mode),
-//! and client writes that time out may or may not have committed
-//! (retry must be idempotent or checked).
+//! tolerance; no TLS (AEAD envelope instead when a secret is
+//! configured, per-node identity fingerprints when configured),
+//! optional integration into the `vazi-server` write paths (see
+//! the server's consensus mode), and client writes that time out
+//! may or may not have committed (retry must be idempotent or
+//! checked).
+//!
+//! Phase 3 operational Raft (WP-3): pre-vote (a partitioned or
+//! rejoining node cannot raise the cluster term), CheckQuorum (a
+//! leader that loses majority contact steps down instead of
+//! holding clients until write timeouts), group-commit coalescing
+//! of concurrent leader appends (one log fsync per batch; ack
+//! semantics unchanged — majority fsync + apply), and `Hello`
+//! capability/version negotiation. New-feature RPCs are only sent
+//! to peers that advertised them; a peer that never answers
+//! `Hello` (older binary) is protocol 1 and the cluster runs in
+//! the old mode with it — rolling upgrade never corrupts, it
+//! either negotiates, falls back, or (with
+//! `ClusterConfig::protocol_min` raised) refuses clearly. The
+//! CFG2 identity-entry gate ([`Node::cfg2_gate_open`]) opens only
+//! when every member negotiated the CFG2 feature; it is not
+//! advertised by default because CFG2 apply is not implemented
+//! yet, so no code path issues CFG2 entries.
 
+pub mod identity;
 pub mod snapshot;
 pub mod sql;
+#[cfg(feature = "tls")]
+pub mod tls_transport;
 pub mod transport;
 pub mod wire;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -45,9 +71,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub use identity::{
+    Fingerprint, IdentityConfig, IdentityError, IdentityRegistry, VerifiedPrincipal,
+};
 pub use snapshot::{Snapshot, SnapshotMeta};
-pub use transport::{InProcessTransport, TcpTransport, Transport};
-pub use wire::{AuthKey, Envelope, Rpc, RpcResponse};
+#[cfg(feature = "tls")]
+pub use tls_transport::{serve_tls_until, TlsIdentity, TlsPooledTransport, TlsTransportConfig};
+pub use transport::{
+    serve_pooled_until, InProcessTransport, PoolConfig, PooledTcpTransport, ServeConfig,
+    TcpTransport, Transport,
+};
+pub use wire::{feature, negotiate, AuthKey, Envelope, Negotiation, Rpc, RpcResponse};
 
 pub type NodeId = u64;
 pub type Term = u64;
@@ -86,7 +120,14 @@ const PEER_RPC_TIMEOUT: Duration = Duration::from_secs(1);
 const SNAPSHOT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn is_reserved_command(command: &[u8]) -> bool {
-    command.starts_with(BATCH_PREFIX) || command.starts_with(CONFIG_PREFIX)
+    // CFG2 (identity config entries, see `identity`) is reserved
+    // before any node issues it, so a user command can never
+    // collide with the future format. Issuance itself waits for
+    // the capability gate: an older node would silently ignore a
+    // CFG2 entry, so no code path creates one yet.
+    command.starts_with(BATCH_PREFIX)
+        || command.starts_with(CONFIG_PREFIX)
+        || command.starts_with(identity::CONFIG2_PREFIX)
 }
 
 /// Encode a batch of commands as one log entry. The batch is
@@ -231,6 +272,42 @@ pub struct ClusterConfig {
     pub snapshot_threshold: u64,
     /// Snapshots retained on disk per node (newest N, minimum 1).
     pub snapshot_retention: usize,
+    /// Per-node identity enforcement (see `identity`): when set,
+    /// every incoming envelope must be presented by the transport
+    /// with a certificate fingerprint registered for exactly the
+    /// claimed sender (node id, or a registered client for sender
+    /// 0). `None` (default) keeps today's behaviour: the shared
+    /// secret alone authenticates, and any secret holder can claim
+    /// any sender id.
+    pub identity: Option<IdentityConfig>,
+    /// Feature bits advertised to peers in `Hello` (see
+    /// `wire::feature`). A feature is used with a peer only when
+    /// both sides advertised it. Default: pre-vote only. Clearing
+    /// `feature::PRE_VOTE` pins this node to the old election
+    /// behaviour (it neither sends nor is sent pre-votes).
+    /// `feature::IDENTITY_CFG2` must not be advertised until CFG2
+    /// apply is implemented (see `wire::feature`).
+    pub advertised_features: u64,
+    /// Oldest wire protocol this node will speak to peers.
+    /// Default 1: older (pre-`Hello`) peers are served in the old
+    /// mode — the rolling-upgrade fallback. Raise to 2 to refuse
+    /// peer RPCs with any peer that has not negotiated protocol 2
+    /// (clear refusal instead of old-mode operation; use only
+    /// once every member is upgraded).
+    pub protocol_min: u32,
+    /// Newest wire protocol this node advertises in `Hello`.
+    /// Default `wire::PROTOCOL_MAX`. Lowering it (e.g. to 1)
+    /// negotiates every peer down to the old mode.
+    pub protocol_max: u32,
+    /// Group-commit gathering window on the leader, in
+    /// milliseconds. Concurrent appends are always coalesced
+    /// into one log write + fsync with no added delay; a non-zero
+    /// window additionally waits up to this long to gather more
+    /// appends into the batch, trading write latency for fewer
+    /// fsyncs/replication rounds. Default 0 (no added latency).
+    /// Ack semantics never change: a write is acknowledged only
+    /// after majority fsync + apply, batched or not.
+    pub group_commit_window_ms: u64,
 }
 
 impl std::fmt::Debug for ClusterConfig {
@@ -243,6 +320,11 @@ impl std::fmt::Debug for ClusterConfig {
             .field("auth_key", &self.auth_key.as_ref().map(|_| "<redacted>"))
             .field("snapshot_threshold", &self.snapshot_threshold)
             .field("snapshot_retention", &self.snapshot_retention)
+            .field("identity", &self.identity)
+            .field("advertised_features", &self.advertised_features)
+            .field("protocol_min", &self.protocol_min)
+            .field("protocol_max", &self.protocol_max)
+            .field("group_commit_window_ms", &self.group_commit_window_ms)
             .finish_non_exhaustive()
     }
 }
@@ -269,6 +351,11 @@ impl ClusterConfig {
             auth_key: None,
             snapshot_threshold: 1024,
             snapshot_retention: 3,
+            identity: None,
+            advertised_features: wire::LOCAL_FEATURES,
+            protocol_min: wire::PROTOCOL_MIN,
+            protocol_max: wire::PROTOCOL_MAX,
+            group_commit_window_ms: 0,
         }
     }
 
@@ -277,6 +364,31 @@ impl ClusterConfig {
     pub fn with_secret(mut self, secret: &str) -> Result<Self, String> {
         self.auth_key = Some(AuthKey::from_secret(secret)?);
         Ok(self)
+    }
+
+    /// Enforce per-node identity from a local fingerprint registry
+    /// (see `identity`). Requires a transport that presents peer
+    /// fingerprints via `Node::handle_envelope_from` (mTLS, WP-2);
+    /// with a transport that presents none, all wire traffic is
+    /// rejected — fail closed, never a silent fallback to the
+    /// shared secret alone.
+    pub fn with_identity(mut self, identity: IdentityConfig) -> Self {
+        self.identity = Some(identity);
+        self
+    }
+
+    /// Override the feature bits advertised in `Hello` (see
+    /// `advertised_features`).
+    pub fn with_advertised_features(mut self, features: u64) -> Self {
+        self.advertised_features = features;
+        self
+    }
+
+    /// Set the group-commit gathering window (see
+    /// `group_commit_window_ms`).
+    pub fn with_group_commit_window_ms(mut self, window_ms: u64) -> Self {
+        self.group_commit_window_ms = window_ms;
+        self
     }
 }
 
@@ -324,6 +436,27 @@ pub trait Applier: Send {
     /// report at least `index` and later entries apply on top.
     fn restore(&mut self, _payload: &[u8], _index: LogIndex) -> Result<(), String> {
         Err("snapshot restore is not supported by this applier".to_string())
+    }
+
+    /// Replace the state machine state with the snapshot envelope
+    /// installed at `path` (streamed InstallSnapshot, WP-4/WP-9).
+    /// The default reads the envelope and delegates to
+    /// [`Applier::restore`], so legacy appliers keep working;
+    /// appliers that can stream (the SQL applier) override this to
+    /// unpack with bounded memory. The envelope at `path` has
+    /// already been checksum-verified by the receiver.
+    fn restore_from_snapshot_file(&mut self, path: &Path, index: LogIndex) -> Result<(), String> {
+        let data =
+            std::fs::read(path).map_err(|e| format!("read snapshot {}: {e}", path.display()))?;
+        let snap = Snapshot::decode(&data)?;
+        if snap.meta.last_included_index != index {
+            return Err(format!(
+                "snapshot file {} is for index {}, not {index}",
+                path.display(),
+                snap.meta.last_included_index
+            ));
+        }
+        self.restore(&snap.payload, index)
     }
 
     /// Highest log index known to be reflected in the state
@@ -395,12 +528,28 @@ pub struct NodeStatus {
     /// Non-voting learners this leader is catching up (leader-local
     /// state; empty on followers).
     pub learners: Vec<NodeId>,
+    /// True while a pre-vote round is in flight (role stays
+    /// follower/candidate; the term does not move unless the
+    /// pre-vote wins and a real election starts).
+    pub pre_voting: bool,
+    /// Leader append batches written since startup (group-commit
+    /// coalescing: each batch is one log write + one fsync).
+    pub group_commit_batches: u64,
+    /// Entries appended through those batches. The
+    /// entries/batches ratio is the average coalescing factor;
+    /// sequential writes are batches of one.
+    pub group_commit_entries: u64,
+    /// Members (excluding self) with a completed `Hello`
+    /// negotiation at protocol 2. Members not counted here are
+    /// legacy (protocol 1), incompatible, or not yet contacted —
+    /// see `Node::peer_protocol`.
+    pub negotiated_peers: usize,
 }
 
 impl NodeStatus {
     pub fn to_text(&self) -> String {
         format!(
-            "id={} role={} term={} leader={} commit_index={} last_applied={} last_log_index={} snapshot_index={} peers={} learners={}",
+            "id={} role={} term={} leader={} commit_index={} last_applied={} last_log_index={} snapshot_index={} peers={} learners={} prevoting={} group_batches={} group_entries={} negotiated_peers={}",
             self.id,
             self.role.as_str(),
             self.term,
@@ -424,9 +573,75 @@ impl NodeStatus {
                     .map(|id| id.to_string())
                     .collect::<Vec<_>>()
                     .join(",")
-            }
+            },
+            self.pre_voting,
+            self.group_commit_batches,
+            self.group_commit_entries,
+            self.negotiated_peers
         )
     }
+}
+
+/// What this node knows about a peer's wire protocol, learned
+/// from `Hello` negotiation (refreshed periodically, so upgrades
+/// and downgrades are noticed without a restart).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerProtocol {
+    /// Never successfully contacted (or every attempt failed at
+    /// the transport level). Treated as protocol 1 for sending:
+    /// only old-mode RPCs until negotiation proves otherwise.
+    Unknown,
+    /// The peer rejected `Hello` as an unknown tag: an older
+    /// binary speaking protocol 1 with no features. The cluster
+    /// runs in the old mode with it (unless `protocol_min` was
+    /// raised, in which case peer RPCs to it are refused).
+    Legacy,
+    /// `Hello` completed; `protocol`/`features` are the agreed
+    /// values (feature intersection of both advertisements).
+    Negotiated { protocol: u32, features: u64 },
+    /// The peer answered `Hello` but the version ranges do not
+    /// overlap: no common protocol. Peer RPCs to it are refused
+    /// with a clear error until one side is upgraded.
+    Incompatible { their_min: u32, their_max: u32 },
+}
+
+impl PeerProtocol {
+    /// Agreed feature bits, or 0 unless negotiated at protocol 2.
+    pub fn features(&self) -> u64 {
+        match self {
+            PeerProtocol::Negotiated { features, .. } => *features,
+            _ => 0,
+        }
+    }
+
+    pub fn has_feature(&self, feature_bit: u64) -> bool {
+        self.features() & feature_bit != 0
+    }
+}
+
+/// Outcome of one pre-vote round (see `Inner::campaign`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreVoteOutcome {
+    /// Majority would vote: start a real election.
+    Won,
+    /// At least one peer explicitly refused (leader alive or
+    /// stale log): do not campaign, do not fall back.
+    Denied,
+    /// No majority and no explicit refusal: negotiated peers
+    /// unreachable/too few. Fall back to a real election only in
+    /// a known-mixed (legacy member) cluster.
+    Unreachable,
+    /// State changed during the round (leader contact, higher
+    /// term learned, role/membership change): discard the round.
+    Aborted,
+}
+
+/// One peer's negotiation record plus when it was learned (for
+/// periodic refresh).
+#[derive(Debug, Clone, Copy)]
+struct PeerRecord {
+    protocol: PeerProtocol,
+    updated: Instant,
 }
 
 // ---------------------------------------------------------------------------
@@ -806,6 +1021,24 @@ struct State {
     /// Last applied index at which an automatic snapshot failed;
     /// avoids retrying (and logging) on every apply.
     snapshot_failed_at: Option<LogIndex>,
+    /// Last time a legitimate leader contacted us (AppendEntries /
+    /// InstallSnapshot accepted), or we became leader. Pre-vote
+    /// responders deny probes while this is fresh: the leader is
+    /// alive, so the prober is partitioned or stale and must not
+    /// disrupt the cluster (leader-lease check).
+    last_leader_contact: Option<Instant>,
+    /// When this node became leader in the current term (the
+    /// election win itself is quorum contact). CheckQuorum gives
+    /// a new leader one election timeout to collect acks.
+    leader_since: Option<Instant>,
+    /// Last time each peer acked a replication RPC in our leader
+    /// term (recorded at response arrival, not round end, so one
+    /// dead peer's timeout cannot make healthy peers look stale).
+    /// CheckQuorum counts members acked within one election
+    /// timeout; below majority, the leader steps down.
+    peer_ack_at: HashMap<NodeId, Instant>,
+    /// A pre-vote round is in flight on the tick thread.
+    pre_voting: bool,
 }
 
 impl State {
@@ -907,8 +1140,86 @@ pub(crate) struct Inner {
     /// Encoded latest snapshot envelope, cached so InstallSnapshot
     /// does not re-read it from disk on every heartbeat.
     snapshot_cache: Mutex<Option<(LogIndex, Arc<Vec<u8>>)>>,
+    /// In-progress streamed snapshot reception (WP-4/WP-9), if
+    /// any. At most one transfer at a time; a Begin from a newer
+    /// term/leader replaces it (the partial on disk is resumed or
+    /// discarded by `StreamReceiver::begin`).
+    stream_receiver: Mutex<Option<StreamState>>,
+    /// Serialises runtime identity register/revoke + registry-file
+    /// persistence so concurrent operator actions cannot persist
+    /// out of order. Envelope verification only takes the registry
+    /// read lock and never this mutex.
+    identity_persist_lock: Mutex<()>,
+    /// `Hello` negotiation records by peer id.
+    peer_records: Mutex<HashMap<NodeId, PeerRecord>>,
+    /// True while a background `Hello` refresh thread is running
+    /// (coalesced like `apply_scheduled`).
+    hello_scheduled: AtomicBool,
+    /// Group-commit append queue: concurrent leader proposers
+    /// enqueue here; one drainer appends each batch with a single
+    /// log write + fsync. The condvar wakes a drainer gathering
+    /// within `group_commit_window_ms`.
+    append_queue: (Mutex<VecDeque<PendingAppend>>, Condvar),
+    /// True while one proposer thread owns draining the queue.
+    append_draining: AtomicBool,
+    group_commit_batches: AtomicU64,
+    group_commit_entries: AtomicU64,
     pub(crate) running: AtomicBool,
     tick_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+/// Follower-side streamed-snapshot reception state.
+enum StreamState {
+    Receiving {
+        leader_id: NodeId,
+        term: Term,
+        receiver: snapshot::StreamReceiver,
+    },
+    /// The announced snapshot is already covered by our commit
+    /// index: ack frames without receiving/restoring anything, so
+    /// the leader can advance its match index for us.
+    Covered {
+        leader_id: NodeId,
+        term: Term,
+        total_len: u64,
+    },
+}
+
+/// One queued leader append awaiting its group-commit batch.
+struct PendingAppend {
+    command: Vec<u8>,
+    slot: Arc<AppendSlot>,
+}
+
+/// Result cell for one queued append: the drainer completes it
+/// with the assigned `(index, term)` or the batch's error.
+struct AppendSlot {
+    result: Mutex<Option<Result<(LogIndex, Term), ProposeError>>>,
+    done: Condvar,
+}
+
+impl AppendSlot {
+    fn new() -> Self {
+        AppendSlot {
+            result: Mutex::new(None),
+            done: Condvar::new(),
+        }
+    }
+
+    fn complete(&self, result: Result<(LogIndex, Term), ProposeError>) {
+        *self.result.lock().unwrap() = Some(result);
+        self.done.notify_all();
+    }
+
+    fn wait(&self) -> Result<(LogIndex, Term), ProposeError> {
+        let mut result = self.result.lock().unwrap();
+        loop {
+            if let Some(result) = result.take() {
+                return result;
+            }
+            result = self.done.wait(result).unwrap();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -942,11 +1253,58 @@ impl Node {
         {
             return Err("invalid election timeout range".to_string());
         }
+        if cfg.protocol_min == 0
+            || cfg.protocol_max < cfg.protocol_min
+            || cfg.protocol_min > wire::PROTOCOL_MAX
+        {
+            return Err(format!(
+                "invalid protocol range [{}, {}]: this binary speaks [{}, {}]",
+                cfg.protocol_min,
+                cfg.protocol_max,
+                wire::PROTOCOL_MIN,
+                wire::PROTOCOL_MAX
+            ));
+        }
         if cfg.auth_key.is_none() {
             eprintln!(
                 "level=warn event=consensus_insecure_no_auth node={} message=\"no shared secret configured: consensus wire is plaintext and anyone who can reach this port can propose writes; set VAZI_CONSENSUS_SECRET / ClusterConfig::with_secret\"",
                 cfg.id
             );
+        }
+        if let Some(identity) = &cfg.identity {
+            let registry = identity.registry.read().unwrap();
+            match identity.own_fingerprint {
+                // Definite misconfiguration: peers enforcing the
+                // same registry would reject this node. Fail
+                // startup instead of running unreachable.
+                Some(own) => {
+                    let registered = registry
+                        .node_identity(cfg.id)
+                        .map(|node| node.fingerprints.contains(&own))
+                        .unwrap_or(false);
+                    if !registered {
+                        return Err(format!(
+                            "identity: own fingerprint {own} is not registered for node {} \
+                             in the identity registry; peers would reject this node",
+                            cfg.id
+                        ));
+                    }
+                }
+                None => {
+                    if registry.node_identity(cfg.id).is_none() {
+                        eprintln!(
+                            "level=warn event=consensus_identity_self_unregistered node={} message=\"identity is enforced but this node has no registration in the local registry; peers enforcing the same registry will reject it until it is registered\"",
+                            cfg.id
+                        );
+                    }
+                    if registry.is_empty() {
+                        eprintln!(
+                            "level=warn event=consensus_identity_empty_registry node={} message=\"identity is enforced with an empty registry: all peer and client wire traffic will be rejected\"",
+                            cfg.id
+                        );
+                    }
+                }
+            }
         }
         let recovered = Persist::open(&cfg.data_dir, cfg.sync)?;
         let bootstrap_members: Vec<(NodeId, Option<String>)> = cfg
@@ -1017,6 +1375,10 @@ impl Node {
             match_index: HashMap::new(),
             leader_noop_index: 0,
             snapshot_failed_at: None,
+            last_leader_contact: None,
+            leader_since: None,
+            peer_ack_at: HashMap::new(),
+            pre_voting: false,
         };
         state.members = state.members_at(state.last_log_index());
         // Learn bootstrap addresses too (joining node addresses,
@@ -1043,6 +1405,14 @@ impl Node {
             seq: AtomicU64::new(1),
             replay: Mutex::new(HashMap::new()),
             snapshot_cache: Mutex::new(snapshot_cache),
+            stream_receiver: Mutex::new(None),
+            identity_persist_lock: Mutex::new(()),
+            peer_records: Mutex::new(HashMap::new()),
+            hello_scheduled: AtomicBool::new(false),
+            append_queue: (Mutex::new(VecDeque::new()), Condvar::new()),
+            append_draining: AtomicBool::new(false),
+            group_commit_batches: AtomicU64::new(0),
+            group_commit_entries: AtomicU64::new(0),
             running: AtomicBool::new(true),
             tick_handle: Mutex::new(None),
         });
@@ -1068,6 +1438,48 @@ impl Node {
 
     pub fn is_leader(&self) -> bool {
         self.inner.state.lock().unwrap().role == Role::Leader
+    }
+
+    /// What this node knows about a peer's wire protocol from
+    /// `Hello` negotiation (`Unknown` until first contact).
+    pub fn peer_protocol(&self, peer: NodeId) -> PeerProtocol {
+        self.inner.peer_protocol(peer)
+    }
+
+    /// Agreed feature bits with a peer (0 unless negotiated).
+    pub fn negotiated_features(&self, peer: NodeId) -> u64 {
+        self.inner.peer_protocol(peer).features()
+    }
+
+    /// True when `feature_bit` was advertised by both this node
+    /// and the peer, so the feature may be used with that peer.
+    pub fn feature_active_with(&self, peer: NodeId, feature_bit: u64) -> bool {
+        self.inner.cfg.advertised_features & feature_bit != 0
+            && self.inner.peer_protocol(peer).has_feature(feature_bit)
+    }
+
+    /// The CFG2 gate: true only when issuing a CFG2 identity
+    /// config entry is safe for the whole current membership —
+    /// this node advertises `feature::IDENTITY_CFG2` and every
+    /// other member (and learner this leader is catching up) has
+    /// negotiated it. A single legacy/unknown/incompatible member
+    /// keeps the gate closed, because that member would silently
+    /// ignore the entry. Nothing issues CFG2 entries yet (CFG2
+    /// apply is not implemented and the feature is not advertised
+    /// by default); this predicate is the gate that issuance must
+    /// check when it lands.
+    pub fn cfg2_gate_open(&self) -> bool {
+        self.inner.cfg2_gate_open()
+    }
+
+    /// `(batches, entries)` appended through group-commit since
+    /// startup. Each batch is one log write + one fsync on the
+    /// leader; entries/batches is the coalescing factor.
+    pub fn group_commit_stats(&self) -> (u64, u64) {
+        (
+            self.inner.group_commit_batches.load(Ordering::SeqCst),
+            self.inner.group_commit_entries.load(Ordering::SeqCst),
+        )
     }
 
     /// Propose a write command. On a follower with a known leader the
@@ -1166,6 +1578,9 @@ impl Node {
     /// entry adding it; the change takes effect on every node as
     /// the entry replicates. Only one membership change may be in
     /// flight at a time. Forwarded to the leader from a follower.
+    /// With identity configured, register the new node's
+    /// fingerprint in every node's registry first: peers refuse to
+    /// send learner catch-up traffic to an unregistered node.
     pub fn add_member(
         &self,
         node_id: NodeId,
@@ -1212,8 +1627,95 @@ impl Node {
     /// Entry point for custom transports: authenticate and dispatch
     /// one envelope, returning the response envelope. Authentication
     /// or replay failures are `Err` and dispatch nothing.
+    ///
+    /// This presents no peer fingerprint: when identity is
+    /// configured (`ClusterConfig::identity`) the envelope is
+    /// rejected. Transports that authenticate the connection peer
+    /// (mTLS) must use [`Node::handle_envelope_from`] instead.
     pub fn handle_envelope(&self, envelope: Envelope) -> Result<Envelope, String> {
-        self.inner.handle_envelope(envelope)
+        self.inner.handle_envelope_from(envelope, None)
+    }
+
+    /// Like [`Node::handle_envelope`], with the fingerprint the
+    /// transport observed for the connecting peer (SHA-256 of its
+    /// leaf certificate DER; see `identity`). When identity is
+    /// configured, the fingerprint must be registered for exactly
+    /// the envelope's claimed sender — a peer holding the shared
+    /// secret still cannot impersonate another node, and a revoked
+    /// node's fingerprint is rejected. When identity is not
+    /// configured the fingerprint is ignored and behaviour is
+    /// exactly as before.
+    pub fn handle_envelope_from(
+        &self,
+        envelope: Envelope,
+        peer_fingerprint: Option<&Fingerprint>,
+    ) -> Result<Envelope, String> {
+        self.inner.handle_envelope_from(envelope, peer_fingerprint)
+    }
+
+    /// The shared identity registry, when identity is configured.
+    /// Mutating it through this handle (register/revoke) takes
+    /// effect on the next envelope; use the `Node` register/revoke
+    /// methods below to also persist to the registry file.
+    pub fn identity_registry(&self) -> Option<std::sync::Arc<std::sync::RwLock<IdentityRegistry>>> {
+        self.inner
+            .cfg
+            .identity
+            .as_ref()
+            .map(|identity| identity.shared_registry())
+    }
+
+    /// Register (or rotation-add) a node fingerprint at runtime
+    /// and persist the registry file when one is configured. The
+    /// change is local to this node: distribute the updated
+    /// registry to every node (until the registry moves into the
+    /// Raft log behind the capability gate).
+    pub fn register_node_identity(
+        &self,
+        node_id: NodeId,
+        fingerprint: Fingerprint,
+        label: &str,
+    ) -> Result<(), String> {
+        self.inner
+            .mutate_identity(|registry| registry.register_node(node_id, fingerprint, label))
+    }
+
+    /// Revoke one node's identity at runtime: its fingerprints are
+    /// rejected from the next envelope on, other identities are
+    /// unaffected. Persists like [`Node::register_node_identity`].
+    /// Returns false when the node was not registered. Pair with
+    /// [`Node::remove_member`] to retire the node fully.
+    pub fn revoke_node_identity(&self, node_id: NodeId) -> Result<bool, String> {
+        let mut revoked = false;
+        self.inner.mutate_identity(|registry| {
+            revoked = registry.revoke_node(node_id).is_some();
+            Ok(())
+        })?;
+        Ok(revoked)
+    }
+
+    /// Register (or rotation-add) a direct client identity with an
+    /// explicit write permission; persists like
+    /// [`Node::register_node_identity`].
+    pub fn register_client_identity(
+        &self,
+        name: &str,
+        fingerprint: Fingerprint,
+        can_write: bool,
+    ) -> Result<(), String> {
+        self.inner
+            .mutate_identity(|registry| registry.register_client(name, fingerprint, can_write))
+    }
+
+    /// Revoke one client identity at runtime; persists like
+    /// [`Node::register_node_identity`].
+    pub fn revoke_client_identity(&self, name: &str) -> Result<bool, String> {
+        let mut revoked = false;
+        self.inner.mutate_identity(|registry| {
+            revoked = registry.revoke_client(name).is_some();
+            Ok(())
+        })?;
+        Ok(revoked)
     }
 }
 
@@ -1222,6 +1724,20 @@ impl Inner {
         let state = self.state.lock().unwrap();
         let mut learners: Vec<NodeId> = state.learners.iter().copied().collect();
         learners.sort_unstable();
+        let negotiated_peers = {
+            let records = self.peer_records.lock().unwrap();
+            state
+                .members
+                .iter()
+                .filter(|(id, _)| *id != self.cfg.id)
+                .filter(|(id, _)| {
+                    matches!(
+                        records.get(id).map(|r| r.protocol),
+                        Some(PeerProtocol::Negotiated { protocol, .. }) if protocol >= 2
+                    )
+                })
+                .count()
+        };
         NodeStatus {
             id: self.cfg.id,
             role: state.role,
@@ -1233,7 +1749,61 @@ impl Inner {
             snapshot_index: state.snapshot_index,
             peers: state.member_ids(),
             learners,
+            pre_voting: state.pre_voting,
+            group_commit_batches: self.group_commit_batches.load(Ordering::SeqCst),
+            group_commit_entries: self.group_commit_entries.load(Ordering::SeqCst),
+            negotiated_peers,
         }
+    }
+
+    fn peer_protocol(&self, peer: NodeId) -> PeerProtocol {
+        self.peer_records
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .map(|record| record.protocol)
+            .unwrap_or(PeerProtocol::Unknown)
+    }
+
+    fn record_peer(&self, peer: NodeId, protocol: PeerProtocol) {
+        if peer == 0 || peer == self.cfg.id {
+            return;
+        }
+        let mut records = self.peer_records.lock().unwrap();
+        // Bound memory against hello spam from arbitrary ids in
+        // plaintext mode; real members/learners are few.
+        if records.len() >= 1024 && !records.contains_key(&peer) {
+            return;
+        }
+        let previous = records.get(&peer).map(|record| record.protocol);
+        if previous != Some(protocol) {
+            eprintln!(
+                "level=info event=consensus_peer_protocol node={} peer={peer} protocol={protocol:?}",
+                self.cfg.id
+            );
+        }
+        records.insert(
+            peer,
+            PeerRecord {
+                protocol,
+                updated: Instant::now(),
+            },
+        );
+    }
+
+    fn cfg2_gate_open(&self) -> bool {
+        if self.cfg.advertised_features & feature::IDENTITY_CFG2 == 0 {
+            return false;
+        }
+        let (members, learners) = {
+            let state = self.state.lock().unwrap();
+            (state.member_ids(), state.learners.clone())
+        };
+        members
+            .iter()
+            .chain(learners.iter())
+            .filter(|id| **id != self.cfg.id)
+            .all(|id| self.peer_protocol(*id).has_feature(feature::IDENTITY_CFG2))
     }
 
     fn election_timeout(&self) -> Duration {
@@ -1273,6 +1843,7 @@ impl Inner {
         }
         state.role = Role::Follower;
         state.leader_noop_index = 0;
+        state.leader_since = None;
         self.changed.notify_all();
     }
 
@@ -1297,6 +1868,93 @@ impl Inner {
         rpc: Rpc,
         timeout: Duration,
     ) -> Result<RpcResponse, String> {
+        // Identity send gate: never replicate data (or votes) to a
+        // node this registry does not know — revoking a node here
+        // cuts off its inbound replication as well as its own
+        // requests. Consequence for membership: register a new
+        // node's fingerprint before `add_member`, or learner
+        // catch-up cannot reach it.
+        if let Some(identity) = &self.cfg.identity {
+            let registry = identity.registry.read().unwrap();
+            if registry.node_identity(to).is_none() {
+                return Err(format!(
+                    "identity: node {to} is not registered in the local identity registry; \
+                     refusing to send (register its fingerprint first, or it was revoked)"
+                ));
+            }
+        }
+        // Capability gate (defense in depth; callers already
+        // check): a new-feature RPC is only ever sent to a peer
+        // that advertised the feature in `Hello`. An older peer
+        // would reject the unknown tag anyway — never sending it
+        // is what makes mixed-version operation the old mode
+        // rather than a stream of errors.
+        if matches!(
+            rpc,
+            Rpc::InstallSnapshotBegin { .. }
+                | Rpc::InstallSnapshotChunk { .. }
+                | Rpc::InstallSnapshotEnd { .. }
+        ) && !self
+            .peer_protocol(to)
+            .has_feature(feature::STREAMED_SNAPSHOT)
+        {
+            return Err(format!(
+                "streamed snapshot not negotiated with node {to} (peer protocol {:?}); \
+                 refusing to send a new-feature RPC to a peer that did not advertise it",
+                self.peer_protocol(to)
+            ));
+        }
+        if matches!(rpc, Rpc::PreVote { .. })
+            && !self.peer_protocol(to).has_feature(feature::PRE_VOTE)
+        {
+            return Err(format!(
+                "pre-vote not negotiated with node {to} (peer protocol {:?}); \
+                 refusing to send a new-feature RPC to a peer that did not advertise it",
+                self.peer_protocol(to)
+            ));
+        }
+        // Protocol refusal: no common version with this peer, or
+        // the operator raised `protocol_min` above what the peer
+        // negotiated. `Hello` itself is always allowed so the
+        // record can heal after an upgrade. With the default
+        // `protocol_min=1`, legacy/unknown peers get old-mode
+        // RPCs exactly as before WP-3.
+        if !matches!(rpc, Rpc::Hello { .. }) {
+            match self.peer_protocol(to) {
+                PeerProtocol::Incompatible {
+                    their_min,
+                    their_max,
+                } => {
+                    return Err(format!(
+                        "protocol incompatible with node {to}: peer speaks [{their_min}, {their_max}], \
+                         this node speaks [{}, {}]; refusing peer RPC until one side is upgraded",
+                        self.cfg.protocol_min, self.cfg.protocol_max
+                    ));
+                }
+                PeerProtocol::Legacy if self.cfg.protocol_min >= 2 => {
+                    return Err(format!(
+                        "node {to} is a legacy protocol-1 peer and protocol_min={} requires \
+                         negotiated protocol 2; refusing peer RPC (upgrade node {to} or lower protocol_min)",
+                        self.cfg.protocol_min
+                    ));
+                }
+                PeerProtocol::Unknown if self.cfg.protocol_min >= 2 => {
+                    return Err(format!(
+                        "node {to} has not negotiated yet and protocol_min={} requires \
+                         negotiated protocol 2; refusing peer RPC until Hello completes",
+                        self.cfg.protocol_min
+                    ));
+                }
+                PeerProtocol::Negotiated { protocol, .. } if protocol < self.cfg.protocol_min => {
+                    return Err(format!(
+                        "node {to} negotiated protocol {protocol}, below protocol_min={}; \
+                         refusing peer RPC",
+                        self.cfg.protocol_min
+                    ));
+                }
+                _ => {}
+            }
+        }
         let seq = self.seq.fetch_add(1, Ordering::SeqCst);
         let request = Envelope::request(
             self.cfg.auth_key.as_ref(),
@@ -1317,10 +1975,234 @@ impl Inner {
         response.open_response(self.cfg.auth_key.as_ref(), &request)
     }
 
+    /// One `Hello` exchange with a peer, updating its negotiation
+    /// record. Outcomes:
+    /// - negotiated: record agreed protocol/features;
+    /// - version ranges disjoint: record `Incompatible` (clear
+    ///   refusal; peer RPCs to it are then refused locally);
+    /// - peer rejected the unknown tag: record `Legacy`
+    ///   (protocol 1, old mode);
+    /// - transport failure: record unchanged (`Unknown` stays
+    ///   unknown — an unreachable peer is not evidence of age).
+    fn send_hello(&self, to: NodeId) {
+        let rpc = Rpc::Hello {
+            node_id: self.cfg.id,
+            protocol_min: self.cfg.protocol_min,
+            protocol_max: self.cfg.protocol_max,
+            features: self.cfg.advertised_features,
+        };
+        match self.send_rpc_with_timeout(to, rpc, Duration::from_millis(500)) {
+            Ok(RpcResponse::Hello {
+                node_id,
+                protocol_min,
+                protocol_max,
+                features,
+                accepted,
+            }) => {
+                if node_id != to {
+                    return; // sender binding already checked; be strict anyway
+                }
+                if !accepted {
+                    self.record_peer(
+                        to,
+                        PeerProtocol::Incompatible {
+                            their_min: protocol_min,
+                            their_max: protocol_max,
+                        },
+                    );
+                    return;
+                }
+                match negotiate(
+                    self.cfg.protocol_min,
+                    self.cfg.protocol_max,
+                    self.cfg.advertised_features,
+                    protocol_min,
+                    protocol_max,
+                    features,
+                ) {
+                    Some(agreed) => self.record_peer(
+                        to,
+                        PeerProtocol::Negotiated {
+                            protocol: agreed.protocol,
+                            features: agreed.features,
+                        },
+                    ),
+                    None => self.record_peer(
+                        to,
+                        PeerProtocol::Incompatible {
+                            their_min: protocol_min,
+                            their_max: protocol_max,
+                        },
+                    ),
+                }
+            }
+            Ok(RpcResponse::Client {
+                result: Err(message),
+                ..
+            }) if message.contains("unknown rpc tag") => {
+                // TCP path: the older peer's error envelope.
+                self.record_peer(to, PeerProtocol::Legacy);
+            }
+            Err(message) if message.contains("unknown rpc tag") => {
+                // In-process path: rejection before dispatch.
+                self.record_peer(to, PeerProtocol::Legacy);
+            }
+            _ => {}
+        }
+    }
+
+    /// Peers (members + learners) whose negotiation record is
+    /// missing or stale enough to refresh. Legacy/incompatible
+    /// records refresh sooner so a completed rolling upgrade (or
+    /// a downgrade) is noticed promptly; negotiated records
+    /// refresh slowly, mainly to notice a downgrade.
+    fn peers_needing_hello(&self) -> Vec<NodeId> {
+        let targets: Vec<NodeId> = {
+            let state = self.state.lock().unwrap();
+            let mut targets: Vec<NodeId> = state
+                .member_ids()
+                .into_iter()
+                .filter(|id| *id != self.cfg.id)
+                .collect();
+            for learner in &state.learners {
+                if *learner != self.cfg.id && !targets.contains(learner) {
+                    targets.push(*learner);
+                }
+            }
+            targets
+        };
+        let records = self.peer_records.lock().unwrap();
+        targets
+            .into_iter()
+            .filter(|peer| match records.get(peer) {
+                None => true,
+                Some(record) => {
+                    let age = record.updated.elapsed();
+                    match record.protocol {
+                        PeerProtocol::Unknown => true,
+                        PeerProtocol::Legacy | PeerProtocol::Incompatible { .. } => {
+                            age >= Duration::from_secs(5)
+                        }
+                        PeerProtocol::Negotiated { .. } => age >= Duration::from_secs(20),
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// Background `Hello` refresh (coalesced): negotiation must
+    /// never block heartbeats or elections, so it runs on its own
+    /// thread, peers in parallel.
+    fn schedule_hello_refresh(self: &Arc<Self>) {
+        if self.hello_scheduled.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let inner = self.clone();
+        std::thread::spawn(move || {
+            let peers = inner.peers_needing_hello();
+            if !peers.is_empty() {
+                std::thread::scope(|scope| {
+                    for peer in peers {
+                        let inner = &inner;
+                        scope.spawn(move || inner.send_hello(peer));
+                    }
+                });
+            }
+            inner.hello_scheduled.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// Synchronous `Hello` for peers with no record at all, used
+    /// before a campaign decides between pre-vote and the legacy
+    /// fallback: unknown must not be mistaken for legacy.
+    fn ensure_hello(&self, peers: &[NodeId]) {
+        let unknown: Vec<NodeId> = peers
+            .iter()
+            .copied()
+            .filter(|peer| self.peer_protocol(*peer) == PeerProtocol::Unknown)
+            .collect();
+        if unknown.is_empty() {
+            return;
+        }
+        std::thread::scope(|scope| {
+            for peer in unknown {
+                scope.spawn(move || self.send_hello(peer));
+            }
+        });
+    }
+
+    /// Apply one operator identity mutation to the shared registry
+    /// and persist it when a registry file is configured. The
+    /// in-memory change takes effect immediately; a persistence
+    /// failure is reported (the change is live but would not
+    /// survive a restart on this node).
+    fn mutate_identity(
+        &self,
+        mutate: impl FnOnce(&mut IdentityRegistry) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Some(identity) = &self.cfg.identity else {
+            return Err(
+                "identity is not configured on this node (ClusterConfig::identity)".to_string(),
+            );
+        };
+        // Hold the persist lock across mutate+snapshot+save so
+        // concurrent operator actions persist in order; envelope
+        // verification only needs the registry read lock, which is
+        // released before the file write.
+        let _persist_guard = self.identity_persist_lock.lock().unwrap();
+        let snapshot = {
+            let mut registry = identity.registry.write().unwrap();
+            mutate(&mut registry)?;
+            registry.clone()
+        };
+        if let Some(path) = &identity.registry_path {
+            snapshot
+                .save_to_file(path)
+                .map_err(|e| format!("identity change applied in memory but not persisted: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Compatibility entry for transports that present no peer
+    /// fingerprint (in-process, plain TCP). With identity
+    /// configured this rejects every envelope; see
+    /// `handle_envelope_from`.
     pub(crate) fn handle_envelope(
         self: &Arc<Self>,
         envelope: Envelope,
     ) -> Result<Envelope, String> {
+        self.handle_envelope_from(envelope, None)
+    }
+
+    pub(crate) fn handle_envelope_from(
+        self: &Arc<Self>,
+        envelope: Envelope,
+        peer_fingerprint: Option<&Fingerprint>,
+    ) -> Result<Envelope, String> {
+        // A shut-down node must not answer RPCs from its stale
+        // in-memory state (persistent pooled connections can
+        // outlive the node object; see transport::serve_connection).
+        if !self.running.load(Ordering::SeqCst) {
+            return Err("node is shut down".to_string());
+        }
+        // Per-node identity first: the fingerprint the transport
+        // observed for this connection must be registered for
+        // exactly the claimed sender. This is what stops a holder
+        // of the shared secret impersonating another node (or a
+        // revoked node still talking). The registry read lock is
+        // released before dispatch, so forwarding cannot deadlock
+        // against a concurrent revocation.
+        let verified = match &self.cfg.identity {
+            Some(identity) => {
+                let registry = identity.registry.read().unwrap();
+                Some(
+                    registry
+                        .verify_sender(envelope.sender_id, peer_fingerprint)
+                        .map_err(|e| e.to_string())?,
+                )
+            }
+            None => None,
+        };
         let rpc = envelope.open_request(self.cfg.auth_key.as_ref())?;
         // Replay protection: sequence numbers are monotonic per
         // (sender, boot); a captured frame cannot be re-sent.
@@ -1348,6 +2230,11 @@ impl Inner {
             Rpc::RequestVote { candidate_id, .. } => Some(*candidate_id),
             Rpc::AppendEntries { leader_id, .. } => Some(*leader_id),
             Rpc::InstallSnapshot { leader_id, .. } => Some(*leader_id),
+            Rpc::InstallSnapshotBegin { leader_id, .. } => Some(*leader_id),
+            Rpc::InstallSnapshotChunk { leader_id, .. } => Some(*leader_id),
+            Rpc::InstallSnapshotEnd { leader_id, .. } => Some(*leader_id),
+            Rpc::Hello { node_id, .. } => Some(*node_id),
+            Rpc::PreVote { candidate_id, .. } => Some(*candidate_id),
             _ => None,
         };
         if let Some(claimed) = claimed {
@@ -1357,6 +2244,13 @@ impl Inner {
                         .to_string(),
                 );
             }
+        }
+        // Identity authorization: registered clients may not send
+        // peer RPCs, and writes/membership need the explicit write
+        // permission. Nodes (including forwarding a client RPC the
+        // ingress node already authorized) are unrestricted here.
+        if let Some(verified) = &verified {
+            verified.authorize(&rpc).map_err(|e| e.to_string())?;
         }
         let response = self.handle_rpc(rpc);
         Envelope::response(
@@ -1411,10 +2305,17 @@ impl Inner {
 
     fn tick_loop(self: Arc<Self>) {
         let mut last_heartbeat = Instant::now() - Duration::from_millis(self.cfg.heartbeat_ms);
+        let mut last_hello_check = Instant::now() - Duration::from_secs(1);
         while self.running.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(5));
             if !self.running.load(Ordering::SeqCst) {
                 break;
+            }
+            // Keep Hello negotiation records fresh (background
+            // thread; never blocks heartbeats/elections).
+            if last_hello_check.elapsed() >= Duration::from_millis(500) {
+                last_hello_check = Instant::now();
+                self.schedule_hello_refresh();
             }
             let (role, deadline, is_member) = {
                 let state = self.state.lock().unwrap();
@@ -1426,6 +2327,14 @@ impl Inner {
             };
             match role {
                 Role::Leader => {
+                    // CheckQuorum first: a leader that has lost
+                    // majority contact steps down promptly instead
+                    // of holding clients until write timeouts.
+                    if self.check_quorum_step_down() {
+                        last_heartbeat =
+                            Instant::now() - Duration::from_millis(self.cfg.heartbeat_ms);
+                        continue;
+                    }
                     if last_heartbeat.elapsed() >= Duration::from_millis(self.cfg.heartbeat_ms) {
                         // Only stamp the heartbeat when a round
                         // actually runs: if a propose-triggered
@@ -1446,12 +2355,240 @@ impl Inner {
                     // config and would only disrupt it with term
                     // bumps.
                     if is_member && Instant::now() >= deadline {
-                        self.start_election();
+                        self.campaign();
                         last_heartbeat =
                             Instant::now() - Duration::from_millis(self.cfg.heartbeat_ms);
                     }
                 }
             }
+        }
+    }
+
+    /// CheckQuorum: step down if a majority of members has not
+    /// acked replication within one election timeout. Followers
+    /// campaign on that same timescale when heartbeats stop, so a
+    /// leader that cannot reach a majority for that long is
+    /// either partitioned or about to be deposed; stepping down
+    /// fails client writes fast (NotLeader) instead of holding
+    /// them until propose timeouts, and stops the isolated leader
+    /// from accepting writes it can never commit. Returns true
+    /// when it stepped down. Single-member clusters never step
+    /// down (self is the majority).
+    fn check_quorum_step_down(&self) -> bool {
+        let window = Duration::from_millis(self.cfg.election_timeout_min_ms);
+        let mut state = self.state.lock().unwrap();
+        if state.role != Role::Leader || state.members.len() <= 1 {
+            return false;
+        }
+        // Grace for a freshly elected leader: the election win
+        // was quorum contact; give it one window to collect acks.
+        if let Some(since) = state.leader_since {
+            if since.elapsed() < window {
+                return false;
+            }
+        }
+        let now = Instant::now();
+        let active = state
+            .members
+            .iter()
+            .filter(|(id, _)| {
+                *id == self.cfg.id
+                    || state
+                        .peer_ack_at
+                        .get(id)
+                        .map(|at| now.duration_since(*at) < window)
+                        .unwrap_or(false)
+            })
+            .count();
+        if active >= state.majority() {
+            return false;
+        }
+        eprintln!(
+            "level=info event=raft_check_quorum_step_down node={} term={} active={active} members={}",
+            self.cfg.id,
+            state.current_term,
+            state.members.len()
+        );
+        let term = state.current_term;
+        self.step_down(&mut state, term);
+        state.leader_id = None;
+        // Do not immediately campaign: pre-vote (or the next
+        // deadline) decides, and the majority side is probably
+        // electing its own leader already.
+        state.election_deadline = Instant::now() + self.election_timeout();
+        true
+    }
+
+    /// Election deadline passed: campaign for leadership.
+    ///
+    /// With pre-vote negotiated, first probe with `PreVote`
+    /// (no term change anywhere) and only start a real election
+    /// after a majority says it would vote. A partitioned node
+    /// therefore never raises its term, and rejoining cannot
+    /// depose a healthy leader.
+    ///
+    /// Rolling-upgrade fallback: when some members are known
+    /// legacy (protocol 1, no pre-vote) and the pre-vote round
+    /// fails purely because negotiated peers are unreachable or
+    /// too few — never on an explicit denial, which means a
+    /// leader is alive or our log is stale — fall back to a real
+    /// election exactly as before WP-3, so a mixed cluster keeps
+    /// electing leaders. Once every member has negotiated
+    /// pre-vote, the fallback never fires and the no-disruption
+    /// guarantee is unconditional. Unknown peers are `Hello`ed
+    /// first so they are not mistaken for legacy.
+    fn campaign(self: &Arc<Self>) {
+        let members = {
+            let state = self.state.lock().unwrap();
+            if !state.is_member(self.cfg.id) || state.role == Role::Leader {
+                return;
+            }
+            state.member_ids()
+        };
+        let peers: Vec<NodeId> = members
+            .iter()
+            .copied()
+            .filter(|id| *id != self.cfg.id)
+            .collect();
+        if peers.is_empty() {
+            self.start_election();
+            return;
+        }
+        if self.cfg.advertised_features & feature::PRE_VOTE == 0 {
+            // Operator pinned this node to old election behaviour.
+            self.start_election();
+            return;
+        }
+        self.ensure_hello(&peers);
+        let negotiated: Vec<NodeId> = peers
+            .iter()
+            .copied()
+            .filter(|peer| self.peer_protocol(*peer).has_feature(feature::PRE_VOTE))
+            .collect();
+        let legacy_known = peers
+            .iter()
+            .any(|peer| self.peer_protocol(*peer) == PeerProtocol::Legacy);
+        match self.pre_vote_round(&negotiated) {
+            PreVoteOutcome::Won => self.start_election(),
+            PreVoteOutcome::Denied => {
+                // A peer explicitly refused: a leader is alive
+                // or our log is stale. A real election would
+                // only disrupt; wait for the next deadline
+                // (already reset by the round).
+            }
+            PreVoteOutcome::Unreachable => {
+                if legacy_known {
+                    // Mixed cluster: pre-vote cannot reach a
+                    // majority without legacy votes. Old-mode
+                    // election preserves availability during the
+                    // rolling upgrade.
+                    self.start_election();
+                }
+                // Fully negotiated (or still unknown) peers:
+                // partitioned or peers down. Stay follower with
+                // the term unchanged; retry next deadline.
+            }
+            PreVoteOutcome::Aborted => {}
+        }
+    }
+
+    /// One pre-vote round to `negotiated` peers. Changes no
+    /// persistent state and does not raise the term; the only
+    /// local mutations are the election deadline (next retry) and
+    /// learning a higher term from a responder (syncing up is
+    /// not disruption — the responder already had that term).
+    fn pre_vote_round(self: &Arc<Self>, negotiated: &[NodeId]) -> PreVoteOutcome {
+        let (term, last_index, last_term, majority, contact_at_start) = {
+            let mut state = self.state.lock().unwrap();
+            if !state.is_member(self.cfg.id) || state.role == Role::Leader {
+                return PreVoteOutcome::Aborted;
+            }
+            state.pre_voting = true;
+            state.election_deadline = Instant::now() + self.election_timeout();
+            (
+                state.current_term,
+                state.last_log_index(),
+                state.last_log_term(),
+                state.majority(),
+                state.last_leader_contact,
+            )
+        };
+        let rpc = Rpc::PreVote {
+            // Would-be term: what a real election would use.
+            term: term + 1,
+            candidate_id: self.cfg.id,
+            last_log_index: last_index,
+            last_log_term: last_term,
+        };
+        let responses: Vec<(NodeId, Result<RpcResponse, String>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = negotiated
+                .iter()
+                .map(|peer| {
+                    let rpc = rpc.clone();
+                    scope.spawn(move || (*peer, self.send_rpc(*peer, rpc)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or((0, Err("pre-vote thread panicked".into())))
+                })
+                .collect()
+        });
+        let mut grants: HashSet<NodeId> = HashSet::from([self.cfg.id]);
+        let mut denied = false;
+        let mut higher_term: Option<Term> = None;
+        for (peer, response) in responses {
+            match response {
+                Ok(RpcResponse::PreVote {
+                    term: resp_term,
+                    granted,
+                }) => {
+                    if resp_term > term {
+                        higher_term = Some(higher_term.map_or(resp_term, |t| t.max(resp_term)));
+                    } else if granted {
+                        grants.insert(peer);
+                    } else {
+                        denied = true;
+                    }
+                }
+                Ok(_) => denied = true,
+                Err(_) => {
+                    // Unreachable negotiated peer: partition or
+                    // down. Not a denial.
+                }
+            }
+        }
+        let mut state = self.state.lock().unwrap();
+        state.pre_voting = false;
+        if let Some(resp_term) = higher_term {
+            if resp_term > state.current_term {
+                // Learn the newer term without having disrupted
+                // anyone: our probe carried no state change.
+                self.step_down(&mut state, resp_term);
+                state.leader_id = None;
+                state.election_deadline = Instant::now() + self.election_timeout();
+            }
+            return PreVoteOutcome::Aborted;
+        }
+        // Abort if the world changed during the round: a leader
+        // contacted us, our term moved, or we stopped being a
+        // member/campaigner. Winning a stale pre-vote must not
+        // start an election against a live leader.
+        if state.role == Role::Leader
+            || state.current_term != term
+            || !state.is_member(self.cfg.id)
+            || state.last_leader_contact != contact_at_start
+        {
+            return PreVoteOutcome::Aborted;
+        }
+        if grants.len() >= majority {
+            PreVoteOutcome::Won
+        } else if denied {
+            PreVoteOutcome::Denied
+        } else {
+            PreVoteOutcome::Unreachable
         }
     }
 
@@ -1481,7 +2618,7 @@ impl Inner {
             )
         };
         if peers.is_empty() {
-            self.become_leader(term);
+            self.become_leader(term, &HashSet::from([self.cfg.id]));
             return;
         }
         let rpc = Rpc::RequestVote {
@@ -1523,11 +2660,11 @@ impl Inner {
             }
         }
         if votes.len() >= majority {
-            self.become_leader(term);
+            self.become_leader(term, &votes);
         }
     }
 
-    fn become_leader(self: &Arc<Self>, term: Term) {
+    fn become_leader(self: &Arc<Self>, term: Term, voters: &HashSet<NodeId>) {
         {
             let mut state = self.state.lock().unwrap();
             if state.role != Role::Candidate
@@ -1538,6 +2675,17 @@ impl Inner {
             }
             state.role = Role::Leader;
             state.leader_id = Some(self.cfg.id);
+            state.leader_since = Some(Instant::now());
+            state.last_leader_contact = Some(Instant::now());
+            // The voters just proved quorum contact; seed their
+            // ack timestamps so CheckQuorum measures from the
+            // election, not from an empty map.
+            let now = Instant::now();
+            for voter in voters {
+                if *voter != self.cfg.id {
+                    state.peer_ack_at.insert(*voter, now);
+                }
+            }
             let last = state.last_log_index();
             let mut targets: Vec<NodeId> = state.member_ids();
             for learner in &state.learners {
@@ -1562,6 +2710,7 @@ impl Inner {
                     self.cfg.id
                 );
                 state.role = Role::Follower;
+                state.leader_since = None;
                 return;
             }
             drop(persist);
@@ -1606,6 +2755,154 @@ impl Inner {
         }
     }
 
+    /// Leader side of streamed snapshot transfer (WP-4/WP-9):
+    /// Begin, then chunks one ack at a time, then End. The
+    /// receiver's ack carries its verified resume offset, so a
+    /// rejected/corrupt chunk retransmits from there instead of
+    /// restarting, and an interrupted transfer resumes on the
+    /// next replication round from the on-disk partial. Bounded
+    /// memory: one chunk at a time, read from the snapshot file.
+    /// One round's transfer is capped in time so a huge snapshot
+    /// cannot stall heartbeats to the rest of the cluster
+    /// indefinitely; the next round resumes. Returns the legacy
+    /// `RpcResponse::Snapshot` shape so the replication round's
+    /// match-index/step-down handling is shared.
+    fn send_snapshot_streamed(
+        &self,
+        peer: NodeId,
+        term: Term,
+        index: LogIndex,
+    ) -> Result<RpcResponse, String> {
+        let path = snapshot::snapshot_path(&self.cfg.data_dir, index);
+        let mut sender = snapshot::StreamSender::open(&path, snapshot::DEFAULT_STREAM_CHUNK_BYTES)?;
+        if sender.meta().last_included_index != index {
+            return Err(format!(
+                "snapshot file {} is for index {}, not {index}",
+                path.display(),
+                sender.meta().last_included_index
+            ));
+        }
+        let total = sender.total_len();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        // Helper: one streamed frame RPC, translating the ack.
+        // `Ok(received_bytes)` on success, `Err(response)` when
+        // the round should end with that response (higher term),
+        // `Err` string via the outer Result for transport errors.
+        let send_frame = |rpc: Rpc| -> Result<Result<u64, RpcResponse>, String> {
+            match self.send_rpc_with_timeout(peer, rpc, SNAPSHOT_RPC_TIMEOUT)? {
+                RpcResponse::SnapshotChunk {
+                    term: resp_term,
+                    success,
+                    received_bytes,
+                    error,
+                } => {
+                    if resp_term > term {
+                        return Ok(Err(RpcResponse::Snapshot {
+                            term: resp_term,
+                            success: false,
+                        }));
+                    }
+                    if success {
+                        Ok(Ok(received_bytes))
+                    } else if error
+                        .as_deref()
+                        .is_some_and(|message| message.starts_with("refused:"))
+                    {
+                        // Hard refusal (stale term, not a member,
+                        // no transfer in progress): end the round.
+                        Err(format!(
+                            "streamed snapshot {} by node {peer}",
+                            error.unwrap_or_default()
+                        ))
+                    } else {
+                        // Rejection carries the resume offset;
+                        // surface it as a seek target, not a
+                        // hard failure, unless it is nonsense.
+                        if received_bytes <= total {
+                            Ok(Ok(received_bytes))
+                        } else {
+                            Err(format!(
+                                "streamed snapshot rejected by node {peer}: {}",
+                                error.unwrap_or_else(|| "no reason given".to_string())
+                            ))
+                        }
+                    }
+                }
+                other => Err(format!(
+                    "unexpected response to streamed snapshot frame from node {peer}: {other:?}"
+                )),
+            }
+        };
+        let begin = Rpc::InstallSnapshotBegin {
+            term,
+            leader_id: self.cfg.id,
+            frame: sender.begin_frame().encode(),
+        };
+        let resume = match send_frame(begin)? {
+            Ok(received) => received,
+            Err(response) => return Ok(response),
+        };
+        sender.seek_to(resume)?;
+        // Chunk loop with bounded non-progress: a receiver that
+        // keeps rejecting the same offset fails the round (the
+        // next round retries from its resume offset) instead of
+        // spinning here.
+        let mut stalls = 0usize;
+        loop {
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "streamed snapshot to node {peer} paused at {}/{total} bytes                      (round time cap); next round resumes",
+                    sender.next_offset()
+                ));
+            }
+            match sender.next_chunk() {
+                Some(Ok(chunk)) => {
+                    let sent_offset = chunk.offset;
+                    let rpc = Rpc::InstallSnapshotChunk {
+                        term,
+                        leader_id: self.cfg.id,
+                        frame: snapshot::StreamFrame::Chunk(chunk).encode(),
+                    };
+                    let received = match send_frame(rpc)? {
+                        Ok(received) => received,
+                        Err(response) => return Ok(response),
+                    };
+                    if received > sent_offset {
+                        stalls = 0;
+                        if received != sender.next_offset() {
+                            sender.seek_to(received)?;
+                        }
+                    } else {
+                        stalls += 1;
+                        if stalls > 8 {
+                            return Err(format!(
+                                "streamed snapshot to node {peer} made no progress                                  at offset {received} after repeated retransmits"
+                            ));
+                        }
+                        sender.seek_to(received)?;
+                    }
+                }
+                Some(Err(e)) => return Err(e),
+                None => break,
+            }
+        }
+        let end = Rpc::InstallSnapshotEnd {
+            term,
+            leader_id: self.cfg.id,
+            frame: sender.end_frame().encode(),
+        };
+        match send_frame(end)? {
+            Ok(received) if received >= total => Ok(RpcResponse::Snapshot {
+                term,
+                success: true,
+            }),
+            Ok(received) => Err(format!(
+                "streamed snapshot End acked at {received}/{total} bytes by node {peer};                  next round resumes"
+            )),
+            Err(response) => Ok(response),
+        }
+    }
+
     /// One replication round to every member and learner. Caller
     /// holds `replicate_lock`. Returns `(acks, commit_advanced)`:
     /// the number of *members* that acked with the leader's current
@@ -1632,7 +2929,7 @@ impl Inner {
                     targets.push(*learner);
                 }
             }
-            let rpcs: Vec<(NodeId, Rpc, Job)> = targets
+            let rpcs: Vec<(NodeId, Option<Rpc>, Job)> = targets
                 .iter()
                 .filter_map(|peer| {
                     let next = state
@@ -1644,20 +2941,64 @@ impl Inner {
                     if next <= state.snapshot_index && state.snapshot_index > 0 {
                         // The entries this follower needs are
                         // compacted away: send the snapshot.
-                        let data = self.snapshot_bytes(state.snapshot_index)?;
-                        return Some((
-                            *peer,
-                            Rpc::InstallSnapshot {
-                                term: state.current_term,
-                                leader_id: self.cfg.id,
-                                last_included_index: state.snapshot_index,
-                                last_included_term: state.snapshot_term,
-                                data: (*data).clone(),
-                            },
-                            Job::Snapshot {
-                                index: state.snapshot_index,
-                            },
-                        ));
+                        // Streamed (chunked, bounded memory) when
+                        // the peer negotiated the feature; legacy
+                        // single-frame otherwise, and an explicit
+                        // refusal — never truncation — when the
+                        // snapshot cannot fit a legacy frame and
+                        // the peer cannot stream.
+                        let index = state.snapshot_index;
+                        let file_len = std::fs::metadata(snapshot::snapshot_path(
+                            &self.cfg.data_dir,
+                            index,
+                        ))
+                        .map(|meta| meta.len())
+                        .unwrap_or(0);
+                        let caps: &[&str] = if self
+                            .peer_protocol(*peer)
+                            .has_feature(feature::STREAMED_SNAPSHOT)
+                        {
+                            &[snapshot::SNAPSHOT_STREAM_CAPABILITY]
+                        } else {
+                            &[]
+                        };
+                        match snapshot::choose_transfer_mode(
+                            caps.iter().copied(),
+                            file_len,
+                            wire::MAX_FRAME_BYTES as u64,
+                        ) {
+                            Ok(snapshot::TransferMode::StreamedV2) => {
+                                if file_len == 0 {
+                                    return None;
+                                }
+                                return Some((
+                                    *peer,
+                                    None,
+                                    Job::Snapshot { index },
+                                ));
+                            }
+                            Ok(snapshot::TransferMode::LegacySingleFrame) => {
+                                let data = self.snapshot_bytes(index)?;
+                                return Some((
+                                    *peer,
+                                    Some(Rpc::InstallSnapshot {
+                                        term: state.current_term,
+                                        leader_id: self.cfg.id,
+                                        last_included_index: index,
+                                        last_included_term: state.snapshot_term,
+                                        data: (*data).clone(),
+                                    }),
+                                    Job::Snapshot { index },
+                                ));
+                            }
+                            Err(message) => {
+                                eprintln!(
+                                    "level=error event=raft_snapshot_transfer_refused node={} peer={peer} index={index} error=\"{message}\"",
+                                    self.cfg.id
+                                );
+                                return None;
+                            }
+                        }
                     }
                     let prev_index = next - 1;
                     let prev_term = state.term_at(prev_index).unwrap_or(0);
@@ -1675,14 +3016,14 @@ impl Inner {
                     let sent = entries.len();
                     Some((
                         *peer,
-                        Rpc::AppendEntries {
+                        Some(Rpc::AppendEntries {
                             term: state.current_term,
                             leader_id: self.cfg.id,
                             prev_log_index: prev_index,
                             prev_log_term: prev_term,
                             leader_commit: state.commit_index,
                             entries,
-                        },
+                        }),
                         Job::Append { prev_index, sent },
                     ))
                 })
@@ -1706,7 +3047,32 @@ impl Inner {
                             Job::Append { .. } => PEER_RPC_TIMEOUT,
                         };
                         scope.spawn(move || {
-                            (peer, job, self.send_rpc_with_timeout(peer, rpc, timeout))
+                            let response = match (rpc, &job) {
+                                (Some(rpc), _) => self.send_rpc_with_timeout(peer, rpc, timeout),
+                                (None, Job::Snapshot { index, .. }) => {
+                                    self.send_snapshot_streamed(peer, term, *index)
+                                }
+                                (None, _) => Err("internal: job without rpc".to_string()),
+                            };
+                            // CheckQuorum contact stamp, recorded
+                            // at arrival: a response in our term
+                            // (even a conflict/backtrack reply)
+                            // proves the peer still recognises
+                            // this leadership. Recording here, not
+                            // after the join, keeps one dead peer's
+                            // timeout from ageing healthy peers.
+                            let resp_term = match &response {
+                                Ok(RpcResponse::Append { term: t, .. }) => Some(*t),
+                                Ok(RpcResponse::Snapshot { term: t, .. }) => Some(*t),
+                                _ => None,
+                            };
+                            if resp_term == Some(term) {
+                                let mut state = self.state.lock().unwrap();
+                                if state.role == Role::Leader && state.current_term == term {
+                                    state.peer_ack_at.insert(peer, Instant::now());
+                                }
+                            }
+                            (peer, job, response)
                         })
                     })
                     .collect();
@@ -1785,7 +3151,10 @@ impl Inner {
                             state.next_index.insert(peer, clamped);
                         }
                     }
-                    (Job::Snapshot { index }, Ok(RpcResponse::Snapshot { success: true, .. })) => {
+                    (
+                        Job::Snapshot { index, .. },
+                        Ok(RpcResponse::Snapshot { success: true, .. }),
+                    ) => {
                         let current = state.match_index.get(&peer).copied().unwrap_or(0);
                         if index > current {
                             state.match_index.insert(peer, index);
@@ -1861,6 +3230,15 @@ impl Inner {
                         .join(",")
                 )
                 .into_bytes())
+            } else if entry.command.starts_with(identity::CONFIG2_PREFIX) {
+                // Identity config entry (CFG2). No code path issues
+                // these yet — issuance is gated on every node
+                // advertising the identity capability (WP-3), since
+                // a node that does not understand CFG2 would ignore
+                // the change. Internal entries are never passed to
+                // the state machine; membership (CFG1) is
+                // unaffected either way.
+                Ok(b"identity-change: gated, not applied by this version".to_vec())
             } else if entry.command.starts_with(BATCH_PREFIX) {
                 match decode_batch(&entry.command) {
                     Ok(commands) => self
@@ -2003,6 +3381,152 @@ impl Inner {
         Ok(Some(index))
     }
 
+    /// Append one command to the leader log through the
+    /// group-commit queue. Concurrent proposers coalesce: one
+    /// drainer appends each batch with a single log write and a
+    /// single fsync (when `sync` is on), then replication sends
+    /// the batch in one round. With the default window of 0
+    /// there is no added latency — a lone proposer drains
+    /// immediately as a batch of one, exactly the old path; a
+    /// non-zero `group_commit_window_ms` additionally gathers
+    /// for up to that long. Durability/ack semantics are
+    /// unchanged: the entry is fsynced on the leader before it
+    /// can replicate, and acknowledged only after majority fsync
+    /// + apply (see `propose_encoded`).
+    fn append_group_commit(&self, command: &[u8]) -> Result<(LogIndex, Term), ProposeError> {
+        let slot = Arc::new(AppendSlot::new());
+        {
+            let (queue, condvar) = &self.append_queue;
+            queue.lock().unwrap().push_back(PendingAppend {
+                command: command.to_vec(),
+                slot: slot.clone(),
+            });
+            condvar.notify_all();
+        }
+        if !self.append_draining.swap(true, Ordering::SeqCst) {
+            self.drain_append_queue();
+        }
+        slot.wait()
+    }
+
+    /// Drain the append queue batch by batch. Runs on a proposer
+    /// thread; ownership (`append_draining`) is released only
+    /// while holding the queue lock with an empty queue, so no
+    /// enqueue can be stranded without a drainer.
+    fn drain_append_queue(&self) {
+        // Match the replication batch cap: larger batches would
+        // split across rounds anyway.
+        const MAX_BATCH: usize = 256;
+        loop {
+            let mut batch: Vec<PendingAppend> = {
+                let (queue, condvar) = &self.append_queue;
+                let mut queue = queue.lock().unwrap();
+                if queue.is_empty() {
+                    self.append_draining.store(false, Ordering::SeqCst);
+                    return;
+                }
+                let mut batch = Vec::new();
+                while batch.len() < MAX_BATCH {
+                    match queue.pop_front() {
+                        Some(pending) => batch.push(pending),
+                        None => break,
+                    }
+                }
+                // Optional gathering window: wait (releasing the
+                // queue lock) for more appends to join this
+                // batch. Only the drainer waits; proposers that
+                // arrive meanwhile enqueue and notify.
+                let window = Duration::from_millis(self.cfg.group_commit_window_ms);
+                if !window.is_zero() && batch.len() < MAX_BATCH {
+                    let deadline = Instant::now() + window;
+                    while batch.len() < MAX_BATCH {
+                        while batch.len() < MAX_BATCH {
+                            match queue.pop_front() {
+                                Some(pending) => batch.push(pending),
+                                None => break,
+                            }
+                        }
+                        let now = Instant::now();
+                        if now >= deadline || batch.len() >= MAX_BATCH {
+                            break;
+                        }
+                        let (guard, _) = condvar.wait_timeout(queue, deadline - now).unwrap();
+                        queue = guard;
+                    }
+                }
+                batch
+            };
+            self.append_batch(&mut batch);
+        }
+    }
+
+    /// Append one drained batch under the state lock (index
+    /// assignment, log order and persist order stay identical,
+    /// as in the old single-append path), completing every
+    /// waiter's slot. If leadership was lost while queueing, the
+    /// whole batch fails `NotLeader` and each proposer retries /
+    /// forwards — nothing was appended, so retry is safe.
+    fn append_batch(&self, batch: &mut Vec<PendingAppend>) {
+        let mut state = self.state.lock().unwrap();
+        if state.role != Role::Leader || !state.is_member(self.cfg.id) {
+            let leader = state.leader_id;
+            drop(state);
+            for pending in batch.drain(..) {
+                pending
+                    .slot
+                    .complete(Err(ProposeError::NotLeader { leader }));
+            }
+            return;
+        }
+        let term = state.current_term;
+        let first_index = state.last_log_index() + 1;
+        let entries: Vec<Entry> = batch
+            .iter()
+            .enumerate()
+            .map(|(offset, pending)| Entry {
+                term,
+                index: first_index + offset as u64,
+                command: pending.command.clone(),
+            })
+            .collect();
+        {
+            let mut persist = self.persist.lock().unwrap();
+            // One write + one fsync for the whole batch: this is
+            // the group-commit saving. Entries are durable on
+            // the leader before any of them can replicate or be
+            // acknowledged, exactly as with single appends.
+            if let Err(e) = persist.append_entries(&entries) {
+                drop(persist);
+                drop(state);
+                for pending in batch.drain(..) {
+                    pending
+                        .slot
+                        .complete(Err(ProposeError::Transport(e.clone())));
+                }
+                return;
+            }
+        }
+        let last_index = first_index + entries.len() as u64 - 1;
+        state.match_index.insert(self.cfg.id, last_index);
+        let has_config = entries
+            .iter()
+            .any(|entry| decode_config(&entry.command).is_some());
+        state.log.extend(entries);
+        if has_config {
+            // Single-server changes take effect on append.
+            self.refresh_membership(&mut state);
+        }
+        self.group_commit_batches.fetch_add(1, Ordering::SeqCst);
+        self.group_commit_entries
+            .fetch_add(batch.len() as u64, Ordering::SeqCst);
+        drop(state);
+        for (offset, pending) in batch.drain(..).enumerate() {
+            pending
+                .slot
+                .complete(Ok((first_index + offset as u64, term)));
+        }
+    }
+
     fn propose_encoded(
         self: &Arc<Self>,
         command: &[u8],
@@ -2032,33 +3556,33 @@ impl Inner {
         // and are returned as-is so a non-idempotent write is
         // never silently duplicated.
         let (index, term) = loop {
-            let leader_hint = {
-                let mut state = self.state.lock().unwrap();
-                if state.role == Role::Leader && state.is_member(self.cfg.id) {
-                    let entry = Entry {
-                        term: state.current_term,
-                        index: state.last_log_index() + 1,
-                        command: command.to_vec(),
-                    };
-                    {
-                        let mut persist = self.persist.lock().unwrap();
-                        persist
-                            .append_entries(std::slice::from_ref(&entry))
-                            .map_err(ProposeError::Transport)?;
-                    }
-                    state.match_index.insert(self.cfg.id, entry.index);
-                    let term = state.current_term;
-                    let index = entry.index;
-                    let is_config = decode_config(&entry.command).is_some();
-                    state.log.push(entry);
-                    if is_config {
-                        // Single-server changes take effect on append.
-                        self.refresh_membership(&mut state);
-                    }
-                    break (index, term);
-                }
-                state.leader_id
+            let (is_leader, leader_hint) = {
+                let state = self.state.lock().unwrap();
+                (
+                    state.role == Role::Leader && state.is_member(self.cfg.id),
+                    state.leader_id,
+                )
             };
+            if is_leader {
+                // Group-commit append: concurrent proposers share
+                // one log write + fsync and one replication round.
+                match self.append_group_commit(command) {
+                    Ok((index, term)) => break (index, term),
+                    Err(ProposeError::NotLeader { .. }) => {
+                        // Leadership was lost while queueing;
+                        // nothing was appended, so fall through to
+                        // the forward/wait retry below.
+                        if Instant::now() >= deadline {
+                            return Err(ProposeError::NotLeader {
+                                leader: self.state.lock().unwrap().leader_id,
+                            });
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
             if forwarded {
                 // The origin node retries with a fresher hint.
                 return Err(ProposeError::NotLeader {
@@ -2410,6 +3934,13 @@ impl Inner {
                     // registration stays, so a retry resumes
                     // catch-up).
                     self.transport.add_peer(node_id, addr.as_deref());
+                    // Negotiate before catch-up traffic: with a
+                    // raised protocol_min, replication to an
+                    // unnegotiated learner would be refused; with
+                    // defaults this just records its features (or
+                    // legacy status) early. Best-effort — catch-up
+                    // itself surfaces unreachability.
+                    self.send_hello(node_id);
                     {
                         let mut state = self.state.lock().unwrap();
                         state.learners.insert(node_id);
@@ -2733,6 +4264,23 @@ impl Inner {
         }
     }
 
+    /// Inbound protocol refusal: with `protocol_min` raised to 2,
+    /// peer RPCs from a peer already known to be legacy (or
+    /// incompatible) are denied, so a strict node cannot be led
+    /// by — or vote for — an old-mode peer. Unknown peers are
+    /// allowed until `Hello` classifies them. With the default
+    /// `protocol_min=1` this never fires: old mode is served
+    /// exactly as before.
+    fn peer_rpc_refused(&self, sender: NodeId) -> bool {
+        if self.cfg.protocol_min < 2 {
+            return false;
+        }
+        matches!(
+            self.peer_protocol(sender),
+            PeerProtocol::Legacy | PeerProtocol::Incompatible { .. }
+        )
+    }
+
     pub(crate) fn handle_rpc(self: &Arc<Self>, rpc: Rpc) -> RpcResponse {
         match rpc {
             Rpc::RequestVote {
@@ -2746,7 +4294,10 @@ impl Inner {
                 // in the current config. A joining learner or a
                 // removed node campaigning with a huge term cannot
                 // disrupt the cluster.
-                if !state.is_member(self.cfg.id) || !state.is_member(candidate_id) {
+                if self.peer_rpc_refused(candidate_id)
+                    || !state.is_member(self.cfg.id)
+                    || !state.is_member(candidate_id)
+                {
                     return RpcResponse::Vote {
                         term: state.current_term,
                         granted: false,
@@ -2791,6 +4342,14 @@ impl Inner {
                 let mut commit_advanced = false;
                 let response = {
                     let mut state = self.state.lock().unwrap();
+                    if self.peer_rpc_refused(leader_id) {
+                        return RpcResponse::Append {
+                            term: state.current_term,
+                            success: false,
+                            conflict_index: state.last_log_index() + 1,
+                            conflict_term: 0,
+                        };
+                    }
                     if term < state.current_term {
                         return RpcResponse::Append {
                             term: state.current_term,
@@ -2819,6 +4378,7 @@ impl Inner {
                     self.step_down(&mut state, term);
                     state.leader_id = Some(leader_id);
                     state.election_deadline = Instant::now() + self.election_timeout();
+                    state.last_leader_contact = Some(Instant::now());
                     // Entries at/below the snapshot are already
                     // compacted into our state; drop that overlap.
                     let entries: Vec<Entry> = entries
@@ -2971,6 +4531,21 @@ impl Inner {
                 last_included_term,
                 &data,
             ),
+            Rpc::InstallSnapshotBegin {
+                term,
+                leader_id,
+                frame,
+            } => self.handle_snapshot_stream_frame(term, leader_id, &frame),
+            Rpc::InstallSnapshotChunk {
+                term,
+                leader_id,
+                frame,
+            } => self.handle_snapshot_stream_frame(term, leader_id, &frame),
+            Rpc::InstallSnapshotEnd {
+                term,
+                leader_id,
+                frame,
+            } => self.handle_snapshot_stream_frame(term, leader_id, &frame),
             Rpc::ClientWrite { command, forwarded } => {
                 let leader_hint = self.state.lock().unwrap().leader_id;
                 if command.starts_with(CONFIG_PREFIX) {
@@ -3048,7 +4623,375 @@ impl Inner {
                 }
             }
             Rpc::Status => RpcResponse::Status(self.status().to_text()),
+            Rpc::Hello {
+                node_id,
+                protocol_min,
+                protocol_max,
+                features,
+            } => {
+                // Record what the peer advertised (the envelope
+                // sender binding already proved node_id == sender)
+                // and answer with our own advertisement. No
+                // version overlap = clear refusal, recorded as
+                // incompatible on both sides.
+                let agreed = negotiate(
+                    self.cfg.protocol_min,
+                    self.cfg.protocol_max,
+                    self.cfg.advertised_features,
+                    protocol_min,
+                    protocol_max,
+                    features,
+                );
+                match agreed {
+                    Some(agreed) => self.record_peer(
+                        node_id,
+                        PeerProtocol::Negotiated {
+                            protocol: agreed.protocol,
+                            features: agreed.features,
+                        },
+                    ),
+                    None => self.record_peer(
+                        node_id,
+                        PeerProtocol::Incompatible {
+                            their_min: protocol_min,
+                            their_max: protocol_max,
+                        },
+                    ),
+                }
+                RpcResponse::Hello {
+                    node_id: self.cfg.id,
+                    protocol_min: self.cfg.protocol_min,
+                    protocol_max: self.cfg.protocol_max,
+                    features: self.cfg.advertised_features,
+                    accepted: agreed.is_some(),
+                }
+            }
+            Rpc::PreVote {
+                term,
+                candidate_id,
+                last_log_index,
+                last_log_term,
+            } => {
+                // Answering a pre-vote changes NOTHING: no term
+                // bump, no voted_for, no deadline reset, no
+                // leader change. That is the whole point — a
+                // partitioned prober cannot disrupt the cluster,
+                // however often it probes.
+                let state = self.state.lock().unwrap();
+                let log_ok = last_log_term > state.last_log_term()
+                    || (last_log_term == state.last_log_term()
+                        && last_log_index >= state.last_log_index());
+                // Leader-lease check: a leader contacted us
+                // within one election timeout (or we are the
+                // leader), so the prober is partitioned/stale.
+                let leader_alive = state.role == Role::Leader
+                    || state
+                        .last_leader_contact
+                        .map(|at| {
+                            at.elapsed() < Duration::from_millis(self.cfg.election_timeout_min_ms)
+                        })
+                        .unwrap_or(false);
+                let granted = state.is_member(self.cfg.id)
+                    && state.is_member(candidate_id)
+                    && candidate_id != self.cfg.id
+                    // Would-be term must be ahead of ours: a
+                    // prober at/behind our term first syncs from
+                    // the term in this response.
+                    && term > state.current_term
+                    && log_ok
+                    && !leader_alive;
+                RpcResponse::PreVote {
+                    term: state.current_term,
+                    granted,
+                }
+            }
         }
+    }
+
+    /// Follower side of streamed snapshot transfer (WP-4/WP-9).
+    /// Leader recognition is identical to legacy InstallSnapshot;
+    /// chunks land in a temp file and nothing is installed or
+    /// restored until End verifies the whole transfer (see
+    /// `snapshot::StreamReceiver`). Hard refusals carry a
+    /// `refused:` error prefix so the leader ends the round
+    /// instead of retransmitting; chunk rejections carry the
+    /// resume offset.
+    fn handle_snapshot_stream_frame(
+        &self,
+        term: Term,
+        leader_id: NodeId,
+        frame_bytes: &[u8],
+    ) -> RpcResponse {
+        let ack = |term: Term, success: bool, received_bytes: u64, error: Option<String>| {
+            RpcResponse::SnapshotChunk {
+                term,
+                success,
+                received_bytes,
+                error,
+            }
+        };
+        let frame = match snapshot::StreamFrame::decode(frame_bytes) {
+            Ok(frame) => frame,
+            Err(e) => {
+                return ack(
+                    self.state.lock().unwrap().current_term,
+                    false,
+                    0,
+                    Some(format!("refused: bad stream frame: {e}")),
+                );
+            }
+        };
+        {
+            let mut state = self.state.lock().unwrap();
+            if self.peer_rpc_refused(leader_id)
+                || term < state.current_term
+                || (term == state.current_term
+                    && !state.is_member(leader_id)
+                    && state.leader_id != Some(leader_id))
+            {
+                return ack(
+                    state.current_term,
+                    false,
+                    0,
+                    Some("refused: stale term or leader not in current membership".to_string()),
+                );
+            }
+            self.step_down(&mut state, term);
+            state.leader_id = Some(leader_id);
+            state.election_deadline = Instant::now() + self.election_timeout();
+            state.last_leader_contact = Some(Instant::now());
+        }
+        let current_term = self.state.lock().unwrap().current_term;
+        match frame {
+            snapshot::StreamFrame::Begin(begin) => {
+                let index = begin.meta.last_included_index;
+                let total_len = begin.total_len;
+                if index <= self.state.lock().unwrap().commit_index {
+                    *self.stream_receiver.lock().unwrap() = Some(StreamState::Covered {
+                        leader_id,
+                        term,
+                        total_len,
+                    });
+                    return ack(current_term, true, total_len, None);
+                }
+                // A partial for a different snapshot is abandoned;
+                // a partial for this one is resumed by `begin`.
+                {
+                    let mut slot = self.stream_receiver.lock().unwrap();
+                    if let Some(StreamState::Receiving { receiver, .. }) = slot.take() {
+                        if receiver.begin_info().meta.last_included_index != index {
+                            receiver.abort();
+                        }
+                    }
+                }
+                let config = snapshot::StreamReceiverConfig {
+                    sync: self.cfg.sync,
+                    retention: self.cfg.snapshot_retention,
+                    max_total_len: None,
+                };
+                match snapshot::StreamReceiver::begin(&self.cfg.data_dir, begin, config) {
+                    Ok((receiver, resume)) => {
+                        *self.stream_receiver.lock().unwrap() = Some(StreamState::Receiving {
+                            leader_id,
+                            term,
+                            receiver,
+                        });
+                        ack(current_term, true, resume, None)
+                    }
+                    Err(e) => ack(
+                        current_term,
+                        false,
+                        0,
+                        Some(format!("refused: snapshot stream begin: {e}")),
+                    ),
+                }
+            }
+            snapshot::StreamFrame::Chunk(chunk) => {
+                let mut slot = self.stream_receiver.lock().unwrap();
+                match &mut *slot {
+                    Some(StreamState::Receiving {
+                        leader_id: owner,
+                        term: owner_term,
+                        receiver,
+                    }) if *owner == leader_id && *owner_term == term => {
+                        // Keep the election deadline pushed out
+                        // during a long transfer: the leader is
+                        // demonstrably alive and replicating to us.
+                        {
+                            let mut state = self.state.lock().unwrap();
+                            state.election_deadline = Instant::now() + self.election_timeout();
+                            state.last_leader_contact = Some(Instant::now());
+                        }
+                        match receiver.accept_chunk(&chunk) {
+                            Ok(chunk_ack) => {
+                                ack(current_term, true, chunk_ack.received_bytes, None)
+                            }
+                            Err(e) => ack(
+                                current_term,
+                                false,
+                                e.expected_offset()
+                                    .unwrap_or_else(|| receiver.received_bytes()),
+                                Some(e.to_string()),
+                            ),
+                        }
+                    }
+                    Some(StreamState::Covered {
+                        leader_id: owner,
+                        term: owner_term,
+                        total_len,
+                    }) if *owner == leader_id && *owner_term == term => {
+                        ack(current_term, true, *total_len, None)
+                    }
+                    _ => ack(
+                        current_term,
+                        false,
+                        0,
+                        Some(
+                            "refused: no streamed snapshot transfer in progress \
+                             for this leader/term"
+                                .to_string(),
+                        ),
+                    ),
+                }
+            }
+            snapshot::StreamFrame::End(end) => {
+                let taken = {
+                    let mut slot = self.stream_receiver.lock().unwrap();
+                    let matches = match &*slot {
+                        Some(StreamState::Receiving {
+                            leader_id: owner,
+                            term: owner_term,
+                            ..
+                        })
+                        | Some(StreamState::Covered {
+                            leader_id: owner,
+                            term: owner_term,
+                            ..
+                        }) => *owner == leader_id && *owner_term == term,
+                        None => false,
+                    };
+                    if matches {
+                        slot.take()
+                    } else {
+                        None
+                    }
+                };
+                match taken {
+                    Some(StreamState::Covered { total_len, .. }) => {
+                        ack(current_term, true, total_len, None)
+                    }
+                    Some(StreamState::Receiving { receiver, .. }) => {
+                        let meta = receiver.begin_info().meta.clone();
+                        if meta.last_included_index <= self.state.lock().unwrap().commit_index {
+                            // Covered meanwhile: never restore an
+                            // older-or-equal snapshot over newer
+                            // committed state.
+                            receiver.abort();
+                            return ack(current_term, true, end.total_len, None);
+                        }
+                        match receiver.finish(end) {
+                            Ok(path) => {
+                                if self.install_streamed_snapshot(&meta, &path) {
+                                    ack(current_term, true, end.total_len, None)
+                                } else {
+                                    ack(
+                                        self.state.lock().unwrap().current_term,
+                                        false,
+                                        0,
+                                        Some(
+                                            "refused: streamed snapshot restore failed".to_string(),
+                                        ),
+                                    )
+                                }
+                            }
+                            Err(e) => ack(
+                                current_term,
+                                false,
+                                e.expected_offset().unwrap_or(0),
+                                Some(e.to_string()),
+                            ),
+                        }
+                    }
+                    None => ack(
+                        current_term,
+                        false,
+                        0,
+                        Some(
+                            "refused: no streamed snapshot transfer in progress \
+                             for this leader/term"
+                                .to_string(),
+                        ),
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Install a verified streamed snapshot file: restore the
+    /// state machine from it (streaming where the applier
+    /// supports it), then the same log/state updates as legacy
+    /// InstallSnapshot. The file is already in place under
+    /// `snapshots/` (persist-before-restore, like legacy); a
+    /// restore failure removes it again so it cannot poison a
+    /// later restart.
+    fn install_streamed_snapshot(&self, meta: &SnapshotMeta, path: &Path) -> bool {
+        let last_included_index = meta.last_included_index;
+        let last_included_term = meta.last_included_term;
+        let _apply_guard = self.apply_lock.lock().unwrap();
+        let previous_snapshot_index = self.state.lock().unwrap().snapshot_index;
+        if let Err(e) = self
+            .applier
+            .lock()
+            .unwrap()
+            .restore_from_snapshot_file(path, last_included_index)
+        {
+            eprintln!(
+                "level=error event=raft_snapshot_restore_failed node={} index={last_included_index} error=\"{e}\"",
+                self.cfg.id
+            );
+            if last_included_index > previous_snapshot_index {
+                let _ = std::fs::remove_file(path);
+            }
+            return false;
+        }
+        let mut state = self.state.lock().unwrap();
+        let suffix: Vec<Entry> = if state.term_at(last_included_index) == Some(last_included_term) {
+            state
+                .log
+                .iter()
+                .filter(|e| e.index > last_included_index)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        {
+            let mut persist = self.persist.lock().unwrap();
+            if let Err(e) = persist.rewrite_log(&suffix, last_included_index) {
+                eprintln!(
+                    "level=error event=raft_snapshot_log_rewrite_failed node={} error=\"{e}\"",
+                    self.cfg.id
+                );
+                return false;
+            }
+        }
+        state.log = suffix;
+        state.snapshot_index = last_included_index;
+        state.snapshot_term = last_included_term;
+        state.snapshot_members = meta.members.clone();
+        if state.commit_index < last_included_index {
+            state.commit_index = last_included_index;
+        }
+        if state.last_applied < last_included_index {
+            state.last_applied = last_included_index;
+        }
+        state.election_deadline = Instant::now() + self.election_timeout();
+        self.refresh_membership(&mut state);
+        // The legacy in-RAM cache must not serve a stale envelope
+        // for this index; streamed sends read the file directly.
+        *self.snapshot_cache.lock().unwrap() = None;
+        self.changed.notify_all();
+        true
     }
 
     fn handle_install_snapshot(
@@ -3061,7 +5004,8 @@ impl Inner {
     ) -> RpcResponse {
         {
             let mut state = self.state.lock().unwrap();
-            if term < state.current_term
+            if self.peer_rpc_refused(leader_id)
+                || term < state.current_term
                 || (term == state.current_term
                     && !state.is_member(leader_id)
                     && state.leader_id != Some(leader_id))
@@ -3074,6 +5018,7 @@ impl Inner {
             self.step_down(&mut state, term);
             state.leader_id = Some(leader_id);
             state.election_deadline = Instant::now() + self.election_timeout();
+            state.last_leader_contact = Some(Instant::now());
             if last_included_index <= state.commit_index {
                 return RpcResponse::Snapshot {
                     term: state.current_term,
@@ -3197,6 +5142,105 @@ impl Inner {
         RpcResponse::Snapshot {
             term: state.current_term,
             success: true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod compat_config_tests {
+    //! WP-0 characterization of the config-entry format, pinned
+    //! before WP-1 builds on it: CFG1 decoding is exact-length, so
+    //! appending a field to a CFG1 entry makes an old node ignore
+    //! the membership change entirely (`None`) — which is why new
+    //! config data must use a new versioned prefix (CFG2) behind a
+    //! capability gate, never appended fields.
+    use super::*;
+
+    #[test]
+    fn config_entry_exact_format_and_round_trip() {
+        let add = ConfigChange {
+            add: true,
+            node_id: 4,
+            addr: Some("127.0.0.1:7704".to_string()),
+        };
+        let encoded = encode_config(&add);
+        // Golden bytes: prefix, add=1, id LE, addr_len LE, addr.
+        let mut golden = Vec::new();
+        golden.extend_from_slice(b"\x00VAZI-CFG1\x00");
+        golden.push(1);
+        golden.extend_from_slice(&4u64.to_le_bytes());
+        golden.extend_from_slice(&14u32.to_le_bytes());
+        golden.extend_from_slice(b"127.0.0.1:7704");
+        assert_eq!(encoded, golden);
+        assert_eq!(decode_config(&encoded), Some(add));
+
+        let remove = ConfigChange {
+            add: false,
+            node_id: 2,
+            addr: None,
+        };
+        let encoded = encode_config(&remove);
+        let mut golden = Vec::new();
+        golden.extend_from_slice(b"\x00VAZI-CFG1\x00");
+        golden.push(0);
+        golden.extend_from_slice(&2u64.to_le_bytes());
+        golden.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(encoded, golden);
+        assert_eq!(decode_config(&encoded), Some(remove));
+    }
+
+    #[test]
+    fn config_entry_trailing_or_truncated_bytes_decode_to_none() {
+        let encoded = encode_config(&ConfigChange {
+            add: true,
+            node_id: 4,
+            addr: Some("127.0.0.1:7704".to_string()),
+        });
+        // One appended byte (e.g. a hypothetical new field): the
+        // whole membership change is ignored, not partially read.
+        let mut appended = encoded.clone();
+        appended.push(0);
+        assert_eq!(decode_config(&appended), None);
+        let mut appended_field = encoded.clone();
+        appended_field.extend_from_slice(&[0u8; 32]); // e.g. a fingerprint
+        assert_eq!(decode_config(&appended_field), None);
+        // Truncation at every point is also None, never a panic or
+        // a partial change.
+        for cut in 0..encoded.len() {
+            assert_eq!(decode_config(&encoded[..cut]), None, "cut {cut}");
+        }
+        // Non-config commands and near-miss prefixes are not config.
+        assert_eq!(decode_config(b"INSERT INTO t VALUES (1)"), None);
+        assert_eq!(decode_config(b""), None);
+        let mut wrong_prefix = encoded.clone();
+        wrong_prefix[6] = b'2'; // VAZI-CFG2 is not CFG1
+        assert_eq!(decode_config(&wrong_prefix), None);
+    }
+
+    #[test]
+    fn cfg2_entries_are_reserved_and_not_cfg1() {
+        let change = identity::IdentityChange::RevokeNode { node_id: 3 };
+        let encoded = identity::encode_identity_change(&change);
+        assert!(is_reserved_command(&encoded));
+        assert_eq!(decode_config(&encoded), None);
+        assert!(is_reserved_command(b"\x00VAZI-CFG1\x00anything"));
+        assert!(is_reserved_command(b"\x00VAZI-BATCH1\x00anything"));
+        assert!(!is_reserved_command(b"INSERT INTO t VALUES (1)"));
+        assert!(!is_reserved_command(b""));
+    }
+
+    #[test]
+    fn batch_entry_trailing_bytes_rejected() {
+        let encoded = encode_batch(&[b"INSERT INTO t VALUES (1)".to_vec()]);
+        assert_eq!(
+            decode_batch(&encoded).unwrap(),
+            vec![b"INSERT INTO t VALUES (1)".to_vec()]
+        );
+        let mut appended = encoded.clone();
+        appended.push(0);
+        assert!(decode_batch(&appended).is_err());
+        for cut in 0..encoded.len() {
+            assert!(decode_batch(&encoded[..cut]).is_err(), "cut {cut}");
         }
     }
 }

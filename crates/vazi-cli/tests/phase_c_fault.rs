@@ -1,3 +1,9 @@
+//! Phase C fault injection (requires the opt-in `fault-injection`
+//! Cargo feature; without it fault_point is a no-op and this file
+//! compiles to zero tests):
+//!   cargo test -p vazi-cli --features fault-injection --test phase_c_fault
+#![cfg(feature = "fault-injection")]
+
 //! Phase C fault injection: real subprocess aborts at named crash
 //! points (VAZI_FAULT_POINT, see vazi_core::fault_point), then reopen
 //! and verify the durability contract:

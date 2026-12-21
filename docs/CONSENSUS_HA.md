@@ -497,3 +497,86 @@ cargo test -p vazi-server --test consensus_server
   reads and heals without the minority write; config parsing,
   secret-in-config refusal and legacy-layout refusal. This is
   in-process proof, not a multi-host deployment test.
+
+## Phase 3 additions (distributed hardening)
+
+All of the following are additive and opt-in where they change
+behaviour; existing modes (shared secret, plaintext loopback,
+standalone server) keep working unchanged.
+
+- **Pooled transport + DNS.** The server and `vazi-consensus-node`
+  now use persistent pooled connections per peer (bounded
+  connections/threads, reconnect backoff with jitter, frame-size
+  and slow-loris deadlines) instead of one TCP connection per RPC.
+  Peer addresses may be DNS hostnames (`2=node2.example:7702`);
+  resolution happens at connect time and is re-done on every new
+  connection. A hostname peer is never trusted to be loopback for
+  the plaintext-refusal check.
+- **Per-node identity + mTLS (opt-in).** Configure all three of
+  `consensus_tls_cert`, `consensus_tls_key`,
+  `consensus_identity_file` (config file, `VAZI_CONSENSUS_TLS_CERT`
+  / `VAZI_CONSENSUS_TLS_KEY` / `VAZI_CONSENSUS_IDENTITY_FILE`, or
+  `--consensus-tls-cert/--consensus-tls-key/--consensus-identity-file`;
+  partial configuration refuses to start). Each node presents its
+  own certificate; the identity registry file binds node ids and
+  direct clients to certificate SHA-256 fingerprints:
+
+  ```
+  version 1
+  node 1 <sha256-hex-fingerprint> node1
+  node 2 <sha256-hex-fingerprint> node2
+  client ops <sha256-hex-fingerprint> write
+  client auditor <sha256-hex-fingerprint> readonly
+  ```
+
+  Distribute the same registry file to every node. With identity
+  enforced, an envelope whose connection fingerprint is not
+  registered for exactly the claimed sender is rejected before
+  dispatch — holding the shared secret no longer lets anyone
+  impersonate the leader, and a revoked node's fingerprint stops
+  working in both directions. Certificate rotation = register the
+  new fingerprint alongside the old, switch, then remove the old.
+  The shared secret becomes optional defence-in-depth (remote
+  non-loopback consensus is allowed with mTLS identity alone).
+  `vazi-consensus-node` accepts the same trio in node mode, and in
+  client mode plus `--node-id N` (whose fingerprint to verify at
+  `--addr`); the client certificate must be registered as a
+  `client` (read-only clients cannot write or change membership).
+  Moving the registry into the Raft log (CFG2 entries) is defined
+  and capability-gated but **not issued yet** — the file is the
+  current mechanism.
+- **Pre-vote + CheckQuorum.** A partitioned/rejoining node probes
+  with pre-votes and cannot raise the cluster term; a leader that
+  loses majority contact steps down instead of holding clients
+  until write timeouts (minority writes fail fast with
+  `not leader`).
+- **Hello capability negotiation.** Peers negotiate protocol
+  version/features before any new-feature RPC is sent. A peer that
+  never answers Hello is protocol 1 and only ever receives
+  old-mode messages (rolling upgrade); raising
+  `ClusterConfig::protocol_min` to 2 refuses old-mode peers
+  clearly instead.
+- **Group-commit.** Concurrent leader proposals coalesce into one
+  log append + fsync per batch; ack semantics are unchanged
+  (majority fsync + apply). `group_batches`/`group_entries` in
+  status show the coalescing.
+- **Streamed snapshot transfer.** When both sides negotiated the
+  streamed-snapshot feature, InstallSnapshot is chunked (4 MiB
+  frames, per-chunk and whole-transfer checksums, resume from the
+  receiver's verified offset after interruption, bounded memory,
+  snapshots larger than the 320 MiB legacy frame cap transfer).
+  Peers without the feature keep receiving the legacy
+  single-frame snapshot; if it cannot fit a legacy frame the
+  leader refuses explicitly instead of truncating.
+
+### Phase 3 proof limits (honest)
+
+Everything above is proven on loopback / multiple processes on
+one host, including a fault-injection proxy scenario
+(`scripts/cluster-local.sh`: injected latency, leader partition,
+heal/reconnect, kill + failover + restart). That is **not**
+multi-host, WAN, independent-power or skewed-clock evidence;
+`docs/MULTI_HOST_TEST_PLAN.md` is the plan for real hosts and has
+not been executed on independent machines. mTLS/identity prove
+who is talking, not that a compromised node is honest
+(crash-fault only, no Byzantine tolerance).

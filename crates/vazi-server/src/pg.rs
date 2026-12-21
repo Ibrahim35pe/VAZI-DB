@@ -18,8 +18,10 @@
 //! batch), COPY ... TO STDOUT / FROM STDIN (text + CSV),
 //! LISTEN/UNLISTEN/NOTIFY (process-local, transactional delivery),
 //! a documented pg_catalog/information_schema subset, Terminate
-//! ('X'), and role enforcement identical to VZP/REST. With
-//! `tls_require`, a plaintext startup is refused.
+//! ('X'), and role enforcement identical to VZP/REST. A plaintext
+//! startup is refused when `tls_require` is on or the bind host is
+//! non-loopback without the explicit insecure override (no TLS
+//! downgrade by omitting SSLRequest).
 
 use crate::consensus::RouterState;
 use crate::tls::ConnStream;
@@ -128,30 +130,17 @@ impl Drop for CleanupGuard {
     }
 }
 
-fn random_secret() -> i32 {
-    let mut buf = [0u8; 4];
-    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-        if file.read_exact(&mut buf).is_ok() {
-            let secret = i32::from_be_bytes(buf);
-            if secret != 0 {
-                return secret;
-            }
+/// BackendKeyData cancel secret: OS RNG only. `None` = refuse the
+/// connection rather than issue a predictable cancel secret (the
+/// old time+counter fallback was guessable by anyone who could
+/// estimate connection time).
+fn random_secret() -> Option<i32> {
+    loop {
+        let bytes = vazi_protocol::crypto::try_random_bytes(4)?;
+        let secret = i32::from_be_bytes(bytes.try_into().ok()?);
+        if secret != 0 {
+            return Some(secret);
         }
-    }
-    // Fallback: time + counter hash (still unique-ish and nonzero).
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let mixed = nanos
-        ^ NEXT_CONN_ID
-            .load(Ordering::SeqCst)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let secret = (mixed >> 16) as i32;
-    if secret == 0 {
-        0x5A5A_5A5A
-    } else {
-        secret
     }
 }
 
@@ -275,6 +264,10 @@ impl PgStream {
 
     fn set_read_timeout(&self, timeout: Option<Duration>) {
         let _ = self.inner.set_read_timeout(timeout);
+    }
+
+    fn inner_peer_ip(&self) -> Option<String> {
+        self.inner.peer_addr().ok().map(|a| a.ip().to_string())
     }
 
     fn send(&mut self, kind: u8, payload: &[u8]) {
@@ -5409,9 +5402,11 @@ impl Conn {
                 ReadOutcome::Timeout => {
                     // Poll timeouts (LISTEN) retry; the configured
                     // idle timeout still bounds a stalled COPY.
-                    if shared.config.read_timeout_secs > 0
-                        && last_data_at.elapsed()
-                            >= Duration::from_secs(shared.config.read_timeout_secs)
+                    if shared
+                        .config
+                        .read_timeout()
+                        .map(|timeout| last_data_at.elapsed() >= timeout)
+                        .unwrap_or(false)
                     {
                         return Err(Flow::Fatal(VaziError::new(
                             ErrorCode::Io,
@@ -6310,9 +6305,10 @@ impl Conn {
 
 pub(crate) fn handle_pg_connection(stream: TcpStream, shared: &Shared) -> Result<()> {
     let _ = stream.set_nodelay(true);
-    if shared.config.read_timeout_secs > 0 {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(shared.config.read_timeout_secs)));
-    }
+    // The accept loop already capped this socket at the handshake
+    // timeout (<=30s): startup + SSLRequest/TLS handshake + password
+    // auth run under that cap. The main loop installs the
+    // configured idle timeout per message after authentication.
     shared
         .metrics
         .pg_connections_total
@@ -6359,7 +6355,14 @@ pub(crate) fn handle_pg_connection(stream: TcpStream, shared: &Shared) -> Result
                 return Ok(());
             }
             PROTOCOL_V3 => {
-                if shared.config.tls_require && !stream.is_tls() {
+                // No plaintext downgrade: refuse a non-TLS startup
+                // when tls_require is on, or when the bind host is
+                // non-loopback without the explicit insecure
+                // override (TLS is mandatory for remote access even
+                // if the client simply omits SSLRequest).
+                if !stream.is_tls()
+                    && (shared.config.tls_require || !shared.config.plaintext_permitted())
+                {
                     let mut pg_stream = PgStream::new(stream);
                     send_error(
                         &mut pg_stream,
@@ -6439,7 +6442,11 @@ pub(crate) fn handle_pg_connection(stream: TcpStream, shared: &Shared) -> Result
             return Ok(());
         }
         let password = cstring(&payload);
-        match shared.auth.verify(&username, &password) {
+        let peer_ip = stream.inner_peer_ip();
+        match shared
+            .auth
+            .verify_from(&username, &password, peer_ip.as_deref())
+        {
             Ok(role) => {
                 shared.audit(
                     "auth",
@@ -6477,7 +6484,11 @@ pub(crate) fn handle_pg_connection(stream: TcpStream, shared: &Shared) -> Result
 
     let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::SeqCst);
     let pid = NEXT_BACKEND_PID.fetch_add(1, Ordering::SeqCst) as i32;
-    let secret = random_secret();
+    let Some(secret) = random_secret() else {
+        return Err(VaziError::internal(
+            "OS RNG unavailable; refusing PG connection without an unguessable cancel secret",
+        ));
+    };
     cancel_registry()
         .lock()
         .unwrap()
@@ -6554,11 +6565,10 @@ pub(crate) fn handle_pg_connection(stream: TcpStream, shared: &Shared) -> Result
 }
 
 fn run_main_loop(shared: &Shared, stream: &mut PgStream, conn: &mut Conn) -> Result<()> {
-    let config_timeout = if shared.config.read_timeout_secs > 0 {
-        Some(Duration::from_secs(shared.config.read_timeout_secs))
-    } else {
-        None
-    };
+    // Authenticated: clear the handshake write cap (large results
+    // to slow clients); reads are bounded per message below.
+    let _ = stream.inner.set_write_timeout(None);
+    let config_timeout = shared.config.read_timeout();
     let mut last_message_at = Instant::now();
     loop {
         // Idle LISTEN delivery: poll with a short timeout while
@@ -6576,8 +6586,13 @@ fn run_main_loop(shared: &Shared, stream: &mut PgStream, conn: &mut Conn) -> Res
             }
             ReadOutcome::Eof => break,
             ReadOutcome::Timeout => {
+                // A LISTEN subscription is intentionally idle:
+                // notifications are delivered on this loop, so the
+                // idle timeout does not kill it (the client proved
+                // liveness by subscribing; dead peers surface on
+                // notification write).
                 if let Some(timeout) = config_timeout {
-                    if last_message_at.elapsed() >= timeout {
+                    if !listening && last_message_at.elapsed() >= timeout {
                         return Err(VaziError::new(
                             ErrorCode::Io,
                             "PG connection idle read timeout",

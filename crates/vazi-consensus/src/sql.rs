@@ -608,49 +608,7 @@ impl SqlApplier {
     }
 }
 
-impl Applier for SqlApplier {
-    fn apply(&mut self, index: LogIndex, command: &[u8]) -> Result<Vec<u8>, String> {
-        let command = decode_command(command)?;
-        self.apply_commands(index, &[command], false)
-    }
-
-    /// Atomic batch: every statement validated and executed with
-    /// its parameters/actor, plus the watermark advance, in ONE
-    /// local transaction. Any failure rolls the whole batch back
-    /// (no partial effects on any node).
-    fn apply_batch(&mut self, index: LogIndex, commands: &[Vec<u8>]) -> Result<Vec<u8>, String> {
-        let decoded: Vec<SqlCommand> = commands
-            .iter()
-            .map(|command| decode_command(command))
-            .collect::<Result<_, _>>()?;
-        self.apply_commands(index, &decoded, true)
-    }
-
-    fn applied_index(&mut self) -> Option<LogIndex> {
-        let mut session = self.db().session();
-        Self::watermark(&mut session).ok()
-    }
-
-    /// Consistent hot copy of the database directory packed as one
-    /// archive. The watermark table rides along inside the copy.
-    fn snapshot(&mut self) -> Result<Vec<u8>, String> {
-        let db = self.db();
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let fork_dir = std::env::temp_dir().join(format!(
-            "vazi-consensus-snapshot-{}-{stamp}",
-            std::process::id()
-        ));
-        let result = (|| {
-            db.fork_branch(&fork_dir).map_err(|e| e.message.clone())?;
-            archive_dir(&fork_dir)
-        })();
-        let _ = std::fs::remove_dir_all(&fork_dir);
-        result
-    }
-
+impl SqlApplier {
     /// Replace the database with the snapshot archive: unpack
     /// beside the live directory, verify it opens and carries a
     /// watermark, swap directories, reopen (with the configured
@@ -658,7 +616,11 @@ impl Applier for SqlApplier {
     /// `index` (snapshot may cover leader no-op entries past the
     /// watermark). The superseded directory is kept as the single
     /// newest `<db>.pre-snapshot-*` sibling.
-    fn restore(&mut self, payload: &[u8], index: LogIndex) -> Result<(), String> {
+    fn restore_with(
+        &mut self,
+        index: LogIndex,
+        unpack: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> Result<(), String> {
         let current = self.db();
         let db_dir = current.dir().to_path_buf();
         let parent = db_dir
@@ -676,7 +638,7 @@ impl Applier for SqlApplier {
         let staging = parent.join(format!(".{base_name}.snapshot-staging-{stamp}"));
         let unpacked = (|| -> Result<(), String> {
             std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
-            unarchive_dir(payload, &staging)?;
+            unpack(&staging)?;
             // Verify before swapping anything live.
             let probe = self.reopen_db(&staging)?;
             let mut session = probe.session();
@@ -777,6 +739,150 @@ impl Applier for SqlApplier {
         Ok(())
     }
 
+    /// WP-4: write a consistent snapshot archive (same format as
+    /// the `Applier::snapshot` payload) directly to `path`,
+    /// streaming file contents with bounded memory instead of
+    /// returning the whole archive in RAM. Written via a temp
+    /// file, fsynced, then renamed. Pair with
+    /// `crate::snapshot::write_snapshot_envelope_file` and
+    /// `StreamSender` for a fully bounded snapshot pipeline.
+    /// Returns the archive length in bytes.
+    pub fn snapshot_archive_to_file(&mut self, path: &Path) -> Result<u64, String> {
+        use std::io::Write;
+        let db = self.db();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let fork_dir = std::env::temp_dir().join(format!(
+            "vazi-consensus-snapshot-{}-{stamp}",
+            std::process::id()
+        ));
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let tmp = parent.join(format!(".snapshot-archive.tmp-{}", std::process::id()));
+        let result = (|| -> Result<u64, String> {
+            db.fork_branch(&fork_dir).map_err(|e| e.message.clone())?;
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+            let mut out = std::fs::File::create(&tmp)
+                .map_err(|e| format!("create snapshot archive tmp: {e}"))?;
+            let len = archive_dir_to_writer(&fork_dir, &mut out)?;
+            out.flush()
+                .and_then(|_| out.sync_all())
+                .map_err(|e| format!("fsync snapshot archive: {e}"))?;
+            drop(out);
+            std::fs::rename(&tmp, path).map_err(|e| format!("rename snapshot archive: {e}"))?;
+            Ok(len)
+        })();
+        let _ = std::fs::remove_dir_all(&fork_dir);
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    /// WP-4: restore from a snapshot archive *file* (the payload
+    /// format of `Applier::snapshot`), streaming the unpack with
+    /// bounded memory. Same verify-then-swap semantics as
+    /// `restore`; the live database is untouched on failure.
+    pub fn restore_archive_from_file(
+        &mut self,
+        path: &Path,
+        index: LogIndex,
+    ) -> Result<(), String> {
+        let len = std::fs::metadata(path)
+            .map_err(|e| format!("stat snapshot archive {}: {e}", path.display()))?
+            .len();
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("open snapshot archive {}: {e}", path.display()))?;
+        self.restore_with(index, move |staging| {
+            unarchive_dir_from_reader(file, staging, Some(len))
+        })
+    }
+
+    /// WP-4: restore from an installed snapshot envelope file
+    /// (`snapshots/snapshot-<index>.snap`, e.g. produced by
+    /// `StreamReceiver::finish`), streaming the payload unpack
+    /// with bounded memory. The envelope is checksum-verified
+    /// before anything live is touched, and its index must match
+    /// `index`.
+    pub fn restore_snapshot_file(
+        &mut self,
+        envelope_path: &Path,
+        index: LogIndex,
+    ) -> Result<(), String> {
+        use std::io::Read;
+        let (meta, file, payload_len) = crate::snapshot::open_snapshot_payload(envelope_path)?;
+        if meta.last_included_index != index {
+            return Err(format!(
+                "snapshot file {} is for index {}, not {index}",
+                envelope_path.display(),
+                meta.last_included_index
+            ));
+        }
+        self.restore_with(index, move |staging| {
+            unarchive_dir_from_reader(file.take(payload_len), staging, Some(payload_len))
+        })
+    }
+}
+
+impl Applier for SqlApplier {
+    fn apply(&mut self, index: LogIndex, command: &[u8]) -> Result<Vec<u8>, String> {
+        let command = decode_command(command)?;
+        self.apply_commands(index, &[command], false)
+    }
+
+    /// Atomic batch: every statement validated and executed with
+    /// its parameters/actor, plus the watermark advance, in ONE
+    /// local transaction. Any failure rolls the whole batch back
+    /// (no partial effects on any node).
+    fn apply_batch(&mut self, index: LogIndex, commands: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+        let decoded: Vec<SqlCommand> = commands
+            .iter()
+            .map(|command| decode_command(command))
+            .collect::<Result<_, _>>()?;
+        self.apply_commands(index, &decoded, true)
+    }
+
+    fn applied_index(&mut self) -> Option<LogIndex> {
+        let mut session = self.db().session();
+        Self::watermark(&mut session).ok()
+    }
+
+    /// Consistent hot copy of the database directory packed as one
+    /// archive. The watermark table rides along inside the copy.
+    fn snapshot(&mut self) -> Result<Vec<u8>, String> {
+        let db = self.db();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let fork_dir = std::env::temp_dir().join(format!(
+            "vazi-consensus-snapshot-{}-{stamp}",
+            std::process::id()
+        ));
+        let result = (|| {
+            db.fork_branch(&fork_dir).map_err(|e| e.message.clone())?;
+            archive_dir(&fork_dir)
+        })();
+        let _ = std::fs::remove_dir_all(&fork_dir);
+        result
+    }
+
+    fn restore(&mut self, payload: &[u8], index: LogIndex) -> Result<(), String> {
+        self.restore_with(index, |staging| unarchive_dir(payload, staging))
+    }
+
+    /// Streamed InstallSnapshot: unpack from the installed
+    /// envelope file with bounded memory (WP-4/WP-9).
+    fn restore_from_snapshot_file(
+        &mut self,
+        path: &std::path::Path,
+        index: LogIndex,
+    ) -> Result<(), String> {
+        self.restore_snapshot_file(path, index)
+    }
+
     fn read(&mut self, command: &[u8]) -> Result<Vec<u8>, String> {
         let command = decode_command(command)?;
         validate_read(&command.sql)?;
@@ -844,65 +950,158 @@ fn collect_files(dir: &Path, base: &Path, out: &mut Vec<PathBuf>) -> Result<(), 
 }
 
 fn archive_dir(dir: &Path) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    archive_dir_to_writer(dir, &mut out)?;
+    Ok(out)
+}
+
+/// Streaming archive writer (WP-4): identical format to
+/// `archive_dir`, but file contents are copied in 64 KiB pieces
+/// so a multi-hundred-MiB database never sits in RAM. Returns
+/// bytes written.
+fn archive_dir_to_writer(dir: &Path, out: &mut impl std::io::Write) -> Result<u64, String> {
     let mut files = Vec::new();
     collect_files(dir, dir, &mut files)?;
-    let mut out = Vec::new();
-    out.extend_from_slice(ARCHIVE_MAGIC);
-    out.extend_from_slice(&(files.len() as u32).to_le_bytes());
+    let mut written: u64 = 0;
+    let mut write = |out: &mut dyn std::io::Write, bytes: &[u8]| -> Result<(), String> {
+        out.write_all(bytes)
+            .map_err(|e| format!("write snapshot archive: {e}"))?;
+        written += bytes.len() as u64;
+        Ok(())
+    };
+    write(out, ARCHIVE_MAGIC)?;
+    write(out, &(files.len() as u32).to_le_bytes())?;
+    let mut buf = vec![0u8; 64 * 1024];
     for path in &files {
         let rel = path
             .strip_prefix(dir)
             .map_err(|e| e.to_string())?
             .to_string_lossy()
             .replace('\\', "/");
-        let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        out.extend_from_slice(&(rel.len() as u32).to_le_bytes());
-        out.extend_from_slice(rel.as_bytes());
-        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-        out.extend_from_slice(&bytes);
+        let len = std::fs::metadata(path)
+            .map_err(|e| format!("stat {}: {e}", path.display()))?
+            .len();
+        write(out, &(rel.len() as u32).to_le_bytes())?;
+        write(out, rel.as_bytes())?;
+        write(out, &len.to_le_bytes())?;
+        let mut file =
+            std::fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let mut copied: u64 = 0;
+        loop {
+            use std::io::Read;
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| format!("read {}: {e}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            write(out, &buf[..n])?;
+            copied += n as u64;
+        }
+        if copied != len {
+            return Err(format!(
+                "{} changed size while archiving ({copied} of {len} bytes)",
+                path.display()
+            ));
+        }
     }
-    Ok(out)
+    Ok(written)
 }
 
 fn unarchive_dir(payload: &[u8], dest: &Path) -> Result<(), String> {
-    let mut pos = 0usize;
-    let take = |payload: &[u8], pos: &mut usize, n: usize| -> Result<Vec<u8>, String> {
-        if *pos + n > payload.len() {
-            return Err("snapshot archive truncated".to_string());
+    unarchive_dir_from_reader(
+        std::io::Cursor::new(payload),
+        dest,
+        Some(payload.len() as u64),
+    )
+}
+
+/// Streaming archive reader (WP-4): identical format and path
+/// safety checks to the original in-RAM unpack, but each file is
+/// copied in bounded pieces. `archive_len`, when known, makes
+/// truncation and trailing bytes exact errors; without it, any
+/// byte after the last file is trailing garbage.
+fn unarchive_dir_from_reader(
+    reader: impl std::io::Read,
+    dest: &Path,
+    archive_len: Option<u64>,
+) -> Result<(), String> {
+    struct Counting<R> {
+        inner: R,
+        read: u64,
+    }
+    impl<R: std::io::Read> std::io::Read for Counting<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.read += n as u64;
+            Ok(n)
         }
-        let out = payload[*pos..*pos + n].to_vec();
-        *pos += n;
-        Ok(out)
+    }
+    let mut reader = Counting {
+        inner: reader,
+        read: 0,
     };
-    if take(payload, &mut pos, 10)? != ARCHIVE_MAGIC {
+    fn take<R: std::io::Read>(reader: &mut Counting<R>, n: usize) -> Result<Vec<u8>, String> {
+        use std::io::Read;
+        let mut buf = vec![0u8; n];
+        reader
+            .read_exact(&mut buf)
+            .map_err(|_| "snapshot archive truncated".to_string())?;
+        Ok(buf)
+    }
+    if take(&mut reader, 10)? != ARCHIVE_MAGIC {
         return Err("snapshot payload is not a VAZI database archive".to_string());
     }
-    let count = u32::from_le_bytes(take(payload, &mut pos, 4)?.try_into().unwrap()) as usize;
+    let count = u32::from_le_bytes(take(&mut reader, 4)?.try_into().unwrap()) as usize;
     if count > 100_000 {
         return Err("snapshot archive has too many files".to_string());
     }
     for _ in 0..count {
-        let path_len = u32::from_le_bytes(take(payload, &mut pos, 4)?.try_into().unwrap()) as usize;
+        let path_len = u32::from_le_bytes(take(&mut reader, 4)?.try_into().unwrap()) as usize;
         if path_len == 0 || path_len > 4096 {
             return Err("snapshot archive path length implausible".to_string());
         }
-        let rel = String::from_utf8(take(payload, &mut pos, path_len)?)
+        let rel = String::from_utf8(take(&mut reader, path_len)?)
             .map_err(|_| "snapshot archive path is not UTF-8".to_string())?;
         if rel.starts_with('/') || rel.split('/').any(|part| part == ".." || part.is_empty()) {
             return Err(format!(
                 "snapshot archive path {rel:?} is not a safe relative path"
             ));
         }
-        let len = u64::from_le_bytes(take(payload, &mut pos, 8)?.try_into().unwrap()) as usize;
-        let bytes = take(payload, &mut pos, len)?;
+        let len = u64::from_le_bytes(take(&mut reader, 8)?.try_into().unwrap());
+        if let Some(total) = archive_len {
+            if reader.read + len > total {
+                return Err("snapshot archive truncated".to_string());
+            }
+        }
         let target = dest.join(&rel);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        std::fs::write(&target, &bytes).map_err(|e| format!("write {}: {e}", target.display()))?;
+        let mut file = std::fs::File::create(&target)
+            .map_err(|e| format!("write {}: {e}", target.display()))?;
+        let copied = {
+            use std::io::Read;
+            std::io::copy(&mut (&mut reader).take(len), &mut file)
+                .map_err(|e| format!("write {}: {e}", target.display()))?
+        };
+        if copied != len {
+            return Err("snapshot archive truncated".to_string());
+        }
     }
-    if pos != payload.len() {
-        return Err("trailing bytes in snapshot archive".to_string());
+    match archive_len {
+        Some(total) => {
+            if reader.read != total {
+                return Err("trailing bytes in snapshot archive".to_string());
+            }
+        }
+        None => {
+            use std::io::Read;
+            let mut extra = [0u8; 1];
+            if reader.read(&mut extra).map_err(|e| e.to_string())? != 0 {
+                return Err("trailing bytes in snapshot archive".to_string());
+            }
+        }
     }
     Ok(())
 }

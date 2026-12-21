@@ -93,3 +93,41 @@ validation on checkout, rollback-on-return, discard). Added:
   validation-failure/evicted totals, peak live.
 - Maintenance is lazy (on acquire/return/health-check, no background
   thread); call `health_check()` periodically for proactive eviction.
+
+
+## Phase 3: network sharding + SQL routing (library surfaces)
+
+- **`NetworkCluster` (`vazi-cluster`)** — shard owners are
+  independent `vazi-shard-node` processes over TCP RPC
+  (`--id/--dir/--addr`, optional shared secret via
+  `VAZI_SHARD_SECRET`). The shard map is persistent on the
+  coordinator's disk (`shard-map.vmap`, atomic + checksummed), so
+  the epoch is monotonic across coordinator restarts, and an
+  interrupted rebalance resumes from its persisted intent.
+  Unreachable owners degrade writes (reported per owner); reads
+  fail clearly rather than fabricating data.
+- **SQL routing (`vazi_server::shard_router`)** — point routing by
+  shard key, bounded scatter-gather with an explicit row cap,
+  single-shard transactions, DDL broadcast, epoch fencing on
+  every RPC. Cross-shard JOINs/transactions, unkeyed
+  UPDATE/DELETE and scatter aggregates are refused with specific
+  errors before anything is sent.
+
+Honest limits, current as of Phase 3 integration:
+
+- **One coordinator.** The shard map is locally persistent, *not*
+  Raft-replicated; two coordinators on the same nodes are an
+  operator error the epoch fence only partially contains.
+- **No Raft per shard and no cross-shard transactions** (no 2PC);
+  replicas are synchronous writes to reachable owners. This is
+  not a Spanner/Cockroach-class distributed database.
+- **Not wired into the server's client path yet.** `shard_router`
+  is registered as a library module; there is no
+  `ServerConfig`/CLI wiring and client statements are not routed
+  through it today. The remaining integration steps are listed in
+  the module header.
+- Shard-node channel is plaintext TCP with an optional shared
+  secret — a gate on a trusted network, not encryption or
+  per-node identity.
+- Proven on loopback / multiple processes on one host only; not
+  multi-host tested.

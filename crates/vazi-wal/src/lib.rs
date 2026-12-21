@@ -700,12 +700,22 @@ impl WalWriter {
 
     pub fn sync(&mut self) -> Result<()> {
         vazi_core::fault_point("before_wal_fsync");
+        // fdatasync: flushes data + the metadata needed to read it
+        // (file size for appends) without forcing unrelated metadata
+        // (mtime) to disk on every commit (Phase 2). Durability of
+        // appended frames is identical; truncate/header paths keep
+        // sync_all.
         self.file
-            .sync_all()
+            .sync_data()
             .map_err(|e| io_context("syncing WAL", e))?;
         self.stats.syncs += 1;
         vazi_core::fault_point("after_wal_fsync");
         Ok(())
+    }
+
+    /// Current WAL file length in bytes (tracked offset, no syscall).
+    pub fn len_bytes(&self) -> u64 {
+        self.offset
     }
 
     pub fn current_lsn(&self) -> u64 {

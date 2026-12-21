@@ -65,6 +65,12 @@ fn run(args: &[String]) -> Result<(), String> {
                 config.allow_anonymous = true;
                 i += 1;
             }
+            "--allow-insecure-plaintext-remote" => {
+                // Explicit unsafe override (see ServerConfig docs):
+                // plaintext listeners on a non-loopback host.
+                config.allow_insecure_plaintext_remote = true;
+                i += 1;
+            }
             "--http-port" => {
                 config
                     .set("http_port", &value(i)?)
@@ -95,6 +101,21 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             "--consensus-secret-file" => {
                 config.consensus_secret_file = Some(PathBuf::from(value(i)?));
+                i += 2;
+            }
+            "--consensus-tls-cert" => {
+                config.consensus = true;
+                config.consensus_tls_cert = Some(PathBuf::from(value(i)?));
+                i += 2;
+            }
+            "--consensus-tls-key" => {
+                config.consensus = true;
+                config.consensus_tls_key = Some(PathBuf::from(value(i)?));
+                i += 2;
+            }
+            "--consensus-identity-file" => {
+                config.consensus = true;
+                config.consensus_identity_file = Some(PathBuf::from(value(i)?));
                 i += 2;
             }
             "--replication-port" => {
@@ -141,6 +162,18 @@ fn run(args: &[String]) -> Result<(), String> {
                 config.replication_tls_key = Some(PathBuf::from(value(i)?));
                 i += 2;
             }
+            "--replication-log-retention-entries" => {
+                config
+                    .set("replication_log_retention_entries", &value(i)?)
+                    .map_err(|e| e.to_string())?;
+                i += 2;
+            }
+            "--replication-log-prune-margin-entries" => {
+                config
+                    .set("replication_log_prune_margin_entries", &value(i)?)
+                    .map_err(|e| e.to_string())?;
+                i += 2;
+            }
             "--rate-limit" => {
                 config.rate_limit_per_minute =
                     value(i)?.parse().map_err(|_| "invalid --rate-limit")?;
@@ -148,7 +181,7 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             "--help" | "-h" => {
                 println!(
-                    "vazi-server {}\nusage: vazi-server [--config file] [--host H] [--port P] [--http-port P|off] [--pg-port P|off] [--rate-limit N] [--data-dir D] [--database NAME] [--allow-anonymous] [--consensus-id N --consensus-listen HOST:PORT --consensus-peers 1=HOST:PORT,2=HOST:PORT,... [--consensus-secret-file PATH]] [--replication-port P --replication-id ID [--replication-primary HOST:PORT --replication-databases DB,...] [--replication-secret-file PATH] [--replication-sync-policy fail|block] [--replication-tls-require] [--replication-tls-ca PATH] [--replication-tls-cert PATH --replication-tls-key PATH]]\nenv: VAZI_HOST VAZI_PORT VAZI_HTTP_PORT VAZI_PG_PORT VAZI_RATE_LIMIT_PER_MINUTE VAZI_DATA_DIR VAZI_DATABASE VAZI_ADMIN_USER VAZI_ADMIN_PASSWORD VAZI_ALLOW_ANONYMOUS VAZI_CONSENSUS VAZI_CONSENSUS_ID VAZI_CONSENSUS_LISTEN VAZI_CONSENSUS_PEERS VAZI_CONSENSUS_SECRET VAZI_CONSENSUS_SECRET_FILE VAZI_REPLICATION_PORT VAZI_REPLICATION_ID VAZI_REPLICATION_PRIMARY VAZI_REPLICATION_DATABASES VAZI_REPLICATION_SECRET VAZI_REPLICATION_SECRET_FILE VAZI_REPLICATION_SYNC_POLICY VAZI_REPLICATION_TLS_REQUIRE VAZI_REPLICATION_TLS_CA",
+                    "vazi-server {}\nusage: vazi-server [--config file] [--host H] [--port P] [--http-port P|off] [--pg-port P|off] [--rate-limit N] [--data-dir D] [--database NAME] [--allow-anonymous] [--allow-insecure-plaintext-remote] [--consensus-id N --consensus-listen HOST:PORT --consensus-peers 1=HOST:PORT,2=HOST:PORT,... [--consensus-secret-file PATH] [--consensus-tls-cert PATH --consensus-tls-key PATH --consensus-identity-file PATH]] [--replication-port P --replication-id ID [--replication-primary HOST:PORT --replication-databases DB,...] [--replication-secret-file PATH] [--replication-sync-policy fail|block] [--replication-tls-require] [--replication-tls-ca PATH] [--replication-tls-cert PATH --replication-tls-key PATH] [--replication-log-retention-entries N] [--replication-log-prune-margin-entries N]]\nenv: VAZI_HOST VAZI_PORT VAZI_HTTP_PORT VAZI_PG_PORT VAZI_RATE_LIMIT_PER_MINUTE VAZI_DATA_DIR VAZI_DATABASE VAZI_ADMIN_USER VAZI_ADMIN_PASSWORD VAZI_ALLOW_ANONYMOUS VAZI_ALLOW_INSECURE_PLAINTEXT_REMOTE VAZI_AUTH_MAX_CONCURRENT VAZI_AUTH_FAILURE_LIMIT_PER_MINUTE VAZI_CONSENSUS VAZI_CONSENSUS_ID VAZI_CONSENSUS_LISTEN VAZI_CONSENSUS_PEERS VAZI_CONSENSUS_SECRET VAZI_CONSENSUS_SECRET_FILE VAZI_CONSENSUS_TLS_CERT VAZI_CONSENSUS_TLS_KEY VAZI_CONSENSUS_IDENTITY_FILE VAZI_REPLICATION_PORT VAZI_REPLICATION_ID VAZI_REPLICATION_PRIMARY VAZI_REPLICATION_DATABASES VAZI_REPLICATION_SECRET VAZI_REPLICATION_SECRET_FILE VAZI_REPLICATION_SYNC_POLICY VAZI_REPLICATION_TLS_REQUIRE VAZI_REPLICATION_TLS_CA VAZI_REPLICATION_LOG_RETENTION_ENTRIES VAZI_REPLICATION_LOG_PRUNE_MARGIN_ENTRIES",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());

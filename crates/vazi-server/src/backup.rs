@@ -2,8 +2,14 @@
 //!
 //! `create_hot_backup` checkpoints and copies `data.vazi`/`wal.log`
 //! under the engine lock (writers block during the copy — the stated
-//! trade-off), then adds users/tokens/audit files, `manifest.txt` and
-//! `SHA256SUMS` in the same format `vazi backup restore` consumes.
+//! trade-off), then adds users/tokens/audit files, every committed
+//! streaming-blob pair (`blobs/<id>.blob` + `blobs/<id>.meta.json`,
+//! copied under the blob-store lock so pairs cannot tear;
+//! incomplete uploads are excluded), `manifest.txt` (with a
+//! `blobs=<count>,<bytes>` line) and `SHA256SUMS` in the same
+//! format `vazi backup restore` consumes. Blob files are listed in
+//! `files=` with backup-relative paths, so they are covered by
+//! SHA256SUMS and by backup encryption like every other payload.
 //! With `encrypt`, every payload file is sealed ChaCha20-Poly1305
 //! (Argon2id KDF from `VAZI_BACKUP_PASSPHRASE` in the server's
 //! environment — the passphrase never travels over the API).
@@ -71,6 +77,12 @@ pub(crate) fn create_hot_backup(
             copied.push(name.to_string());
         }
     }
+    // Committed streaming blobs, copied under the blob-store lock
+    // (pairs cannot tear; uploads/ excluded; CRC-verified). A blob
+    // committed after the checkpoint above is included with its
+    // commit_lsn stamp; PITR restore filters by that stamp.
+    let blobs = shared.blobs.snapshot_committed(&dest.join("blobs"))?;
+    copied.extend(blobs.files.iter().cloned());
     let stored = if encrypt {
         let passphrase = std::env::var("VAZI_BACKUP_PASSPHRASE")
             .ok()
@@ -90,10 +102,12 @@ pub(crate) fn create_hot_backup(
         .map(|r| r.id.0.to_string())
         .unwrap_or_else(|| "-".into());
     let manifest = format!(
-        "format=vazi-backup-v1\ntype=full\nhot=true\ncreated_at_micros={}\ndatabase={}\nbase_lsn={base_lsn}\nthrough_lsn={base_lsn}\nschema_revision={revision}\nencrypted={encrypt}\nvazi_version={}\nfiles={}\n",
+        "format=vazi-backup-v1\ntype=full\nhot=true\ncreated_at_micros={}\ndatabase={}\nbase_lsn={base_lsn}\nthrough_lsn={base_lsn}\nschema_revision={revision}\nencrypted={encrypt}\nvazi_version={}\nblobs={},{}\nfiles={}\n",
         vazi_core::audit::now_micros(),
         shared.db().database_name(),
         env!("CARGO_PKG_VERSION"),
+        blobs.count,
+        blobs.bytes,
         stored.join(",")
     );
     std::fs::write(dest.join("manifest.txt"), manifest)?;

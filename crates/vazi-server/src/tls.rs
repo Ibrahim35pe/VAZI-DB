@@ -3,8 +3,9 @@
 //! TLS for all three listeners (VZP, HTTP/WebSocket, PG-wire), so the
 //! protocol code above it is identical either way.
 //!
-//! Configuration (all opt-in; plaintext remains the default and is
-//! documented as loopback/trusted-network only):
+//! Configuration (plaintext is loopback-only by default: a
+//! non-loopback bind without TLS refuses to start unless the
+//! operator explicitly sets `allow_insecure_plaintext_remote`):
 //! - `tls_cert` + `tls_key`: bring your own PEM certificate chain and
 //!   PKCS#8/EC/RSA private key.
 //! - `tls_self_signed = true`: generate (once) a self-signed cert for
@@ -12,7 +13,9 @@
 //!   for development: clients must pin/trust that exact certificate
 //!   (the Rust SDK takes a CA/cert PEM path); there is **no** silent
 //!   insecure mode anywhere.
-//! - `tls_require = true`: refuse to start without TLS configured.
+//! - `tls_require = true`: refuse to start without TLS configured,
+//!   and refuse plaintext PG-wire startup even on loopback. On a
+//!   non-loopback host TLS is mandatory regardless (see lib docs).
 //! - `tls_client_ca` (PEM bundle) + `tls_require_client_cert`:
 //!   mTLS client-certificate authentication (rustls
 //!   `WebPkiClientVerifier`) on every TLS listener (VZP, HTTP/WS,
@@ -112,6 +115,13 @@ impl ConnStream {
         match self {
             ConnStream::Plain(s) => s.set_read_timeout(timeout),
             ConnStream::Tls(t) => t.sock.set_read_timeout(timeout),
+        }
+    }
+
+    pub fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            ConnStream::Plain(s) => s.set_write_timeout(timeout),
+            ConnStream::Tls(t) => t.sock.set_write_timeout(timeout),
         }
     }
 

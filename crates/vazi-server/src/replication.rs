@@ -55,6 +55,43 @@
 //!   documented split-brain limit of manual promotion). A fenced
 //!   primary rejects writes; it can rejoin as a standby of the new
 //!   primary and catch up.
+//! * LSN / timeline / pruning (Phase 3 WP-5): the per-database
+//!   `seq` is the LSN; admin status exposes it additively as
+//!   `*_lsn` next to the existing `*_seq` fields. The log is
+//!   pruned only up to the lowest LSN confirmed applied by every
+//!   registered standby for that database, minus a safety margin
+//!   (`VAZI_REPLICATION_LOG_PRUNE_MARGIN_ENTRIES`, default 0),
+//!   and always keeps at least
+//!   `VAZI_REPLICATION_LOG_RETENTION_ENTRIES` recent entries
+//!   (default 1024). Pruning advances the persisted base
+//!   (`base_seq`/`base_hash`) before rewriting the log file, so
+//!   the hash chain, watermark and LSN numbering are preserved
+//!   and the on-disk formats do not change; a standby that
+//!   returns behind the pruned base is forced into an explicit
+//!   snapshot resync, never silently merged. Unregistering a
+//!   dead standby is what lets pruning move past its last ack.
+//! * The initial snapshot is captured (dump + LSN + hash) under
+//!   the per-database write lock, but the chunks are sent after
+//!   the lock is released, so client writes continue during
+//!   transmission and stream to the standby after the snapshot
+//!   LSN. Only the in-memory dump capture still blocks writes.
+//! * Each promotion opens a timeline (the new epoch) recording
+//!   the parent epoch and the fork LSN/hash per database in
+//!   `state.txt` (extra keys older binaries ignore) and in admin
+//!   status. Before promoting, the standby probes the old
+//!   primary (authenticated `STATUS_PROBE`, a new wire tag old
+//!   primaries reject, in which case the last known LSN is used
+//!   and the fallback is reported): promotion is refused when
+//!   the standby is behind the old primary's committed LSN,
+//!   when its applied hash diverges from the old primary's
+//!   history, or while apply is paused. `promote_with_force`
+//!   overrides the lag/paused refusal for disaster recovery
+//!   (accepting the data-loss risk explicitly); divergence is
+//!   never overridden. If the old primary is unreachable the
+//!   promotion proceeds only when no known lag exists, and the
+//!   response/audit state plainly that it may still accept
+//!   writes until fenced or demoted — automatic failover with
+//!   split-brain safety is consensus mode, not this one.
 //! * Every register/connect/reject/sync-ack/lag/promote/fence/
 //!   rejoin event is written to the persisted audit log
 //!   (category `replication`, queryable via
@@ -102,6 +139,11 @@ mod msg {
     pub const HEARTBEAT: u8 = 21;
     pub const ERROR: u8 = 22;
     pub const FENCE_OK: u8 = 23;
+    /// WP-5 pre-promotion probe (new tag; older primaries reply
+    /// ERROR "expected HELLO or FENCE", which the prober treats
+    /// as reachable-but-old and falls back to its last known LSN).
+    pub const STATUS_PROBE: u8 = 24;
+    pub const STATUS_OK: u8 = 25;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,6 +284,15 @@ struct ConnState {
     last_lag_audit: Option<Instant>,
 }
 
+/// One timeline fork point: where this node's history branched
+/// at promotion, per database (LSN + hash-chain head there).
+#[derive(Debug, Clone)]
+struct TimelineFork {
+    database: String,
+    fork_lsn: u64,
+    fork_hash: String,
+}
+
 struct NodeState {
     role: Role,
     epoch: u64,
@@ -255,6 +306,13 @@ struct NodeState {
     primary_seq_known: HashMap<String, u64>,
     last_apply_at: Option<Instant>,
     last_error: Option<String>,
+    /// Timeline (epoch) this node is on, the epoch it forked
+    /// from, and the per-database fork points recorded at
+    /// promotion. Epoch 0 forks = learned from a fence/HELLO,
+    /// fork point unknown (hash-chain check on rejoin decides).
+    timeline_epoch: u64,
+    timeline_parent_epoch: u64,
+    timeline_forks: Vec<TimelineFork>,
 }
 
 pub struct ReplicationRuntime {
@@ -263,7 +321,13 @@ pub struct ReplicationRuntime {
     configured_port: Option<u16>,
     sync_timeout: Duration,
     sync_block: bool,
+    /// WP-5 log pruning bounds (env-configured; see module doc).
+    log_retention_entries: u64,
+    log_prune_margin_entries: u64,
     tls_require: bool,
+    /// Operator opted into insecure remote plaintext (see
+    /// ServerConfig::allow_insecure_plaintext_remote).
+    allow_insecure_plaintext_remote: bool,
     data_dir: PathBuf,
     repl_dir: PathBuf,
     /// This node's own standby credential (when following).
@@ -574,13 +638,44 @@ impl ReplicationRuntime {
             } else {
                 (Role::Standalone, 1, None, Vec::new(), false, false)
             };
+        // WP-5 pruning bounds: ServerConfig values (WP-9), with
+        // the original env vars still overriding; invalid env
+        // values fall back to the configured value rather than
+        // refusing to start.
+        let env_u64 = |name: &str, default: u64| -> u64 {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(default)
+        };
+        let timeline_epoch = persisted
+            .get("timeline_epoch")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(epoch.max(1));
+        let timeline_parent_epoch = persisted
+            .get("timeline_parent_epoch")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let timeline_forks = persisted
+            .get("timeline_forks")
+            .map(|v| parse_timeline_forks(v))
+            .unwrap_or_default();
         let runtime = Arc::new(ReplicationRuntime {
             node_id,
             host: config.host.clone(),
             configured_port: config.replication_port,
             sync_timeout: Duration::from_millis(config.replication_sync_timeout_ms.max(1)),
             sync_block: config.replication_sync_policy == "block",
+            log_retention_entries: env_u64(
+                "VAZI_REPLICATION_LOG_RETENTION_ENTRIES",
+                config.replication_log_retention_entries,
+            ),
+            log_prune_margin_entries: env_u64(
+                "VAZI_REPLICATION_LOG_PRUNE_MARGIN_ENTRIES",
+                config.replication_log_prune_margin_entries,
+            ),
             tls_require: config.replication_tls_require,
+            allow_insecure_plaintext_remote: config.allow_insecure_plaintext_remote,
             data_dir: config.data_dir.clone(),
             repl_dir,
             own_secret,
@@ -603,6 +698,9 @@ impl ReplicationRuntime {
                 primary_seq_known: HashMap::new(),
                 last_apply_at: None,
                 last_error: None,
+                timeline_epoch,
+                timeline_parent_epoch,
+                timeline_forks,
             }),
             registry: Mutex::new(HashMap::new()),
             logs: Mutex::new(HashMap::new()),
@@ -680,8 +778,16 @@ impl ReplicationRuntime {
             return;
         }
         let state = self.state.lock().unwrap();
+        // Timeline keys are additive: older binaries read state.txt
+        // as a kv map and ignore unknown keys (downgrade-safe).
+        let forks = state
+            .timeline_forks
+            .iter()
+            .map(|f| format!("{}:{}:{}", f.database, f.fork_lsn, f.fork_hash))
+            .collect::<Vec<_>>()
+            .join(",");
         let text = format!(
-            "node_id={}\nrole={}\nepoch={}\nfollow_addr={}\nfollow_databases={}\npaused={}\nresync={}\n",
+            "node_id={}\nrole={}\nepoch={}\nfollow_addr={}\nfollow_databases={}\npaused={}\nresync={}\ntimeline_epoch={}\ntimeline_parent_epoch={}\ntimeline_forks={}\n",
             self.node_id,
             state.role.as_str(),
             state.epoch,
@@ -689,6 +795,9 @@ impl ReplicationRuntime {
             state.follow_databases.join(","),
             state.paused,
             state.resync_pending,
+            state.timeline_epoch,
+            state.timeline_parent_epoch,
+            forks,
         );
         drop(state);
         let _ = write_file_atomic(&self.repl_dir.join("state.txt"), text.as_bytes());
@@ -777,8 +886,14 @@ impl ReplicationRuntime {
                 let path = entry.path();
                 let data = std::fs::read(&path)?;
                 let mut pos = 0usize;
-                let mut prev_hash = log.base_hash;
-                let mut expected = log.base_seq + 1;
+                // WP-5 pruning persists the advanced base before
+                // rewriting the log file, so a crash in between
+                // leaves entries at/below base_seq in the file.
+                // Those are verified (continuity, internal hash
+                // chain, and the entry at base_seq must hash to
+                // base_hash) and skipped, not treated as corrupt.
+                let mut prev_hash: Option<[u8; 32]> = None;
+                let mut prev_seq: Option<u64> = None;
                 while pos + 4 <= data.len() {
                     let len = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
                     if len == 0 || len > MAX_FRAME_BYTES {
@@ -801,31 +916,62 @@ impl ReplicationRuntime {
                     }
                     let payload = &data[pos + 4..pos + 4 + len];
                     let entry = decode_log_entry(payload)?;
-                    if entry.seq != expected {
+                    if let Some(previous) = prev_seq {
+                        if entry.seq != previous + 1 {
+                            return Err(VaziError::new(
+                                ErrorCode::WalCorrupt,
+                                format!(
+                                    "replication log {} has sequence {} where {} was expected; refusing to start",
+                                    path.display(),
+                                    entry.seq,
+                                    previous + 1
+                                ),
+                            ));
+                        }
+                    } else if entry.seq > log.base_seq + 1 {
                         return Err(VaziError::new(
                             ErrorCode::WalCorrupt,
                             format!(
-                                "replication log {} has sequence {} where {} was expected; refusing to start",
+                                "replication log {} starts at sequence {} above base {}; entries are missing; refusing to start",
                                 path.display(),
                                 entry.seq,
-                                expected
+                                log.base_seq
                             ),
                         ));
                     }
-                    let computed = hash_entry(&prev_hash, entry.epoch, entry.seq, &entry.commands);
-                    if computed != entry.hash {
+                    let chain_prev = match prev_hash {
+                        Some(hash) => Some(hash),
+                        None if entry.seq == log.base_seq + 1 => Some(log.base_hash),
+                        None => None,
+                    };
+                    if let Some(prev) = chain_prev {
+                        let computed = hash_entry(&prev, entry.epoch, entry.seq, &entry.commands);
+                        if computed != entry.hash {
+                            return Err(VaziError::new(
+                                ErrorCode::WalCorrupt,
+                                format!(
+                                    "replication log {} entry {} fails its hash chain; refusing to start",
+                                    path.display(),
+                                    entry.seq
+                                ),
+                            ));
+                        }
+                    }
+                    if entry.seq == log.base_seq && entry.hash != log.base_hash {
                         return Err(VaziError::new(
                             ErrorCode::WalCorrupt,
                             format!(
-                                "replication log {} entry {} fails its hash chain; refusing to start",
+                                "replication log {} entry {} does not match the persisted base hash; refusing to start",
                                 path.display(),
                                 entry.seq
                             ),
                         ));
                     }
-                    prev_hash = entry.hash;
-                    expected += 1;
-                    log.entries.push(entry);
+                    prev_hash = Some(entry.hash);
+                    prev_seq = Some(entry.seq);
+                    if entry.seq > log.base_seq {
+                        log.entries.push(entry);
+                    }
                     pos += 4 + len;
                 }
                 logs.insert(database, log);
@@ -927,6 +1073,9 @@ impl ReplicationRuntime {
             log.applied_hash = hash;
         }
         self.notify_all();
+        // WP-5: a newly committed LSN may let the safe prune
+        // horizon advance (batched inside prune_log).
+        self.prune_log(database);
     }
 
     fn committed_seq(&self, database: &str) -> u64 {
@@ -937,6 +1086,131 @@ impl ReplicationRuntime {
             .map(|l| l.committed_seq)
             .unwrap_or(0)
     }
+
+    /// Highest LSN that may be pruned for `database` right now:
+    /// never above the committed LSN, never above the lowest LSN
+    /// confirmed applied by every standby registered for the
+    /// database (a registered standby that has not acked in this
+    /// process lifetime counts as 0 — safe, and reconnecting
+    /// re-establishes its ack), minus the safety margin, and
+    /// always retaining at least `log_retention_entries` recent
+    /// entries. With no registered standby the retention bound
+    /// alone applies (a future standby snapshot-syncs anyway).
+    fn prune_horizon(&self, database: &str, committed: u64) -> u64 {
+        let registered: Vec<String> = {
+            let registry = self.registry.lock().unwrap();
+            registry
+                .values()
+                .filter(|record| record.databases.iter().any(|db| db == database))
+                .map(|record| record.id.clone())
+                .collect()
+        };
+        let ack_bound = if registered.is_empty() {
+            committed
+        } else {
+            let conns = self.conns.lock().unwrap();
+            registered
+                .iter()
+                .map(|id| {
+                    conns
+                        .get(id)
+                        .and_then(|state| state.acked.get(database).copied())
+                        .unwrap_or(0)
+                })
+                .min()
+                .unwrap_or(0)
+                .saturating_sub(self.log_prune_margin_entries)
+        };
+        let retention_bound = committed.saturating_sub(self.log_retention_entries);
+        ack_bound.min(retention_bound).min(committed)
+    }
+
+    /// Prune log entries at/below the safe horizon. Crash order:
+    /// persist the advanced base (base_seq/base_hash) first, then
+    /// atomically rewrite the log file with the retained entries,
+    /// then update memory — `load_logs` tolerates the in-between
+    /// state. LSN numbering, the watermark table and the hash
+    /// chain (anchored at base_hash) are preserved; formats are
+    /// unchanged. Rewrites are batched: pruning runs only once
+    /// the horizon has advanced at least a quarter of the
+    /// retention window (at least 1) past the current base, so
+    /// the retained-tail rewrite is amortized.
+    fn prune_log(&self, database: &str) {
+        if !self.enabled {
+            return;
+        }
+        let (base_seq, committed) = {
+            let logs = self.logs.lock().unwrap();
+            match logs.get(database) {
+                Some(log) => (log.base_seq, log.committed_seq),
+                None => return,
+            }
+        };
+        let horizon = self.prune_horizon(database, committed);
+        let batch = (self.log_retention_entries / 4).max(1);
+        if horizon <= base_seq || horizon - base_seq < batch {
+            return;
+        }
+        let mut logs = self.logs.lock().unwrap();
+        let Some(log) = logs.get_mut(database) else {
+            return;
+        };
+        // Re-check under the lock: appends/commits may have moved.
+        let horizon = horizon.min(log.committed_seq);
+        if horizon <= log.base_seq {
+            return;
+        }
+        let Some(horizon_hash) = log.hash_at(horizon) else {
+            return;
+        };
+        let retained: Vec<Entry> = log
+            .entries
+            .iter()
+            .filter(|entry| entry.seq > horizon)
+            .cloned()
+            .collect();
+        let pruned = log.entries.len() - retained.len();
+        // 1) Advance the persisted base first.
+        let base_text = format!(
+            "base_seq={}\nbase_hash={}\nhas_base={}\n",
+            horizon,
+            crypto::hex(&horizon_hash),
+            true
+        );
+        if write_file_atomic(&self.base_path(database), base_text.as_bytes()).is_err() {
+            return;
+        }
+        // 2) Atomically rewrite the log with retained entries.
+        let mut data = Vec::new();
+        for entry in &retained {
+            let payload = encode_log_entry(entry);
+            data.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            data.extend_from_slice(&payload);
+        }
+        if write_file_atomic(&self.log_path(database), &data).is_err() {
+            // Base already advanced; the loader skips the stale
+            // entries still in the file, so this stays consistent.
+            log::warn_prune_rewrite_failed(database, horizon);
+        }
+        // 3) Memory last.
+        log.base_seq = horizon;
+        log.base_hash = horizon_hash;
+        log.has_base = true;
+        log.entries = retained;
+        let retained_count = log.entries.len();
+        drop(logs);
+        self.audit(
+            &self.node_id.clone(),
+            "log_pruned",
+            "success",
+            &format!(
+                "database={database} pruned_entries={pruned} base_lsn={horizon} retained_entries={retained_count} retention_entries={} margin_entries={} epoch={}",
+                self.log_retention_entries,
+                self.log_prune_margin_entries,
+                self.epoch()
+            ),
+        );
+    }
 }
 
 mod log {
@@ -946,6 +1220,15 @@ mod log {
             "warn",
             "replication_log_torn_tail_truncated",
             &format!("path={} offset={offset}", path.display()),
+        );
+    }
+    pub fn warn_prune_rewrite_failed(database: &str, base_lsn: u64) {
+        crate::log(
+            "warn",
+            "replication_log_prune_rewrite_failed",
+            &format!(
+                "database={database} base_lsn={base_lsn} msg=\"base advanced but log rewrite failed; loader will skip pruned entries\""
+            ),
         );
     }
 }
@@ -981,6 +1264,25 @@ fn write_file_atomic(path: &std::path::Path, data: &[u8]) -> Result<()> {
     }
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+fn parse_timeline_forks(text: &str) -> Vec<TimelineFork> {
+    text.split(',')
+        .filter_map(|part| {
+            let mut fields = part.splitn(3, ':');
+            let database = fields.next()?.trim().to_string();
+            let fork_lsn = fields.next()?.trim().parse::<u64>().ok()?;
+            let fork_hash = fields.next()?.trim().to_string();
+            if database.is_empty() || fork_hash.len() != 64 {
+                return None;
+            }
+            Some(TimelineFork {
+                database,
+                fork_lsn,
+                fork_hash,
+            })
+        })
+        .collect()
 }
 
 fn split_csv(text: &str) -> Vec<String> {
@@ -1349,7 +1651,7 @@ impl ReplicationRuntime {
         if let Some(flag) = self.listener_shutdown.lock().unwrap().take() {
             flag.store(true, Ordering::SeqCst);
             if let Some(addr) = self.listen_addr() {
-                let _ = TcpStream::connect(addr);
+                let _ = TcpStream::connect(crate::wake_addr(addr));
             }
         }
         self.state.lock().unwrap().listen_addr = None;
@@ -1452,7 +1754,10 @@ impl ReplicationRuntime {
             return;
         }
         match frame[0] {
-            msg::FENCE => self.handle_fence(&mut conn, &frame[1..], &peer),
+            msg::FENCE => self.handle_fence(&mut conn, &frame[1..], &peer, &cert_fingerprint),
+            msg::STATUS_PROBE => {
+                self.handle_status_probe(&mut conn, &frame[1..], &peer, &cert_fingerprint)
+            }
             msg::HELLO => {
                 self.serve_standby(&mut conn, &frame[1..], &peer, cert_fingerprint, shared)
             }
@@ -1462,7 +1767,102 @@ impl ReplicationRuntime {
         }
     }
 
-    fn handle_fence(&self, conn: &mut ConnStream, payload: &[u8], peer: &str) {
+    /// WP-5 pre-promotion probe: a registered standby asks this
+    /// primary for its epoch and, per database, the committed
+    /// LSN plus the hash-chain head at the standby's applied
+    /// LSN (empty when that LSN was pruned or is ahead), so the
+    /// standby can refuse a lagging/divergent promotion before
+    /// it happens. Read-only; does not register a connection.
+    #[allow(clippy::type_complexity)]
+    fn handle_status_probe(
+        &self,
+        conn: &mut ConnStream,
+        payload: &[u8],
+        peer: &str,
+        cert_fingerprint: &Option<String>,
+    ) {
+        let mut reader = Reader::new(payload);
+        let parsed = (|| -> Result<(String, String, Vec<(String, u64)>)> {
+            let id = reader.text()?;
+            let secret = reader.text()?;
+            let count = reader.u32()? as usize;
+            if count > 256 {
+                return Err(VaziError::invalid("too many databases in STATUS_PROBE"));
+            }
+            let mut databases = Vec::new();
+            for _ in 0..count {
+                databases.push((reader.text()?, reader.u64()?));
+            }
+            Ok((id, secret, databases))
+        })();
+        let (id, secret, databases) = match parsed {
+            Ok(values) => values,
+            Err(_) => {
+                let _ = send_error_frame(conn, "malformed STATUS_PROBE");
+                return;
+            }
+        };
+        let record = self.registry.lock().unwrap().get(&id).cloned();
+        let authorized = record
+            .as_ref()
+            .map(|record| {
+                credential_matches(record, &secret)
+                    && fingerprint_ok(record, cert_fingerprint)
+                    && databases
+                        .iter()
+                        .all(|(db, _)| record.databases.contains(db))
+            })
+            .unwrap_or(false);
+        if !authorized {
+            self.audit(
+                &id,
+                "status_probe",
+                "rejected",
+                &format!("peer={peer} reason=unregistered_or_bad_credential"),
+            );
+            let _ = send_error_frame(
+                conn,
+                "status probe rejected: unregistered standby or bad credential",
+            );
+            return;
+        }
+        let mut w = Writer::new(msg::STATUS_OK);
+        w.text(&self.node_id)
+            .u64(self.epoch())
+            .text(self.role().as_str())
+            .u32(databases.len() as u32);
+        for (database, applied_seq) in &databases {
+            let (committed, base_seq, hash_at_applied) = {
+                let logs = self.logs.lock().unwrap();
+                match logs.get(database) {
+                    Some(log) => (
+                        log.committed_seq,
+                        log.base_seq,
+                        if *applied_seq >= log.base_seq {
+                            log.hash_at(*applied_seq)
+                        } else {
+                            None
+                        },
+                    ),
+                    None => (0, 0, None),
+                }
+            };
+            w.text(database).u64(committed).u64(base_seq).text(
+                &hash_at_applied
+                    .map(|hash| crypto::hex(&hash))
+                    .unwrap_or_default(),
+            );
+        }
+        let _ = write_frame(conn, &w.buf);
+    }
+
+    fn handle_fence(
+        &self,
+        conn: &mut ConnStream,
+        payload: &[u8],
+        peer: &str,
+        cert_fingerprint: &Option<String>,
+    ) {
         let mut reader = Reader::new(payload);
         let parsed = (|| -> Result<(String, String, u64, String)> {
             Ok((
@@ -1485,7 +1885,9 @@ impl ReplicationRuntime {
             let registry = self.registry.lock().unwrap();
             registry
                 .get(&id)
-                .map(|record| credential_matches(record, &secret))
+                .map(|record| {
+                    credential_matches(record, &secret) && fingerprint_ok(record, cert_fingerprint)
+                })
                 .unwrap_or(false)
         };
         if !authorized {
@@ -1521,6 +1923,12 @@ impl ReplicationRuntime {
         }
         let old_epoch = state.epoch;
         state.epoch = new_epoch;
+        // WP-5 timeline: a new timeline exists at new_epoch; this
+        // node did not fork it, so the fork point stays unknown
+        // and rejoin decides by hash-chain comparison.
+        state.timeline_parent_epoch = old_epoch;
+        state.timeline_epoch = new_epoch;
+        state.timeline_forks = Vec::new();
         if state.role == Role::Primary {
             state.role = Role::Fenced;
         }
@@ -1924,17 +2332,29 @@ impl ReplicationRuntime {
     }
 
     fn send_snapshot(&self, conn: &mut ConnStream, shared: &Shared, database: &str) -> Result<u64> {
-        let write_lock = self.write_lock(database);
-        let _guard = write_lock.lock().unwrap();
-        let db = shared.db_named(Some(database))?;
-        let seq = self.committed_seq(database);
-        let hash = {
-            let logs = self.logs.lock().unwrap();
-            logs.get(database)
-                .and_then(|log| log.hash_at(seq))
-                .unwrap_or([0u8; 32])
+        // WP-5 non-blocking snapshot: the per-database write lock
+        // is held only to capture a consistent point (dump + LSN
+        // + hash-chain head). Chunk transmission happens after
+        // the lock is released, so client writes proceed during
+        // the (potentially long) send; entries committed after
+        // the snapshot LSN stream to this standby right after
+        // SNAPSHOT_END via the normal stream loop. Only the
+        // in-memory dump capture itself still blocks writes —
+        // there is no copy-on-write dump in the storage engine.
+        let (seq, hash, dump) = {
+            let write_lock = self.write_lock(database);
+            let _guard = write_lock.lock().unwrap();
+            let db = shared.db_named(Some(database))?;
+            let seq = self.committed_seq(database);
+            let hash = {
+                let logs = self.logs.lock().unwrap();
+                logs.get(database)
+                    .and_then(|log| log.hash_at(seq))
+                    .unwrap_or([0u8; 32])
+            };
+            let dump = db.logical_dump()?;
+            (seq, hash, dump)
         };
-        let dump = db.logical_dump()?;
         let mut w = Writer::new(msg::SNAPSHOT_BEGIN);
         w.text(database)
             .u64(self.epoch())
@@ -1955,7 +2375,7 @@ impl ReplicationRuntime {
             "snapshot_sent",
             "success",
             &format!(
-                "database={database} seq={seq} bytes={} epoch={}",
+                "database={database} seq={seq} snapshot_lsn={seq} bytes={} epoch={} writes_unblocked_during_send=true",
                 dump.len(),
                 self.epoch()
             ),
@@ -1981,6 +2401,9 @@ impl ReplicationRuntime {
         };
         if advanced {
             self.notify_all();
+            // WP-5: a confirmed applied LSN is what makes pruning
+            // safe; re-evaluate the horizon on every ack advance.
+            self.prune_log(&database);
             if record.mode == StandbyMode::Sync {
                 let lag = self.committed_seq(&database).saturating_sub(seq);
                 self.audit(
@@ -2072,6 +2495,21 @@ impl ReplicationRuntime {
     }
 }
 
+/// WP-5 pre-promotion probe result. `Status` databases carry
+/// (name, committed_lsn, base_lsn, hash_at_applied_or_empty).
+enum ProbeOutcome {
+    Status {
+        epoch: u64,
+        role: String,
+        databases: Vec<(String, u64, u64, String)>,
+    },
+    /// Reachable, but a pre-WP-5 binary without STATUS_PROBE.
+    OldVersion(String),
+    /// Reachable but refused the probe (auth/registration).
+    Rejected(String),
+    Unreachable(String),
+}
+
 struct Hello {
     id: String,
     secret: String,
@@ -2094,6 +2532,18 @@ fn credential_matches(record: &StandbyRecord, secret: &str) -> bool {
         // Certificate-only registration: the fingerprint check is
         // the credential (enforced by the caller).
         None => record.cert_fingerprint.is_some(),
+    }
+}
+
+/// Pinned-fingerprint check for fence/probe: a presented
+/// certificate must match the pin. No certificate presented
+/// (plaintext or TLS without a client cert) keeps the previous
+/// secret-only behavior so existing fence senders keep working;
+/// the streaming HELLO path stays stricter, as before.
+fn fingerprint_ok(record: &StandbyRecord, presented: &Option<String>) -> bool {
+    match (&record.cert_fingerprint, presented) {
+        (Some(expected), Some(actual)) => constant_time_eq(actual.as_bytes(), expected.as_bytes()),
+        _ => true,
     }
 }
 
@@ -2316,6 +2766,11 @@ impl ReplicationRuntime {
             if primary_epoch > state.epoch {
                 state.epoch = primary_epoch;
             }
+            if primary_epoch > state.timeline_epoch {
+                state.timeline_parent_epoch = state.timeline_epoch;
+                state.timeline_epoch = primary_epoch;
+                state.timeline_forks = Vec::new();
+            }
             state.follower_connected = true;
             state.last_error = None;
             for _ in 0..count {
@@ -2445,11 +2900,21 @@ impl ReplicationRuntime {
                     let mut reader = Reader::new(&frame[1..]);
                     let _ts = reader.i64()?;
                     let count = reader.u32()? as usize;
-                    let mut state = self.state.lock().unwrap();
-                    for _ in 0..count {
-                        let name = reader.text()?;
-                        let seq = reader.u64()?;
-                        state.primary_seq_known.insert(name, seq);
+                    let mut names = Vec::new();
+                    {
+                        let mut state = self.state.lock().unwrap();
+                        for _ in 0..count {
+                            let name = reader.text()?;
+                            let seq = reader.u64()?;
+                            state.primary_seq_known.insert(name.clone(), seq);
+                            names.push(name);
+                        }
+                    }
+                    // WP-5: standby-side log pruning opportunity
+                    // (its own registry is usually empty, so the
+                    // retention bound applies; batched inside).
+                    for name in &names {
+                        self.prune_log(name);
                     }
                 }
                 msg::ERROR => {
@@ -2505,7 +2970,7 @@ impl ReplicationRuntime {
     /// Apply one streamed entry and record it in the local log
     /// (so this node can serve catch-up after promotion).
     fn apply_entry(&self, shared: &Shared, database: &str, entry: &Entry) -> Result<()> {
-        let (applied, _, _) = self.read_watermark(shared, database);
+        let (applied, _, applied_hash) = self.read_watermark(shared, database);
         if entry.seq <= applied {
             return Ok(()); // duplicate after reconnect: idempotent
         }
@@ -2514,6 +2979,29 @@ impl ReplicationRuntime {
                 ErrorCode::ProtocolError,
                 format!(
                     "replication gap for database {database:?}: applied {applied}, received {}",
+                    entry.seq
+                ),
+            ));
+        }
+        // WP-5: verify the hash chain against the applied head
+        // before applying. An entry from a divergent timeline
+        // (e.g. an old primary that kept writing after promotion)
+        // fails here and is rejected, never silently merged.
+        let computed = hash_entry(&applied_hash, entry.epoch, entry.seq, &entry.commands);
+        if computed != entry.hash {
+            self.audit(
+                &self.node_id.clone(),
+                "apply",
+                "rejected",
+                &format!(
+                    "database={database} seq={} epoch={} reason=hash_chain_mismatch applied_lsn={applied}",
+                    entry.seq, entry.epoch
+                ),
+            );
+            return Err(VaziError::new(
+                ErrorCode::ProtocolError,
+                format!(
+                    "replication entry {} for database {database:?} does not chain onto applied LSN {applied} (divergent timeline); refusing to apply — explicit resync required",
                     entry.seq
                 ),
             ));
@@ -3343,7 +3831,11 @@ impl ReplicationRuntime {
             }
             _ if fingerprint.is_some() => (None, None),
             _ => {
-                let (bytes, _) = crypto::random_bytes(24);
+                // Generated standby secret: OS RNG only, fail
+                // closed (never the predictable xorshift fallback).
+                let bytes = crypto::try_random_bytes(24).ok_or_else(|| {
+                    VaziError::internal("OS RNG unavailable; refusing to generate a standby secret")
+                })?;
                 let generated = crypto::hex(&bytes);
                 (
                     Some(crypto::hex(&crypto::sha256(generated.as_bytes()))),
@@ -3380,8 +3872,9 @@ impl ReplicationRuntime {
 
     pub fn unregister_standby(&self, actor: &str, id: &str) -> Result<bool> {
         self.require_enabled()?;
-        let removed = self.registry.lock().unwrap().remove(id).is_some();
-        if removed {
+        let removed_record = self.registry.lock().unwrap().remove(id);
+        let removed = removed_record.is_some();
+        if let Some(record) = removed_record {
             self.persist_registry()?;
             self.notify_all();
             self.audit(
@@ -3390,6 +3883,13 @@ impl ReplicationRuntime {
                 "success",
                 &format!("standby={id} epoch={}", self.epoch()),
             );
+            // WP-5: unregistering is the operator action that lets
+            // pruning move past a dead standby's last ack. If it
+            // ever returns behind the new base it must explicitly
+            // snapshot-resync (rejoin resync=true).
+            for database in &record.databases {
+                self.prune_log(database);
+            }
         }
         Ok(removed)
     }
@@ -3415,16 +3915,49 @@ impl ReplicationRuntime {
     }
 
     /// Manual promotion: standby (or fenced former primary)
-    /// becomes primary at epoch+1, starts the replication
-    /// listener, and fences the old primary (best effort).
+    /// becomes primary at a new epoch/timeline, starts the
+    /// replication listener, and fences the old primary (best
+    /// effort). WP-5 safety checks run first (see module doc):
+    /// a lagging, paused or divergent standby is refused.
     pub fn promote(self: &Arc<Self>, actor: &str, port: Option<u16>) -> Result<Json> {
+        self.promote_inner(actor, port, false)
+    }
+
+    /// Promotion with the lag/paused refusal overridden, for
+    /// disaster recovery where the operator explicitly accepts
+    /// losing entries this standby never applied. Divergence
+    /// (hash-chain mismatch / ahead of a reachable old primary)
+    /// is still refused. Exposed on the HTTP admin promote route
+    /// as `{"force": true}` (admin-only, audited).
+    pub fn promote_with_force(
+        self: &Arc<Self>,
+        actor: &str,
+        port: Option<u16>,
+        force: bool,
+    ) -> Result<Json> {
+        self.promote_inner(actor, port, force)
+    }
+
+    fn promote_inner(
+        self: &Arc<Self>,
+        actor: &str,
+        port: Option<u16>,
+        force: bool,
+    ) -> Result<Json> {
         self.require_enabled()?;
         let shared = self.shared().ok_or_else(|| {
             VaziError::internal("replication runtime is not attached to a server")
         })?;
-        let (old_role, old_primary_addr, old_epoch) = {
+        let (old_role, old_primary_addr, old_epoch, paused, primary_seq_known, follow_databases) = {
             let state = self.state.lock().unwrap();
-            (state.role, state.follow_addr.clone(), state.epoch)
+            (
+                state.role,
+                state.follow_addr.clone(),
+                state.epoch,
+                state.paused,
+                state.primary_seq_known.clone(),
+                state.follow_databases.clone(),
+            )
         };
         if old_role == Role::Primary {
             return Err(VaziError::invalid("this node is already the primary"));
@@ -3434,13 +3967,210 @@ impl ReplicationRuntime {
                 "a standalone node cannot promote; configure it as a standby first",
             ));
         }
-        let new_epoch = old_epoch + 1;
+        let reject = |runtime: &Self, reason: &str, message: String| -> VaziError {
+            runtime.audit(
+                actor,
+                "promote",
+                "rejected",
+                &format!(
+                    "node={} reason={reason} epoch={old_epoch} forced={force}",
+                    runtime.node_id
+                ),
+            );
+            VaziError::invalid(message)
+        };
+        // Applied LSN/hash per database + local divergence check:
+        // the watermark head must match this node's own log.
+        let databases = if follow_databases.is_empty() {
+            self.known_databases(&shared)
+        } else {
+            follow_databases
+        };
+        let mut applied_info: Vec<(String, u64, String)> = Vec::new();
+        for database in &databases {
+            let (applied, _epoch, applied_hash) = self.read_watermark(&shared, database);
+            if applied > 0 {
+                let log_hash = {
+                    let logs = self.logs.lock().unwrap();
+                    logs.get(database).and_then(|log| log.hash_at(applied))
+                };
+                if let Some(log_hash) = log_hash {
+                    if log_hash != applied_hash {
+                        return Err(reject(
+                            self,
+                            "local_divergence",
+                            format!(
+                                "promotion refused: database {database:?} watermark at LSN {applied} does not match this node's replication log hash (divergent/corrupt local history); resync before promoting"
+                            ),
+                        ));
+                    }
+                }
+            }
+            applied_info.push((database.clone(), applied, crypto::hex(&applied_hash)));
+        }
+        // Pre-promotion check against the old primary.
+        let mut probe_kind = "not_attempted".to_string();
+        let mut old_primary_reachable = false;
+        let mut probe_epoch = 0u64;
+        let mut check_warning: Option<String> = None;
+        let mut check_lags: Vec<Json> = Vec::new();
+        if let Some(addr) = &old_primary_addr {
+            match self.probe_primary(addr, &applied_info) {
+                ProbeOutcome::Status {
+                    epoch: remote_epoch,
+                    role: remote_role,
+                    databases: remote,
+                } => {
+                    probe_kind = "status_ok".into();
+                    old_primary_reachable = true;
+                    probe_epoch = remote_epoch;
+                    if remote_role != "primary" {
+                        check_warning = Some(format!(
+                            "old primary at {addr} reports role={remote_role} epoch={remote_epoch}; verify no other primary is serving writes before relying on this promotion"
+                        ));
+                    }
+                    for (database, applied, applied_hash) in &applied_info {
+                        let Some((_, committed, _base, hash_at_applied)) =
+                            remote.iter().find(|(name, _, _, _)| name == database)
+                        else {
+                            continue;
+                        };
+                        check_lags.push(Json::obj(vec![
+                            ("name", Json::str(database.clone())),
+                            ("applied_lsn", Json::u64(*applied)),
+                            ("primary_lsn", Json::u64(*committed)),
+                            ("lag_lsn", Json::u64(committed.saturating_sub(*applied))),
+                        ]));
+                        if !hash_at_applied.is_empty()
+                            && !constant_time_eq(
+                                hash_at_applied.as_bytes(),
+                                applied_hash.as_bytes(),
+                            )
+                        {
+                            return Err(reject(
+                                self,
+                                "divergent_hash",
+                                format!(
+                                    "promotion refused: database {database:?} history diverges from the old primary at LSN {applied} (hash mismatch); this standby is on a different timeline — explicit resync required, promotion would split-brain"
+                                ),
+                            ));
+                        }
+                        if applied > committed {
+                            return Err(reject(
+                                self,
+                                "divergent_ahead",
+                                format!(
+                                    "promotion refused: database {database:?} applied LSN {applied} is ahead of the reachable old primary's committed LSN {committed} (divergent history); fence/demote the old primary and resync explicitly instead of promoting over it"
+                                ),
+                            ));
+                        }
+                        if applied < committed && !force {
+                            return Err(reject(
+                                self,
+                                "lagging",
+                                format!(
+                                    "promotion refused: standby is behind the old primary for database {database:?}: applied LSN {applied}, primary committed LSN {committed}, lag {} entries; let it catch up first (or force promotion accepting the loss of those entries)",
+                                    committed - applied
+                                ),
+                            ));
+                        }
+                    }
+                }
+                ProbeOutcome::Rejected(message) => {
+                    if !force {
+                        return Err(reject(
+                            self,
+                            "probe_rejected",
+                            format!(
+                                "promotion refused: the old primary at {addr} rejected the pre-promotion status probe ({message}); fencing it would likely fail too, so promoting now risks split-brain — fix the registration/credential first (or force)"
+                            ),
+                        ));
+                    }
+                    probe_kind = "probe_rejected_forced".into();
+                    old_primary_reachable = true;
+                    check_warning = Some(format!(
+                        "old primary at {addr} rejected the status probe ({message}) and promotion was forced; it may still accept writes until fenced/demoted"
+                    ));
+                }
+                ProbeOutcome::OldVersion(message) => {
+                    probe_kind = "old_version_fallback".into();
+                    old_primary_reachable = true;
+                    check_warning = Some(format!(
+                        "old primary at {addr} does not support the pre-promotion status probe ({message}); promotion checked only against the last known primary LSN, which may be stale"
+                    ));
+                    for (database, applied, _) in &applied_info {
+                        let known = primary_seq_known.get(database).copied().unwrap_or(0);
+                        check_lags.push(Json::obj(vec![
+                            ("name", Json::str(database.clone())),
+                            ("applied_lsn", Json::u64(*applied)),
+                            ("primary_lsn", Json::u64(known)),
+                            ("lag_lsn", Json::u64(known.saturating_sub(*applied))),
+                        ]));
+                        if applied < &known && !force {
+                            return Err(reject(
+                                self,
+                                "lagging_known",
+                                format!(
+                                    "promotion refused: standby is behind the last known primary LSN for database {database:?}: applied {applied}, known primary {known}; let it catch up first (or force)"
+                                ),
+                            ));
+                        }
+                    }
+                }
+                ProbeOutcome::Unreachable(message) => {
+                    probe_kind = "unreachable".into();
+                    check_warning = Some(format!(
+                        "old primary at {addr} is unreachable ({message}); if it is still alive it may keep accepting writes until fenced or demoted — split-brain risk of manual promotion. Automatic failover safety is consensus mode"
+                    ));
+                    for (database, applied, _) in &applied_info {
+                        let known = primary_seq_known.get(database).copied().unwrap_or(0);
+                        check_lags.push(Json::obj(vec![
+                            ("name", Json::str(database.clone())),
+                            ("applied_lsn", Json::u64(*applied)),
+                            ("primary_lsn", Json::u64(known)),
+                            ("lag_lsn", Json::u64(known.saturating_sub(*applied))),
+                        ]));
+                        if applied < &known && !force {
+                            return Err(reject(
+                                self,
+                                "lagging_known",
+                                format!(
+                                    "promotion refused: standby is behind the last known primary LSN for database {database:?}: applied {applied}, known primary {known}, and the old primary is unreachable; force promotion only if losing those entries is acceptable"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        // Paused check after the probe, so a paused-and-lagging
+        // standby is refused for the concrete lag reason above.
+        if paused && !force {
+            return Err(reject(
+                self,
+                "paused",
+                "promotion refused: apply is paused on this standby, so it may be behind the primary; resume it, let it catch up, then promote (or force promotion accepting possible data loss)".into(),
+            ));
+        }
+        let new_epoch = old_epoch.max(probe_epoch) + 1;
+        let forks: Vec<TimelineFork> = applied_info
+            .iter()
+            .map(|(database, applied, hash)| TimelineFork {
+                database: database.clone(),
+                fork_lsn: *applied,
+                fork_hash: hash.clone(),
+            })
+            .collect();
         {
             let mut state = self.state.lock().unwrap();
             state.role = Role::Primary;
             state.epoch = new_epoch;
             state.paused = false;
             state.follower_connected = false;
+            // WP-5: open the new timeline and record the fork.
+            state.timeline_parent_epoch = old_epoch.max(probe_epoch);
+            state.timeline_epoch = new_epoch;
+            state.timeline_forks = forks.clone();
         }
         // Stop following: closing the socket wakes the apply loop.
         if let Some(socket) = self.follower_socket.lock().unwrap().take() {
@@ -3458,9 +4188,15 @@ impl ReplicationRuntime {
             "promote",
             "success",
             &format!(
-                "node={} old_role={} old_epoch={old_epoch} new_epoch={new_epoch} listen={}",
+                "node={} old_role={} old_epoch={old_epoch} new_epoch={new_epoch} timeline={new_epoch} parent_timeline={} fork={} probe={probe_kind} old_primary_reachable={old_primary_reachable} forced={force} listen={}",
                 self.node_id,
                 old_role.as_str(),
+                old_epoch.max(probe_epoch),
+                forks
+                    .iter()
+                    .map(|f| format!("{}@{}", f.database, f.fork_lsn))
+                    .collect::<Vec<_>>()
+                    .join(","),
                 listen_addr
                     .map(|a| a.to_string())
                     .unwrap_or_else(|| "off".into())
@@ -3506,20 +4242,45 @@ impl ReplicationRuntime {
         let mut status = self.status_json(&shared);
         if let Json::Object(fields) = &mut status {
             fields.push(("fence_old_primary".into(), Json::str(fence_result)));
+            fields.push((
+                "promotion_check".into(),
+                Json::obj(vec![
+                    ("probe", Json::str(probe_kind)),
+                    ("old_primary_reachable", Json::Bool(old_primary_reachable)),
+                    ("forced", Json::Bool(force)),
+                    (
+                        "warning",
+                        check_warning.map(Json::str).unwrap_or(Json::Null),
+                    ),
+                    ("per_database", Json::Array(check_lags)),
+                ]),
+            ));
         }
         Ok(status)
     }
 
-    fn send_fence(&self, addr: &str, new_epoch: u64) -> Result<()> {
-        let socket = TcpStream::connect(addr).map_err(|e| {
-            VaziError::new(
-                ErrorCode::Io,
-                format!("cannot reach old primary {addr}: {e}"),
-            )
-        })?;
+    /// Connect to a replication peer (old primary) with bounded
+    /// timeouts, TLS-wrapped when configured. Shared by the
+    /// pre-promotion probe and the fence sender.
+    fn connect_to_primary(&self, addr: &str) -> Result<ClientStream> {
+        use std::net::ToSocketAddrs;
+        let socket_addr = addr
+            .to_socket_addrs()
+            .map_err(|e| VaziError::new(ErrorCode::Io, format!("cannot resolve {addr}: {e}")))?
+            .next()
+            .ok_or_else(|| {
+                VaziError::new(ErrorCode::Io, format!("cannot resolve {addr}: no address"))
+            })?;
+        let socket =
+            TcpStream::connect_timeout(&socket_addr, Duration::from_secs(2)).map_err(|e| {
+                VaziError::new(
+                    ErrorCode::Io,
+                    format!("cannot reach old primary {addr}: {e}"),
+                )
+            })?;
         let _ = socket.set_read_timeout(Some(Duration::from_secs(3)));
         let _ = socket.set_write_timeout(Some(Duration::from_secs(3)));
-        let mut stream = match &self.tls_client {
+        match &self.tls_client {
             Some(client_config) => {
                 let server_name =
                     rustls::pki_types::ServerName::try_from(self.tls_server_name.clone())
@@ -3533,10 +4294,79 @@ impl ReplicationRuntime {
                         format!("TLS handshake with old primary failed: {e}"),
                     )
                 })?;
-                ClientStream::Tls(Box::new(tls))
+                Ok(ClientStream::Tls(Box::new(tls)))
             }
-            None => ClientStream::Plain(socket),
+            None => Ok(ClientStream::Plain(socket)),
+        }
+    }
+
+    fn probe_primary(&self, addr: &str, applied_info: &[(String, u64, String)]) -> ProbeOutcome {
+        let mut stream = match self.connect_to_primary(addr) {
+            Ok(stream) => stream,
+            Err(e) => return ProbeOutcome::Unreachable(e.message),
         };
+        let mut w = Writer::new(msg::STATUS_PROBE);
+        w.text(&self.node_id)
+            .text(self.own_secret.as_deref().unwrap_or(""))
+            .u32(applied_info.len() as u32);
+        for (database, applied, _) in applied_info {
+            w.text(database).u64(*applied);
+        }
+        if let Err(e) = write_frame(&mut stream, &w.buf) {
+            return ProbeOutcome::Unreachable(format!("status probe write failed: {e}"));
+        }
+        let frame = match read_frame(&mut stream) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => {
+                return ProbeOutcome::Unreachable("old primary closed during status probe".into())
+            }
+            Err(e) => return ProbeOutcome::Unreachable(format!("status probe read failed: {e}")),
+        };
+        match frame.first() {
+            Some(&msg::STATUS_OK) => {
+                let mut reader = Reader::new(&frame[1..]);
+                let parsed = (|| -> Result<ProbeOutcome> {
+                    let _primary_id = reader.text()?;
+                    let epoch = reader.u64()?;
+                    let role = reader.text()?;
+                    let count = reader.u32()? as usize;
+                    if count > 256 {
+                        return Err(VaziError::invalid("too many databases in STATUS_OK"));
+                    }
+                    let mut databases = Vec::new();
+                    for _ in 0..count {
+                        databases.push((
+                            reader.text()?,
+                            reader.u64()?,
+                            reader.u64()?,
+                            reader.text()?,
+                        ));
+                    }
+                    Ok(ProbeOutcome::Status {
+                        epoch,
+                        role,
+                        databases,
+                    })
+                })();
+                parsed.unwrap_or_else(|e| {
+                    ProbeOutcome::Rejected(format!("malformed STATUS_OK: {}", e.message))
+                })
+            }
+            Some(&msg::ERROR) => {
+                let mut reader = Reader::new(&frame[1..]);
+                let message = reader.text().unwrap_or_else(|_| "rejected".into());
+                if message.contains("expected HELLO or FENCE") {
+                    ProbeOutcome::OldVersion(message)
+                } else {
+                    ProbeOutcome::Rejected(message)
+                }
+            }
+            _ => ProbeOutcome::Rejected("unexpected status probe reply".into()),
+        }
+    }
+
+    fn send_fence(&self, addr: &str, new_epoch: u64) -> Result<()> {
+        let mut stream = self.connect_to_primary(addr)?;
         let mut w = Writer::new(msg::FENCE);
         w.text(&self.node_id)
             .text(self.own_secret.as_deref().unwrap_or(""))
@@ -3581,6 +4411,20 @@ impl ReplicationRuntime {
             return Err(VaziError::invalid(
                 "primary address (host:port) is required",
             ));
+        }
+        // Same secure default as startup: no plaintext standby
+        // connection to a non-loopback primary without TLS.
+        let primary_host = primary_addr
+            .rsplit_once(':')
+            .map(|(host, _)| host)
+            .unwrap_or(primary_addr);
+        if !crate::ServerConfig::host_is_loopback(primary_host)
+            && self.tls_client.is_none()
+            && !self.allow_insecure_plaintext_remote
+        {
+            return Err(VaziError::invalid(format!(
+                "refusing plaintext replication to non-loopback primary {primary_addr:?}: configure replication_tls_ca (and replication_tls_cert/replication_tls_key for mTLS), or explicitly set allow_insecure_plaintext_remote = true on a trusted private network"
+            )));
         }
         let old_role = self.role();
         {
@@ -3645,6 +4489,9 @@ impl ReplicationRuntime {
             follower_connected,
             last_error,
             primary_seq_known,
+            timeline_epoch,
+            timeline_parent_epoch,
+            timeline_forks,
         ) = {
             let state = self.state.lock().unwrap();
             (
@@ -3657,6 +4504,9 @@ impl ReplicationRuntime {
                 state.follower_connected,
                 state.last_error.clone(),
                 state.primary_seq_known.clone(),
+                state.timeline_epoch,
+                state.timeline_parent_epoch,
+                state.timeline_forks.clone(),
             )
         };
         let databases: Vec<Json> = self
@@ -3664,11 +4514,11 @@ impl ReplicationRuntime {
             .iter()
             .map(|database| {
                 let (applied, _epoch, _hash) = self.read_watermark(shared, database);
-                let (committed, base_seq) = {
+                let (committed, base_seq, retained_entries) = {
                     let logs = self.logs.lock().unwrap();
                     logs.get(database)
-                        .map(|log| (log.committed_seq, log.base_seq))
-                        .unwrap_or((0, 0))
+                        .map(|log| (log.committed_seq, log.base_seq, log.entries.len() as u64))
+                        .unwrap_or((0, 0, 0))
                 };
                 let primary_seq = if role == Role::Primary {
                     committed
@@ -3678,15 +4528,22 @@ impl ReplicationRuntime {
                         .copied()
                         .unwrap_or(committed)
                 };
+                // WP-5: `seq` is the LSN; `*_lsn` fields are
+                // additive aliases, existing fields unchanged.
                 Json::obj(vec![
                     ("name", Json::str(database.clone())),
                     ("applied_seq", Json::u64(applied)),
+                    ("applied_lsn", Json::u64(applied)),
                     ("primary_seq", Json::u64(primary_seq)),
+                    ("primary_lsn", Json::u64(primary_seq)),
                     (
                         "lag_entries",
                         Json::u64(primary_seq.saturating_sub(applied)),
                     ),
+                    ("lag_lsn", Json::u64(primary_seq.saturating_sub(applied))),
                     ("base_seq", Json::u64(base_seq)),
+                    ("base_lsn", Json::u64(base_seq)),
+                    ("log_entries_retained", Json::u64(retained_entries)),
                 ])
             })
             .collect();
@@ -3707,8 +4564,11 @@ impl ReplicationRuntime {
                         Json::obj(vec![
                             ("name", Json::str(database.clone())),
                             ("acked_seq", Json::u64(acked)),
+                            ("acked_lsn", Json::u64(acked)),
                             ("primary_seq", Json::u64(primary_seq)),
+                            ("primary_lsn", Json::u64(primary_seq)),
                             ("lag_entries", Json::u64(primary_seq.saturating_sub(acked))),
+                            ("lag_lsn", Json::u64(primary_seq.saturating_sub(acked))),
                             ("lag_ms", Json::i64(self.lag_ms(database, acked))),
                         ])
                     })
@@ -3789,6 +4649,35 @@ impl ReplicationRuntime {
             (
                 "last_error",
                 last_error.map(Json::str).unwrap_or(Json::Null),
+            ),
+            (
+                "timeline",
+                Json::obj(vec![
+                    ("epoch", Json::u64(timeline_epoch)),
+                    ("parent_epoch", Json::u64(timeline_parent_epoch)),
+                    (
+                        "forks",
+                        Json::Array(
+                            timeline_forks
+                                .iter()
+                                .map(|fork| {
+                                    Json::obj(vec![
+                                        ("database", Json::str(fork.database.clone())),
+                                        ("fork_lsn", Json::u64(fork.fork_lsn)),
+                                        ("fork_hash", Json::str(fork.fork_hash.clone())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ]),
+            ),
+            (
+                "log_pruning",
+                Json::obj(vec![
+                    ("retention_entries", Json::u64(self.log_retention_entries)),
+                    ("margin_entries", Json::u64(self.log_prune_margin_entries)),
+                ]),
             ),
             ("databases", Json::Array(databases)),
             ("standbys", Json::Array(standbys)),

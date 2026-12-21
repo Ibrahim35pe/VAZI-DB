@@ -132,3 +132,89 @@ fn column_grants_enforced_and_persisted() {
     assert!(alice.execute("SELECT salary FROM employees", &[]).is_ok());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn truncate_admin_only_and_call_body_grant_checked_and_change_feed_filtered() {
+    let (dir, db) = temp_db("truncate-call-changes");
+    let mut admin = db.session();
+    admin.set_identity("admin", true);
+    admin
+        .execute(
+            "CREATE TABLE items (id BIGINT PRIMARY KEY, label TEXT, secret TEXT)",
+            &[],
+        )
+        .unwrap();
+    admin
+        .execute("CREATE TABLE other (id BIGINT PRIMARY KEY, note TEXT)", &[])
+        .unwrap();
+    admin
+        .execute("INSERT INTO items VALUES (1, 'a', 's1')", &[])
+        .unwrap();
+    admin
+        .execute("INSERT INTO other VALUES (1, 'n1')", &[])
+        .unwrap();
+    admin
+        .execute(
+            "CREATE PROCEDURE add_item() BEGIN INSERT INTO items VALUES (2, 'b', 's2'); END",
+            &[],
+        )
+        .unwrap();
+
+    // Unrestricted non-admin (role baseline): TRUNCATE still denied
+    // (admin-only, like DDL); CALL reaches the body, whose INSERT is
+    // baseline-allowed. The server role layer is what keeps a
+    // *readonly* user from CALL (readwrite required there).
+    let mut bob = db.session();
+    bob.set_identity("bob", false);
+    assert_eq!(
+        bob.execute("TRUNCATE items", &[]).unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+    bob.execute("CALL add_item()", &[]).unwrap();
+
+    // Restricted alice: SELECT(id,label) on items only.
+    admin
+        .execute("GRANT SELECT (id, label) ON items TO alice", &[])
+        .unwrap();
+    let mut alice = db.session();
+    alice.set_identity("alice", false);
+    assert_eq!(
+        alice.execute("TRUNCATE items", &[]).unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+    // CALL cannot smuggle a write past her grants: the body's
+    // INSERT is grant-checked and denied.
+    assert_eq!(
+        alice.execute("CALL add_item()", &[]).unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+
+    // Change feed filtering: alice's column grant does not cover
+    // `secret`, and she has nothing on `other`, so no events; bob
+    // (unrestricted) and admin see all; a table-level SELECT grant
+    // on items then exposes exactly the items events.
+    let events = db.changes_since(0, None, 100);
+    assert!(events.len() >= 3, "{events:?}");
+    assert_eq!(
+        db.filter_changes_for("alice", false, events.clone()).len(),
+        0
+    );
+    assert_eq!(
+        db.filter_changes_for("bob", false, events.clone()).len(),
+        events.len()
+    );
+    assert_eq!(
+        db.filter_changes_for("admin", true, events.clone()).len(),
+        events.len()
+    );
+    admin
+        .execute("GRANT SELECT ON items TO alice", &[])
+        .unwrap();
+    let visible = db.filter_changes_for("alice", false, events);
+    assert!(!visible.is_empty());
+    assert!(visible.iter().all(|e| e.table == "items"), "{visible:?}");
+
+    // Admin TRUNCATE still works.
+    admin.execute("TRUNCATE other", &[]).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

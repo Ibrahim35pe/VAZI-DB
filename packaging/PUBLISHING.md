@@ -1,7 +1,7 @@
-# Publishing status: NOT PUBLISHED — release checklist
+# Publishing status: crates.io PUBLISHED (17/17 v0.1.0, 2026-12-21) — other registries pending
 
-**Nothing in this repository has been published to any registry.**
-Every package below is configuration-ready only. Publishing is
+**All 17 Rust crates v0.1.0 are published on crates.io (2026-12-21).**
+Every other package below is configuration-ready only. Publishing is
 Ibrahim's deliberate, account-by-account step; this file is the
 exact checklist. CI/release automation is described in
 `docs/CI.md`; registry jobs in `.github/workflows/release.yml` are
@@ -21,7 +21,7 @@ Before ANY publish:
 
 | channel | package name (planned) | status |
 |---|---|---|
-| crates.io | vazi-core/types/crypto/wal/storage/catalog/transform/schema/txn/sql/protocol/server/cli, vazi-rs | NOT PUBLISHED |
+| crates.io | all 17 vazi-* crates incl. vazi-server, vazi-rs, vazi-cli | **PUBLISHED v0.1.0 (2026-12-21)** |
 | npm | @vazi/database (sdk/typescript) | NOT PUBLISHED |
 | PyPI | vazi-python (sdk/python) | NOT PUBLISHED |
 | Go modules | github.com/Ibrahim35pe/vazi/sdk/go | NOT PUBLISHED (UNTESTED-NO-TOOLCHAIN until CI) |

@@ -10,6 +10,12 @@ categories.workspace = true
 publish = true
 description = "Vazi DB Phase 8: VZP/1 network server (TCP, auth, roles, pinned sessions)"
 
+[features]
+default = []
+# See vazi-core: enables the VAZI_FAULT_POINT crash-test hook (only for
+# explicit fault-test builds; never in production/release builds).
+fault-injection = ["vazi-core/fault-injection", "vazi-wal/fault-injection", "vazi-storage/fault-injection", "vazi-sql/fault-injection"]
+
 [dependencies]
 vazi-core = { path = "../vazi-core", version = "0.1.0" }
 vazi-types = { path = "../vazi-types", version = "0.1.0" }
@@ -19,7 +25,7 @@ vazi-evolution = { path = "../vazi-evolution", version = "0.1.0" }
 vazi-crypto = { path = "../vazi-crypto", version = "0.1.0" }
 vazi-storage = { path = "../vazi-storage", version = "0.1.0" }
 vazi-wal = { path = "../vazi-wal", version = "0.1.0" }
-vazi-consensus = { path = "../vazi-consensus", version = "0.1.0" }
+vazi-consensus = { path = "../vazi-consensus", version = "0.1.0", features = ["tls"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rcgen = "0.13.2"
 rustls-pki-types = "1.16"

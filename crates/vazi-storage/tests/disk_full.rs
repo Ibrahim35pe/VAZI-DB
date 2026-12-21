@@ -110,12 +110,29 @@ fn zero_meta_fresh_creation_tear_recovers_but_zero_meta_over_data_refuses() {
     db.insert(record(7)).unwrap();
     db.checkpoint().unwrap();
     assert_eq!(db.record_count(), 1);
+    let alt = db.meta_status().alt_page.expect("alternate meta copy") as usize;
     drop(db);
 
-    // Zeroing the meta over real data is corruption: refuse.
+    // Zeroing only the primary meta over real data recovers from
+    // the alternate copy (dual meta) and heals the primary.
     let path = dir.join("data.vazi");
     let mut bytes = std::fs::read(&path).unwrap();
     for b in &mut bytes[..8192] {
+        *b = 0;
+    }
+    std::fs::write(&path, &bytes).unwrap();
+    let db = Database::open(&dir).unwrap();
+    assert!(db.meta_status().recovered_from_alt);
+    assert_eq!(db.record_count(), 1);
+    drop(db);
+
+    // Zeroing BOTH meta copies over real data is corruption:
+    // refuse, untouched.
+    let mut bytes = std::fs::read(&path).unwrap();
+    for b in &mut bytes[..8192] {
+        *b = 0;
+    }
+    for b in &mut bytes[alt * 8192..(alt + 1) * 8192] {
         *b = 0;
     }
     std::fs::write(&path, &bytes).unwrap();
@@ -135,8 +152,12 @@ fn corrupt_complete_page_plus_torn_tail_refuses_open_untouched() {
     }
     let path = dir.join("data.vazi");
     let mut bytes = std::fs::read(&path).unwrap();
-    // Corrupt a committed heap page (page 1), then add a torn tail.
-    bytes[8192 + 1000] ^= 0xFF;
+    // Corrupt a committed heap page (page 1 is the alternate meta
+    // copy now), then add a torn tail.
+    let heap_page = (1..bytes.len() / 8192)
+        .find(|&pg| bytes[pg * 8192 + 12] == 1)
+        .expect("a heap page exists");
+    bytes[heap_page * 8192 + 1000] ^= 0xFF;
     bytes.extend_from_slice(&[0xCD; 1234]);
     std::fs::write(&path, &bytes).unwrap();
 

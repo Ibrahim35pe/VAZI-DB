@@ -37,13 +37,18 @@ use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
+use vazi_consensus::identity::IdentityConfig;
 use vazi_consensus::sql::{
     decode_batch_results, decode_result, encode_command, parse_apply_error, validate_write,
     ReopenConfig, SqlApplier,
 };
-use vazi_consensus::transport::serve_tcp_until;
+use vazi_consensus::tls_transport::{
+    serve_tls_until, TlsIdentity, TlsPooledTransport, TlsTransportConfig,
+};
+use vazi_consensus::transport::{serve_pooled_until, split_host_port};
 use vazi_consensus::{
-    Applier, ClusterConfig, LogIndex, Node, NodeStatus, ProposeError, TcpTransport,
+    Applier, ClusterConfig, LogIndex, Node, NodeStatus, PoolConfig, PooledTcpTransport,
+    ProposeError, ServeConfig, Transport,
 };
 use vazi_core::{ErrorCode, Result, VaziError};
 use vazi_protocol::Role;
@@ -72,7 +77,7 @@ impl ConsensusRuntime {
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
         // Wake the accept loop so it can observe the flag.
-        let _ = std::net::TcpStream::connect(self.listen_addr);
+        let _ = std::net::TcpStream::connect(crate::wake_addr(self.listen_addr));
         if let Some(join) = self.serve_join.lock().unwrap().take() {
             let _ = join.join();
         }
@@ -121,13 +126,33 @@ impl Applier for ServerApplier {
         );
         Ok(())
     }
+    fn restore_from_snapshot_file(
+        &mut self,
+        path: &std::path::Path,
+        index: LogIndex,
+    ) -> std::result::Result<(), String> {
+        self.inner.restore_from_snapshot_file(path, index)?;
+        *self.db_handle.write().unwrap() = self.inner.db();
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        log(
+            "warn",
+            "consensus_snapshot_restored",
+            &format!(
+                "index={index} db_generation={generation} streamed=true msg=\"database handle swapped; sessions re-open on next query\""
+            ),
+        );
+        Ok(())
+    }
     fn applied_index(&mut self) -> Option<LogIndex> {
         self.inner.applied_index()
     }
 }
 
-/// Parse `1=127.0.0.1:7701,2=127.0.0.1:7702,...` peer lists.
-pub(crate) fn parse_consensus_peers(text: &str) -> Result<HashMap<u64, SocketAddr>> {
+/// Parse `1=127.0.0.1:7701,2=node2.example:7702,...` peer lists.
+/// Hostnames are accepted (Phase 3 WP-2/WP-9): the pooled
+/// transport resolves DNS at connect time and re-resolves on
+/// every new connection, so a peer that moves keeps working.
+pub(crate) fn parse_consensus_peers(text: &str) -> Result<HashMap<u64, String>> {
     let mut peers = HashMap::new();
     for part in text.split(',') {
         let part = part.trim();
@@ -148,9 +173,10 @@ pub(crate) fn parse_consensus_peers(text: &str) -> Result<HashMap<u64, SocketAdd
                 "consensus peer id 0 is reserved for clients",
             ));
         }
-        let addr: SocketAddr = addr.trim().parse().map_err(|_| {
+        let addr = addr.trim().to_string();
+        split_host_port(&addr).map_err(|e| {
             VaziError::invalid(format!(
-                "consensus peer address {addr:?} is not a socket address (host:port with an IP literal)"
+                "consensus peer address {addr:?} is not host:port: {e}"
             ))
         })?;
         if peers.insert(id, addr).is_some() {
@@ -220,6 +246,42 @@ pub(crate) fn start_consensus(
     let peers = parse_consensus_peers(config.consensus_peers.as_deref().ok_or_else(|| {
         VaziError::invalid("consensus mode needs consensus_peers (config/env/--consensus-peers)")
     })?)?;
+    // Consensus mTLS identity (WP-9): all three settings or none.
+    let tls_parts = [
+        config.consensus_tls_cert.is_some(),
+        config.consensus_tls_key.is_some(),
+        config.consensus_identity_file.is_some(),
+    ];
+    if tls_parts.iter().any(|set| *set) && !tls_parts.iter().all(|set| *set) {
+        return Err(VaziError::invalid(
+            "consensus mTLS identity needs all of consensus_tls_cert, consensus_tls_key and consensus_identity_file (or none of them)",
+        ));
+    }
+    let tls_configured = tls_parts.iter().all(|set| *set);
+    // Secure default: without the shared secret (and without mTLS
+    // identity) the consensus wire is plaintext and
+    // unauthenticated (anyone reaching the port can propose
+    // writes). That is loopback-only; a non-loopback listen
+    // address or peer requires the secret (AEAD-sealed wire) or
+    // mTLS identity, unless the operator explicitly opted into
+    // insecure remote plaintext. A hostname peer is never trusted
+    // to resolve to loopback.
+    let consensus_secret = load_consensus_secret(config)?;
+    let remote_consensus = !listen.ip().is_loopback()
+        || peers.values().any(|addr| {
+            split_host_port(addr)
+                .map(|(host, _)| !ServerConfig::host_is_loopback(&host))
+                .unwrap_or(true)
+        });
+    if remote_consensus
+        && consensus_secret.is_none()
+        && !tls_configured
+        && !config.allow_insecure_plaintext_remote
+    {
+        return Err(VaziError::invalid(
+            "refusing to start: consensus listen/peer address is not loopback and neither a consensus secret nor consensus mTLS identity is configured, so the consensus wire would be plaintext and unauthenticated. Set VAZI_CONSENSUS_SECRET or consensus_secret_file (same secret on every node), configure consensus_tls_cert/consensus_tls_key/consensus_identity_file, keep consensus on loopback, or explicitly set allow_insecure_plaintext_remote = true on a trusted private network",
+        ));
+    }
     // Bind first so a port clash fails startup before any client
     // listener accepts writes that cannot replicate.
     let listener = TcpListener::bind(listen).map_err(|e| {
@@ -230,7 +292,15 @@ pub(crate) fn start_consensus(
     })?;
     let listen_addr = listener.local_addr()?;
     if let Some(own) = peers.get(&id) {
-        if own.port() != 0 && *own != listen_addr {
+        let (own_host, own_port) = split_host_port(own).unwrap_or_default();
+        // An IP-literal own address must match the bind exactly
+        // (as before); a hostname own address can only be checked
+        // by port here — peers resolve it themselves.
+        let mismatch = own_port != 0
+            && (own_port != listen_addr.port()
+                || (own_host.parse::<std::net::IpAddr>().is_ok()
+                    && own.parse::<SocketAddr>().ok() != Some(listen_addr)));
+        if mismatch {
             return Err(VaziError::invalid(format!(
                 "consensus_peers lists this node as {id}={own}, but consensus_listen is {listen_addr}"
             )));
@@ -238,16 +308,53 @@ pub(crate) fn start_consensus(
     }
     let timeout = Duration::from_secs(config.consensus_timeout_secs);
     let mut transport_peers = peers.clone();
-    transport_peers.insert(id, listen_addr);
-    let transport = TcpTransport::new(transport_peers)
-        .with_timeouts(Duration::from_millis(500), timeout + Duration::from_secs(5));
+    transport_peers.insert(id, listen_addr.to_string());
+    // Pooled persistent transport (WP-2/WP-9): DNS hostnames,
+    // connection reuse, bounded connections, reconnect backoff.
+    // With mTLS identity configured the same pool runs over
+    // rustls with fingerprint pinning, and the node enforces the
+    // identity registry on every envelope.
+    let pool_config = PoolConfig {
+        connect_timeout: Duration::from_millis(500),
+        io_timeout: timeout + Duration::from_secs(5),
+        ..PoolConfig::default()
+    };
+    let (transport, identity_config, tls_server_config): (
+        Arc<dyn Transport>,
+        Option<IdentityConfig>,
+        Option<Arc<rustls::ServerConfig>>,
+    ) = if tls_configured {
+        let identity = TlsIdentity::load(
+            config.consensus_tls_cert.as_deref().unwrap(),
+            config.consensus_tls_key.as_deref().unwrap(),
+        )
+        .map_err(|e| VaziError::invalid(format!("consensus TLS identity: {e}")))?;
+        let identity_config =
+            IdentityConfig::from_registry_file(config.consensus_identity_file.clone().unwrap())
+                .map_err(|e| VaziError::invalid(format!("consensus identity registry: {e}")))?
+                .with_own_fingerprint(identity.fingerprint());
+        let mut tls_config =
+            TlsTransportConfig::new(identity).with_registry(identity_config.shared_registry());
+        tls_config.pool = pool_config;
+        let server_config = tls_config
+            .server_config()
+            .map_err(|e| VaziError::invalid(format!("consensus TLS server config: {e}")))?;
+        let transport = TlsPooledTransport::new(transport_peers, tls_config)
+            .map_err(|e| VaziError::invalid(format!("consensus TLS transport: {e}")))?;
+        (
+            transport as Arc<dyn Transport>,
+            Some(identity_config),
+            Some(server_config),
+        )
+    } else {
+        let transport = PooledTcpTransport::new(transport_peers, pool_config)
+            .map_err(|e| VaziError::invalid(format!("consensus transport: {e}")))?;
+        (transport as Arc<dyn Transport>, None, None)
+    };
     let mut peer_ids: Vec<u64> = peers.keys().copied().collect();
     peer_ids.sort_unstable();
     let mut cfg = ClusterConfig::new(id, peer_ids, config.data_dir.join("raft"));
-    cfg.peer_addrs = peers
-        .iter()
-        .map(|(peer_id, addr)| (*peer_id, addr.to_string()))
-        .collect();
+    cfg.peer_addrs = peers.clone();
     cfg.peer_addrs.insert(id, listen_addr.to_string());
     cfg.election_timeout_min_ms = config.consensus_election_timeout_min_ms;
     cfg.election_timeout_max_ms = config.consensus_election_timeout_max_ms;
@@ -255,15 +362,22 @@ pub(crate) fn start_consensus(
     cfg.sync = config.consensus_sync;
     cfg.snapshot_threshold = config.consensus_snapshot_threshold;
     cfg.snapshot_retention = config.consensus_snapshot_retention;
-    if let Some(secret) = load_consensus_secret(config)? {
+    cfg.identity = identity_config;
+    if let Some(secret) = &consensus_secret {
         cfg = cfg
-            .with_secret(&secret)
+            .with_secret(secret)
             .map_err(|e| VaziError::invalid(format!("consensus secret: {e}")))?;
+    } else if tls_configured {
+        log(
+            "info",
+            "consensus_mtls_identity",
+            "msg=\"consensus channel is mTLS with per-node identity fingerprints; no shared secret configured (defence-in-depth layer off)\"",
+        );
     } else {
         log(
             "warn",
             "consensus_insecure_no_auth",
-            "msg=\"no VAZI_CONSENSUS_SECRET / consensus_secret_file: consensus wire is plaintext and anyone who can reach the consensus port can propose writes; trusted network only\"",
+            "msg=\"SECURITY WARNING: no VAZI_CONSENSUS_SECRET / consensus_secret_file: consensus wire is plaintext and anyone who can reach the consensus port can propose writes; loopback/trusted network only\"",
         );
     }
     let applier = SqlApplier::with_reopen_config(
@@ -289,14 +403,22 @@ pub(crate) fn start_consensus(
     let shutdown = Arc::new(AtomicBool::new(false));
     let serve_shutdown = shutdown.clone();
     let serve_node = node.clone();
-    let serve_join = std::thread::spawn(move || {
-        serve_tcp_until(listener, serve_node, serve_shutdown);
+    let serve_join = std::thread::spawn(move || match tls_server_config {
+        Some(server_config) => serve_tls_until(
+            listener,
+            serve_node,
+            server_config,
+            ServeConfig::default(),
+            Duration::from_secs(5),
+            serve_shutdown,
+        ),
+        None => serve_pooled_until(listener, serve_node, ServeConfig::default(), serve_shutdown),
     });
     log(
         "info",
         "consensus_listening",
         &format!(
-            "node={id} listen={listen_addr} peers={} joining_learner={joining} timeout_secs={}",
+            "node={id} listen={listen_addr} peers={} joining_learner={joining} timeout_secs={} mtls_identity={tls_configured}",
             peers.len(),
             config.consensus_timeout_secs
         ),
@@ -1366,7 +1488,11 @@ mod tests {
         );
         assert!(parse_consensus_peers("").is_err());
         assert!(parse_consensus_peers("0=127.0.0.1:7701").is_err());
-        assert!(parse_consensus_peers("1=host:7701").is_err());
+        // Hostnames are accepted now (DNS at connect time);
+        // a missing/invalid port is still an error.
+        assert!(parse_consensus_peers("1=node2.example:7701").is_ok());
+        assert!(parse_consensus_peers("1=host").is_err());
+        assert!(parse_consensus_peers("1=host:notaport").is_err());
         assert!(parse_consensus_peers("1=127.0.0.1:7701,1=127.0.0.1:7702").is_err());
     }
 }

@@ -4152,7 +4152,6 @@ pub fn scan_plan(
         _ => false,
     };
     let engine = db.engine();
-    let snapshot = engine.snapshot_seq(txn)?;
     let mut stat = ScanStat {
         alias: plan.alias.clone(),
         table: plan.table.name.clone(),
@@ -4166,6 +4165,11 @@ pub fn scan_plan(
     // The B+Tree reflects latest committed state; it can only serve a
     // snapshot that is still current. Older snapshots fall back to a
     // sequential MVCC scan (correctness over speed, shown in EXPLAIN).
+    // The currency decision and the tree scan are a single atomic
+    // engine call (`index_scan_if_current`): deciding here from
+    // `snapshot_seq() >= commit_seq()` and scanning afterwards raced
+    // with a concurrent commit, which could remove the key of a row
+    // still visible to this snapshot and hide it from the index scan.
     // Under pinned-revision projection the index is still usable when
     // the indexed field itself is not rewritten by the projection
     // (stored canonical values equal pinned values for that field);
@@ -4178,11 +4182,14 @@ pub fn scan_plan(
         }
         _ => false,
     };
-    let index_usable =
-        plan.index.is_some() && snapshot >= engine.commit_seq() && !index_field_projected;
-    if index_usable {
-        let (idx, bounds, desc) = plan.index.as_ref().unwrap();
-        let (rows, examined) = engine.index_scan(txn, idx.id, bounds)?;
+    let index_attempt = match &plan.index {
+        Some((idx, bounds, _)) if !index_field_projected => {
+            engine.index_scan_if_current(txn, idx.id, bounds)?
+        }
+        _ => None,
+    };
+    if let Some((rows, examined)) = index_attempt {
+        let (idx, _, desc) = plan.index.as_ref().unwrap();
         stat.examined = examined;
         stat.access = format!(
             "Index Scan using {} on {} ({desc})",
@@ -4216,7 +4223,7 @@ pub fn scan_plan(
                 "Seq Scan on {} (index {} not usable: {})",
                 plan.table.name,
                 idx.name,
-                if needs_projection {
+                if index_field_projected {
                     "pinned-revision projection required"
                 } else {
                     "old snapshot"

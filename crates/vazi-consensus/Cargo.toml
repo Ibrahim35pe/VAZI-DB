@@ -9,11 +9,35 @@ categories.workspace = true
 publish = true
 description = "Vazi DB consensus HA: Raft-style leader election and log replication of committed entries (SQL write statements) across processes"
 
+[features]
+default = []
+# Phase 3 WP-2: persistent pooled transport with mTLS for the Raft
+# channel (`transport::tls_transport`). Opt-in: the default build
+# keeps the exact dependency set it had before (std-only networking,
+# AEAD envelope authentication). Same rustls/ring versions as
+# vazi-server so a workspace build shares one TLS stack.
+tls = ["dep:rustls", "dep:rustls-pki-types"]
+
 [dependencies]
 vazi-core = { path = "../vazi-core", version = "0.1.0" }
 vazi-crypto = { path = "../vazi-crypto", version = "0.1.0" }
 vazi-sql = { path = "../vazi-sql", version = "0.1.0" }
 vazi-types = { path = "../vazi-types", version = "0.1.0" }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
+rustls-pki-types = { version = "1.16", optional = true }
+
+[dev-dependencies]
+# Enable the tls feature for this crate's own tests (self
+# dev-dependency) so `cargo test -p vazi-consensus` always exercises
+# the mTLS transport instead of silently skipping it. Stripped on
+# publish; does not affect downstream feature selection.
+vazi-consensus = { path = ".", features = ["tls"] }
+# Certificate generation for transport tests only (same version as
+# vazi-server); never linked into the library.
+rcgen = "0.13.2"
+# Raw TLS client for negative tests (e.g. no client certificate).
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = "1.16"
 
 [lints]
 workspace = true

@@ -14,6 +14,21 @@ pub const SLOT_SIZE: usize = 8;
 const MAGIC: &[u8; 4] = b"EVPG";
 const CHECKSUM_OFFSET: usize = 24;
 
+/// Dual-meta (superblock) marker, stored at offset 112 in a Meta
+/// page image. Meta pages written before dual-meta existed have
+/// zeros there (and a zero meta sequence / alt-page pointer), which
+/// is how a legacy single-meta database is recognised and upgraded
+/// in place. The whole-page CRC32 covers the marker, the sequence
+/// and the alt-page pointer, so a torn or corrupted copy fails
+/// verification instead of being trusted.
+pub const DUAL_META_MARKER: &[u8; 8] = b"VAZMETA2";
+pub const DUAL_META_MARKER_OFFSET: usize = 112;
+
+pub fn has_dual_meta_marker(page: &[u8]) -> bool {
+    page.len() >= DUAL_META_MARKER_OFFSET + 8
+        && &page[DUAL_META_MARKER_OFFSET..DUAL_META_MARKER_OFFSET + 8] == DUAL_META_MARKER
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageType {
     Meta = 0,

@@ -7,3 +7,6 @@ node_modules/
 **/target/
 **/node_modules/
 *.bak-*
+
+benchmarks/.perf-work/
+benchmarks/.perf-pg/

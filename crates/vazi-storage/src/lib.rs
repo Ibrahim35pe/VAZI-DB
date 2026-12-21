@@ -40,6 +40,26 @@
 //! after space is freed or on reopen. Errors surface as clean
 //! "disk full: ..." messages; prior commits stay intact.
 //!
+//! - **Dual meta (superblock)**: the meta page exists twice inside
+//!   `data.vazi` — the primary at page 0 and an alternate copy on a
+//!   dedicated page pointed to from the meta image — each carrying
+//!   a monotonically increasing meta sequence and the whole-page
+//!   CRC32. Every meta persist (checkpoint, vacuum generation swap,
+//!   open-time heal/upgrade) writes the alternate copy first,
+//!   fsyncs, then the primary, and fsyncs again, so a crash or torn
+//!   write can damage at most one copy; open picks the valid copy
+//!   with the highest sequence, recovers from the healthy one, and
+//!   rewrites (heals) the damaged/stale copy. Both copies corrupt
+//!   is a loud open failure, never a silent reset. Legacy
+//!   single-meta databases (zero sequence/marker) open as-is and
+//!   are upgraded in place at open by allocating the alternate
+//!   page (reusing a free page when one exists); the alternate
+//!   lives inside `data.vazi`, so existing backups (data + WAL)
+//!   carry both copies and old backups restore as legacy databases
+//!   that upgrade again. The data directory is fsynced when the
+//!   database files are created and after the renames that install
+//!   converted data/WAL files.
+//!
 //! Durability contract (unchanged): `commit` fsyncs the WAL Commit frame
 //! before applying to heap pages; recovery replays committed WAL ops
 //! idempotently and discards uncommitted work; `checkpoint` flushes
@@ -79,6 +99,53 @@ const META_NEXT_RECORD: usize = 64;
 const META_NEXT_TXN: usize = 72;
 const META_CHECKPOINT_LSN: usize = 80;
 const META_GENERATION: usize = 88;
+/// Dual-meta fields (zero in legacy single-meta databases):
+/// meta sequence (superblock generation, +1 per persist), the
+/// alternate meta page id, then the marker at
+/// `page::DUAL_META_MARKER_OFFSET` (112). All covered by the
+/// whole-page CRC32.
+const META_SEQUENCE: usize = 96;
+const META_ALT_PAGE: usize = 104;
+
+/// One parsed, checksum-verified meta copy.
+#[derive(Debug, Clone, Copy)]
+struct MetaCopy {
+    page_id: PageId,
+    sequence: u64,
+    alt_page: u64,
+    has_marker: bool,
+    next_record_id: u64,
+    next_txn_id: u64,
+    checkpoint_lsn: u64,
+    generation: u64,
+}
+
+impl MetaCopy {
+    fn same_fields(&self, other: &MetaCopy) -> bool {
+        self.sequence == other.sequence
+            && self.next_record_id == other.next_record_id
+            && self.next_txn_id == other.next_txn_id
+            && self.checkpoint_lsn == other.checkpoint_lsn
+            && self.generation == other.generation
+    }
+}
+
+/// Dual-meta state of an open database (see module docs).
+#[derive(Debug, Clone)]
+pub struct MetaStatus {
+    /// Sequence of the newest durable meta persist.
+    pub sequence: u64,
+    /// Page holding the alternate meta copy, if allocated.
+    pub alt_page: Option<u64>,
+    /// This open recovered from the alternate copy because the
+    /// primary was corrupt/torn or older.
+    pub recovered_from_alt: bool,
+    /// Open-time heal/upgrade failure, if any. The database still
+    /// opened from the healthy copy; the next checkpoint retries
+    /// the persist and surfaces the error there (before any WAL
+    /// truncation) if it still fails.
+    pub heal_error: Option<String>,
+}
 
 /// Default cap on one record's encoded size (overflow chains
 /// included): 256 MiB, so a 128 MiB `BINARY` media value plus the
@@ -156,19 +223,48 @@ impl DatabaseConfig {
     /// Encryption from the environment: `VAZI_ENCRYPTION_PASSPHRASE`
     /// or `VAZI_ENCRYPTION_KEY_HEX` (64 hex chars). Used by the server
     /// and CLI so every entry point opens an encrypted database the
-    /// same way. Returns None when neither is set (plaintext).
-    pub fn encryption_from_env() -> Option<EncryptionKey> {
-        if let Ok(pass) = std::env::var("VAZI_ENCRYPTION_PASSPHRASE") {
-            if !pass.is_empty() {
-                return Some(EncryptionKey::Passphrase(pass));
+    /// same way. `Ok(None)` only when neither is set (plaintext,
+    /// documented default). A variable that IS set but invalid
+    /// (empty passphrase, malformed/short hex key) is an explicit
+    /// error — never a silent fall-back to plaintext, which would
+    /// quietly create/open an unencrypted database the operator
+    /// believed was encrypted.
+    pub fn encryption_from_env() -> Result<Option<EncryptionKey>> {
+        Self::parse_encryption_env(
+            std::env::var("VAZI_ENCRYPTION_PASSPHRASE").ok().as_deref(),
+            std::env::var("VAZI_ENCRYPTION_KEY_HEX").ok().as_deref(),
+        )
+    }
+
+    /// Pure parser behind [`DatabaseConfig::encryption_from_env`]
+    /// (unit-testable without touching process env).
+    pub fn parse_encryption_env(
+        passphrase: Option<&str>,
+        key_hex: Option<&str>,
+    ) -> Result<Option<EncryptionKey>> {
+        if let Some(pass) = passphrase {
+            if pass.is_empty() {
+                return Err(VaziError::invalid(
+                    "VAZI_ENCRYPTION_PASSPHRASE is set but empty; unset it for plaintext or set a real passphrase",
+                ));
             }
+            return Ok(Some(EncryptionKey::Passphrase(pass.to_string())));
         }
-        if let Ok(hex) = std::env::var("VAZI_ENCRYPTION_KEY_HEX") {
-            if let Ok(key) = vazi_crypto::key_from_hex(&hex) {
-                return Some(EncryptionKey::RawKey(key));
+        if let Some(hex) = key_hex {
+            if hex.trim().is_empty() {
+                return Err(VaziError::invalid(
+                    "VAZI_ENCRYPTION_KEY_HEX is set but empty; unset it for plaintext or set a 64-hex-char key",
+                ));
             }
+            let key = vazi_crypto::key_from_hex(hex).map_err(|e| {
+                VaziError::invalid(format!(
+                    "VAZI_ENCRYPTION_KEY_HEX is set but invalid ({}); refusing to fall back to plaintext",
+                    e.message
+                ))
+            })?;
+            return Ok(Some(EncryptionKey::RawKey(key)));
         }
-        None
+        Ok(None)
     }
 
     /// Record-size write cap from `VAZI_MAX_RECORD_BYTES` (bytes),
@@ -194,6 +290,17 @@ impl DatabaseConfig {
     /// WAL frame compression from `VAZI_WAL_COMPRESSION`
     /// (`off`/`false`/`0`/`no` disables; anything else, including
     /// unset, keeps the default on).
+    /// Buffer pool capacity from `VAZI_BUFFER_POOL_PAGES` (Phase 2:
+    /// was fixed at 256 pages = 2 MiB with no way to tune it).
+    /// Invalid/out-of-range values fall back to the default.
+    pub fn buffer_pool_pages_from_env() -> usize {
+        std::env::var("VAZI_BUFFER_POOL_PAGES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| (16..=1_048_576).contains(n))
+            .unwrap_or(256)
+    }
+
     pub fn wal_compression_from_env() -> bool {
         !matches!(
             std::env::var("VAZI_WAL_COMPRESSION")
@@ -282,6 +389,13 @@ pub struct Database {
     /// Index pages quarantined at open for checksum corruption.
     corrupt_index_pages: Vec<PageId>,
     generation: u64,
+    /// Dual meta: sequence of the last meta persist whose
+    /// alternate copy is durable, the alternate copy's page, and
+    /// how this open resolved the two copies.
+    meta_sequence: u64,
+    alt_meta_page: Option<PageId>,
+    meta_recovered_from_alt: bool,
+    meta_heal_error: Option<String>,
     next_record_id: u64,
     next_txn_id: u64,
     txns: HashMap<TxnId, Vec<StagedOp>>,
@@ -443,28 +557,67 @@ fn fresh_key_and_header(encryption: &EncryptionKey) -> Result<(AeadKey, EncHeade
     Ok((key, EncHeader::new(salt, params)))
 }
 
-/// Fresh database whose first meta flush tore (disk full during
-/// creation): page 0 and every other page are zero, so no
-/// checkpointed data exists and the meta page can be reinitialized
-/// (WAL replay then restores any committed work). A zero meta over
-/// nonzero pages is real corruption, not a fresh tear.
-fn zero_meta_fresh_tear(pool: &mut BufferPool) -> Result<bool> {
-    let meta = pool.fetch(PageId(0))?;
-    pool.unpin(PageId(0));
-    if !page::is_zero_page(&meta) {
-        return Ok(false);
+/// Read and verify one meta copy. Returns the parsed copy, or the
+/// reason it is unusable (zero page, checksum/AEAD failure, wrong
+/// type, missing dual-meta marker when `require_marker` — the
+/// alternate copy must carry the marker; the primary may be a
+/// legacy single-meta page without one).
+fn read_meta_candidate(
+    pool: &mut BufferPool,
+    page_id: PageId,
+    require_marker: bool,
+) -> (Option<MetaCopy>, Option<String>) {
+    let img = match pool.fetch_unverified(page_id) {
+        Ok(img) => img,
+        Err(e) => return (None, Some(e.message)),
+    };
+    if page::is_zero_page(&img) {
+        return (None, Some(format!("page {} is a zero page", page_id.0)));
     }
-    for pid in 1..pool.page_count() {
-        let img = match pool.fetch(PageId(pid)) {
-            Ok(img) => img,
-            Err(_) => return Ok(false),
-        };
-        pool.unpin(PageId(pid));
-        if !page::is_zero_page(&img) {
-            return Ok(false);
+    if let Err(e) = page::verify(&img, page_id) {
+        return (None, Some(e.message));
+    }
+    if !matches!(page::page_type(&img), Ok(PageType::Meta)) {
+        return (None, Some(format!("page {} is not a meta page", page_id.0)));
+    }
+    let has_marker = page::has_dual_meta_marker(&img);
+    if require_marker && !has_marker {
+        return (
+            None,
+            Some(format!(
+                "page {}: meta page without dual-meta marker",
+                page_id.0
+            )),
+        );
+    }
+    (
+        Some(MetaCopy {
+            page_id,
+            sequence: read_u64(&img, META_SEQUENCE),
+            alt_page: read_u64(&img, META_ALT_PAGE),
+            has_marker,
+            next_record_id: read_u64(&img, META_NEXT_RECORD),
+            next_txn_id: read_u64(&img, META_NEXT_TXN),
+            checkpoint_lsn: read_u64(&img, META_CHECKPOINT_LSN),
+            generation: read_u64(&img, META_GENERATION),
+        }),
+        None,
+    )
+}
+
+/// Fresh database whose first meta flush tore (disk full during
+/// creation): every page is zero, so no checkpointed data exists
+/// and the meta copies can be reinitialized (WAL replay then
+/// restores any committed work). A zero/corrupt meta over nonzero
+/// pages with no healthy alternate copy is real corruption.
+fn all_pages_zero(pool: &mut BufferPool) -> bool {
+    for pid in 0..pool.page_count() {
+        match pool.fetch_unverified(PageId(pid)) {
+            Ok(img) if page::is_zero_page(&img) => {}
+            _ => return false,
         }
     }
-    Ok(true)
+    true
 }
 
 impl Database {
@@ -474,12 +627,26 @@ impl Database {
 
     pub fn open_with_config(dir: &Path, config: DatabaseConfig) -> Result<Self> {
         let max_record_bytes = DatabaseConfig::validate_max_record_bytes(config.max_record_bytes)?;
+        // Track creation so the data directory can be fsynced once
+        // the database files exist (a created file whose directory
+        // entry was never synced can vanish in a power loss even
+        // though its contents were fsynced).
+        let dir_existed = dir.exists();
+        let files_existed = dir.join("data.vazi").exists() && dir.join("wal.log").exists();
         std::fs::create_dir_all(dir)?;
         // One process per data directory (see dir_lock). Acquired
         // before touching any file; released when the last handle
         // in this process drops, or by the kernel on process death.
         let dir_lock = DataDirLock::acquire(dir)?;
+        let legacy_files_existed = ["data", "users", "tokens"]
+            .iter()
+            .any(|name| dir.join(format!("{name}.evora")).exists());
         vazi_core::migrate_legacy_data_files(dir);
+        if legacy_files_existed {
+            // The legacy rename(s) above must be durable before
+            // anything else relies on the new names.
+            sync_dir(dir)?;
+        }
         let data_path = dir.join("data.vazi");
         let wal_path = dir.join("wal.log");
 
@@ -534,46 +701,178 @@ impl Database {
         // (chains may live on later pages).
         let mut stubs: Vec<(RecordId, u64, PageId, u32)> = Vec::new();
 
+        // Dual-meta resolution (see module docs): pick the valid
+        // copy with the highest sequence; heal/upgrade afterwards
+        // if a copy is missing, corrupt, or stale.
+        let meta_sequence: u64;
+        let alt_meta_page: Option<PageId>;
+        let mut meta_recovered_from_alt = false;
+        let mut meta_needs_heal = false;
         if pool.page_count() == 0 {
+            // Fresh database: primary page 0 + alternate page 1,
+            // alternate written (and synced) before the primary.
             let meta_id = pool.allocate_page()?;
             debug_assert_eq!(meta_id, PageId(0));
-            let mut meta = page::new_page(PageId(0), PageType::Meta);
-            write_meta(
-                &mut meta,
-                next_record_id,
-                next_txn_id,
-                checkpoint_lsn,
-                generation,
-            );
-            pool.write(PageId(0), meta)?;
+            let alt_id = pool.allocate_page()?;
+            alt_meta_page = Some(alt_id);
+            meta_sequence = 1;
+            pool.write(
+                alt_id,
+                build_meta_image(
+                    alt_id,
+                    next_record_id,
+                    next_txn_id,
+                    checkpoint_lsn,
+                    generation,
+                    meta_sequence,
+                    alt_id.0,
+                ),
+            )?;
+            pool.flush_page(alt_id)?;
+            pool.sync()?;
+            pool.write(
+                PageId(0),
+                build_meta_image(
+                    PageId(0),
+                    next_record_id,
+                    next_txn_id,
+                    checkpoint_lsn,
+                    generation,
+                    meta_sequence,
+                    alt_id.0,
+                ),
+            )?;
             pool.flush_all()?;
-        } else if zero_meta_fresh_tear(&mut pool)? {
-            let mut meta = page::new_page(PageId(0), PageType::Meta);
-            write_meta(
-                &mut meta,
-                next_record_id,
-                next_txn_id,
-                checkpoint_lsn,
-                generation,
-            );
-            pool.write(PageId(0), meta)?;
-            pool.flush_all()?;
-            for pid in 1..pool.page_count() {
-                free_pages.push(PageId(pid));
-            }
         } else {
-            let meta = pool.fetch(PageId(0))?;
-            pool.unpin(PageId(0));
-            if page::is_zero_page(&meta) || page::page_type(&meta)? != PageType::Meta {
-                return Err(VaziError::corrupt("page 0 is not a valid VAZI meta page"));
+            let (primary, primary_err) = read_meta_candidate(&mut pool, PageId(0), false);
+            let pointed_alt = primary
+                .as_ref()
+                .map(|m| m.alt_page)
+                .filter(|&a| a != 0 && a < pool.page_count())
+                .map(PageId);
+            let (mut alt, mut alt_err) = match pointed_alt {
+                Some(alt_id) => read_meta_candidate(&mut pool, alt_id, true),
+                None => (None, None),
+            };
+            // The primary is unreadable (so its alt pointer is
+            // lost), or it claims dual-meta but the pointed copy
+            // is unusable: scan for alternate copies by marker.
+            let primary_claims_dual = primary.as_ref().map(|m| m.has_marker).unwrap_or(false);
+            if primary.is_none() || (primary_claims_dual && alt.is_none()) {
+                for pid in 1..pool.page_count() {
+                    if pointed_alt == Some(PageId(pid)) {
+                        continue;
+                    }
+                    let (candidate, _) = read_meta_candidate(&mut pool, PageId(pid), true);
+                    if let Some(candidate) = candidate {
+                        if alt.map(|a| candidate.sequence > a.sequence).unwrap_or(true) {
+                            alt = Some(candidate);
+                            alt_err = None;
+                        }
+                    }
+                }
             }
-            next_record_id = read_u64(&meta, META_NEXT_RECORD).max(1);
-            next_txn_id = read_u64(&meta, META_NEXT_TXN).max(1);
-            checkpoint_lsn = read_u64(&meta, META_CHECKPOINT_LSN);
-            generation = read_u64(&meta, META_GENERATION);
-
+            match (primary, alt) {
+                (Some(p), Some(a)) => {
+                    if a.sequence > p.sequence {
+                        meta_recovered_from_alt = true;
+                        meta_needs_heal = true;
+                        meta_sequence = a.sequence;
+                        next_record_id = a.next_record_id.max(1);
+                        next_txn_id = a.next_txn_id.max(1);
+                        checkpoint_lsn = a.checkpoint_lsn;
+                        generation = a.generation;
+                    } else {
+                        meta_needs_heal = p.sequence != a.sequence || !p.same_fields(&a);
+                        meta_sequence = p.sequence;
+                        next_record_id = p.next_record_id.max(1);
+                        next_txn_id = p.next_txn_id.max(1);
+                        checkpoint_lsn = p.checkpoint_lsn;
+                        generation = p.generation;
+                    }
+                    alt_meta_page = Some(a.page_id);
+                }
+                (Some(p), None) => {
+                    // Legacy single-meta database, or the alternate
+                    // copy is corrupt/missing: open from the primary
+                    // and upgrade/heal after the scan + WAL replay.
+                    meta_needs_heal = true;
+                    meta_sequence = p.sequence;
+                    next_record_id = p.next_record_id.max(1);
+                    next_txn_id = p.next_txn_id.max(1);
+                    checkpoint_lsn = p.checkpoint_lsn;
+                    generation = p.generation;
+                    // Keep a corrupt pointed page as the alternate
+                    // slot so the heal overwrites it in place.
+                    alt_meta_page = pointed_alt;
+                }
+                (None, Some(a)) => {
+                    meta_recovered_from_alt = true;
+                    meta_needs_heal = true;
+                    meta_sequence = a.sequence;
+                    next_record_id = a.next_record_id.max(1);
+                    next_txn_id = a.next_txn_id.max(1);
+                    checkpoint_lsn = a.checkpoint_lsn;
+                    generation = a.generation;
+                    alt_meta_page = Some(a.page_id);
+                }
+                (None, None) => {
+                    if !all_pages_zero(&mut pool) {
+                        return Err(VaziError::corrupt(format!(
+                            "both meta copies are corrupt/unreadable (primary: {};                              alternate: {}); refusing to open — restore from backup",
+                            primary_err.unwrap_or_else(|| "missing".to_string()),
+                            alt_err.unwrap_or_else(|| "missing".to_string()),
+                        )));
+                    }
+                    // Fresh database whose first meta flush tore:
+                    // every page is zero, no checkpointed data can
+                    // exist; reinitialize both copies (WAL replay
+                    // below restores any committed work).
+                    let alt_id = if pool.page_count() >= 2 {
+                        PageId(1)
+                    } else {
+                        pool.allocate_page()?
+                    };
+                    alt_meta_page = Some(alt_id);
+                    meta_sequence = 1;
+                    pool.write(
+                        alt_id,
+                        build_meta_image(
+                            alt_id,
+                            next_record_id,
+                            next_txn_id,
+                            checkpoint_lsn,
+                            generation,
+                            meta_sequence,
+                            alt_id.0,
+                        ),
+                    )?;
+                    pool.flush_page(alt_id)?;
+                    pool.sync()?;
+                    pool.write(
+                        PageId(0),
+                        build_meta_image(
+                            PageId(0),
+                            next_record_id,
+                            next_txn_id,
+                            checkpoint_lsn,
+                            generation,
+                            meta_sequence,
+                            alt_id.0,
+                        ),
+                    )?;
+                    pool.flush_all()?;
+                    // Remaining zero pages are classified free by
+                    // the scan below.
+                }
+            }
+        }
+        {
             for pid in 1..pool.page_count() {
                 let page_id = PageId(pid);
+                if alt_meta_page == Some(page_id) {
+                    continue; // alternate meta copy, resolved above
+                }
                 let img = match pool.fetch(page_id) {
                     Ok(img) => {
                         pool.unpin(page_id);
@@ -582,7 +881,20 @@ impl Database {
                     Err(e) if e.code == ErrorCode::PageCorrupt => {
                         // Derived index pages may be quarantined and
                         // rebuilt; anything else aborts the open.
-                        let raw = pool.fetch_unverified(page_id)?;
+                        let raw = match pool.fetch_unverified(page_id) {
+                            Ok(raw) => raw,
+                            Err(_) => return Err(e),
+                        };
+                        // A corrupt stale alternate meta copy (not
+                        // the resolved one) is reclaimable: the
+                        // resolved copy already proved the meta.
+                        if matches!(page::page_type(&raw), Ok(PageType::Meta))
+                            && page::has_dual_meta_marker(&raw)
+                        {
+                            free_pages.push(page_id);
+                            pool.invalidate(page_id);
+                            continue;
+                        }
                         if !page::is_zero_page(&raw)
                             && matches!(page::page_type(&raw), Ok(PageType::Index))
                         {
@@ -639,9 +951,16 @@ impl Database {
                     }
                     PageType::Free => free_pages.push(page_id),
                     PageType::Meta => {
-                        return Err(VaziError::corrupt(format!(
-                            "page {pid}: unexpected meta page in scan"
-                        )))
+                        // A stale alternate copy left by a crash
+                        // during heal/relocation: reclaimable.
+                        // A marker-less meta page is not ours.
+                        if page::has_dual_meta_marker(&img) {
+                            free_pages.push(page_id);
+                        } else {
+                            return Err(VaziError::corrupt(format!(
+                                "page {pid}: unexpected meta page in scan"
+                            )));
+                        }
                     }
                 }
             }
@@ -679,6 +998,10 @@ impl Database {
             index_info,
             corrupt_index_pages,
             generation,
+            meta_sequence,
+            alt_meta_page,
+            meta_recovered_from_alt,
+            meta_heal_error: None,
             next_record_id,
             next_txn_id,
             txns: HashMap::new(),
@@ -743,6 +1066,25 @@ impl Database {
         db.cold.remove_many(&stale_cold, false)?;
         db.cold.flush_manifest()?;
         db.cold_deferred = false;
+        // Dual-meta heal/upgrade: rewrite both copies from the
+        // resolved state (legacy databases gain their alternate
+        // copy here; a corrupt/stale copy is repaired). Best
+        // effort at open — the healthy copy already proved the
+        // database, and failing the open over a full disk would
+        // strand readable data; the next checkpoint retries the
+        // persist and surfaces the error before truncating the
+        // WAL. checkpoint_lsn is unchanged and the WAL is not
+        // touched, so replay stays idempotent either way.
+        if meta_needs_heal {
+            if let Err(e) = db.persist_meta(db.checkpoint_lsn, db.generation) {
+                db.meta_heal_error = Some(e.message);
+            }
+        }
+        if !dir_existed || !files_existed {
+            // Database files were created by this open: make their
+            // directory entries durable.
+            sync_dir(dir)?;
+        }
         Ok(db)
     }
 
@@ -788,6 +1130,17 @@ impl Database {
     }
     pub fn checkpoint_lsn(&self) -> u64 {
         self.checkpoint_lsn
+    }
+    /// Dual-meta (superblock) state: sequence, alternate copy
+    /// page, whether this open recovered from the alternate copy,
+    /// and any open-time heal/upgrade error.
+    pub fn meta_status(&self) -> MetaStatus {
+        MetaStatus {
+            sequence: self.meta_sequence,
+            alt_page: self.alt_meta_page.map(|p| p.0),
+            recovered_from_alt: self.meta_recovered_from_alt,
+            heal_error: self.meta_heal_error.clone(),
+        }
     }
     /// Torn trailing partial-page bytes truncated during open
     /// recovery (0 = clean data file). Nonzero means a previous
@@ -924,9 +1277,7 @@ impl Database {
         self.wal.is_encrypted()
     }
     pub fn wal_bytes(&self) -> u64 {
-        std::fs::metadata(self.dir.join("wal.log"))
-            .map(|m| m.len())
-            .unwrap_or(0)
+        self.wal.len_bytes()
     }
     pub fn current_lsn(&self) -> u64 {
         self.wal.current_lsn()
@@ -1295,38 +1646,68 @@ impl Database {
 
     /// All committed records, ordered by RecordId.
     pub fn scan(&mut self) -> Result<Vec<(RecordId, Record)>> {
+        let mut out = Vec::with_capacity(self.index.len());
+        self.scan_each(|rid, rec| {
+            out.push((rid, rec));
+            Ok(())
+        })?;
+        out.sort_by_key(|(rid, _)| rid.0);
+        Ok(out)
+    }
+
+    /// Streaming scan (Phase 2): decode and hand over one record at a
+    /// time, page by page, instead of materialising every payload and
+    /// then every record (the old `scan` peaked at both copies at
+    /// once — the engine-open path paid that on every restart).
+    /// Order is page order for heap records, then cold-tier records;
+    /// callers needing RecordId order sort themselves (as `scan`
+    /// does). Cold records are decompressed transparently and not
+    /// promoted.
+    pub fn scan_each<F: FnMut(RecordId, Record) -> Result<()>>(&mut self, mut f: F) -> Result<()> {
         let _ = self.drain_pending_apply();
         let mut by_page: std::collections::BTreeMap<PageId, Vec<(u16, RecordId)>> =
             std::collections::BTreeMap::new();
         for (rid, (page_id, slot)) in &self.index {
             by_page.entry(*page_id).or_default().push((*slot, *rid));
         }
-        let mut payloads: Vec<(RecordId, Vec<u8>)> = Vec::with_capacity(self.index.len());
         for (page_id, mut slots) in by_page {
             slots.sort();
             let img = self.pool.fetch(page_id)?;
+            // Decode while the page image is in hand; collect first so
+            // the callback cannot observe a half-decoded page on error
+            // mid-page any differently than `scan` did.
+            let mut decoded: Vec<(RecordId, Record)> = Vec::with_capacity(slots.len());
+            let mut result: Result<()> = Ok(());
             for (slot, rid) in slots {
-                let payload = page::get_record(&img, slot).ok_or_else(|| {
-                    VaziError::corrupt(format!("record {}: index points at dead slot", rid.0))
-                })?;
-                payloads.push((rid, payload.to_vec()));
+                match page::get_record(&img, slot) {
+                    Some(payload) => match self.decode_payload(payload, rid) {
+                        Ok(rec) => decoded.push((rid, rec)),
+                        Err(e) => {
+                            result = Err(e);
+                            break;
+                        }
+                    },
+                    None => {
+                        result = Err(VaziError::corrupt(format!(
+                            "record {}: index points at dead slot",
+                            rid.0
+                        )));
+                        break;
+                    }
+                }
             }
             self.pool.unpin(page_id);
-        }
-        let mut out = Vec::with_capacity(payloads.len());
-        for (rid, payload) in payloads {
-            out.push((rid, self.decode_payload(&payload, rid)?));
-        }
-        // Merge cold-tier records (transparent decompression; bulk
-        // scan does not promote — it is the engine load path, and
-        // promoting everything on load would defeat the tier).
-        for rid in self.cold.record_ids() {
-            if let Some(encoded) = self.cold.fetch(rid)? {
-                out.push((rid, decode_record(&encoded)?));
+            result?;
+            for (rid, rec) in decoded {
+                f(rid, rec)?;
             }
         }
-        out.sort_by_key(|(rid, _)| rid.0);
-        Ok(out)
+        for rid in self.cold.record_ids() {
+            if let Some(encoded) = self.cold.fetch(rid)? {
+                f(rid, decode_record(&encoded)?)?;
+            }
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -1443,27 +1824,79 @@ impl Database {
         // with the WAL intact for reopen/retry.
         self.drain_pending_apply()?;
         let checkpoint_lsn = self.wal.current_lsn();
-        let mut meta = self.pool.fetch(PageId(0))?;
-        write_meta(
-            &mut meta,
-            self.next_record_id,
-            self.next_txn_id,
-            checkpoint_lsn,
-            self.generation,
-        );
-        page::set_page_lsn(&mut meta, checkpoint_lsn);
-        let write_result = self.pool.write(PageId(0), meta);
-        self.pool.unpin(PageId(0));
-        write_result?;
-        // Disk full here: dirty pages stay dirty, the WAL is not
-        // truncated, and checkpoint_lsn does not advance — retry
-        // after freeing space, or reopen and replay the WAL.
+        // Heap/index pages durable BEFORE the meta claims this
+        // checkpoint LSN. Disk full here: dirty pages stay dirty,
+        // the WAL is not truncated, and checkpoint_lsn does not
+        // advance — retry after freeing space, or reopen and
+        // replay the WAL.
         self.pool.flush_all()?;
+        // Dual-meta persist: alternate copy, fsync, primary,
+        // fsync. A failure leaves at least one valid copy and the
+        // WAL untruncated.
+        self.persist_meta(checkpoint_lsn, self.generation)?;
         self.checkpoint_lsn = checkpoint_lsn;
         // Crash here: pages flushed, WAL not yet truncated — recovery
         // must replay the WAL idempotently over the checkpointed pages.
         vazi_core::fault_point("checkpoint_after_flush");
         self.wal.truncate()?;
+        Ok(())
+    }
+
+    /// Allocate (or reuse a free page for) the alternate meta copy
+    /// if this database does not have one yet — the legacy
+    /// upgrade path. The page is only claimed in memory here; it
+    /// becomes the alternate copy when `persist_meta` writes it
+    /// and then points the primary at it, so a crash in between
+    /// leaves a zero/free/stale-marker page the next open
+    /// reclaims and retries.
+    fn ensure_alt_meta_page(&mut self) -> Result<PageId> {
+        if let Some(alt) = self.alt_meta_page {
+            return Ok(alt);
+        }
+        let alt = self.allocate_reuse()?;
+        self.alt_meta_page = Some(alt);
+        Ok(alt)
+    }
+
+    /// Persist both meta copies with a fresh sequence: alternate
+    /// copy first, fsync, then the primary, fsync. A crash or torn
+    /// write at any point leaves at least one valid copy — the old
+    /// primary, or the new alternate (whose higher sequence wins
+    /// at open). Callers must have flushed the data pages the new
+    /// meta describes first, and must not truncate the WAL until
+    /// this returns Ok.
+    fn persist_meta(&mut self, checkpoint_lsn: u64, generation: u64) -> Result<()> {
+        let alt = self.ensure_alt_meta_page()?;
+        let sequence = self.meta_sequence.wrapping_add(1).max(1);
+        let alt_image = build_meta_image(
+            alt,
+            self.next_record_id,
+            self.next_txn_id,
+            checkpoint_lsn,
+            generation,
+            sequence,
+            alt.0,
+        );
+        self.pool.write(alt, alt_image)?;
+        self.pool.flush_page(alt)?;
+        self.pool.sync()?;
+        // The alternate copy is durable with the new sequence from
+        // here on, even if the primary write below fails: advance
+        // the in-memory sequence so a retry never reuses it for
+        // different fields.
+        self.meta_sequence = sequence;
+        let primary_image = build_meta_image(
+            PageId(0),
+            self.next_record_id,
+            self.next_txn_id,
+            checkpoint_lsn,
+            generation,
+            sequence,
+            alt.0,
+        );
+        self.pool.write(PageId(0), primary_image)?;
+        self.pool.flush_page(PageId(0))?;
+        self.pool.sync()?;
         Ok(())
     }
 
@@ -1564,23 +1997,44 @@ impl Database {
         // On error: surface it. The meta generation was not swapped,
         // so a reopen recovers the old generation intact.
         result?;
-        // New generation durable BEFORE the meta swap.
+        // New generation durable BEFORE the meta swap. The swap
+        // itself is the dual-meta persist: alternate copy first
+        // (fsync), then primary (fsync) — a crash in between
+        // recovers the new generation from the alternate copy,
+        // and the old-generation pages are still on disk either
+        // way until freed below.
         self.pool.flush_all()?;
-        let mut meta = self.pool.fetch(PageId(0))?;
-        write_meta(
-            &mut meta,
-            self.next_record_id,
-            self.next_txn_id,
-            self.checkpoint_lsn,
-            new_gen,
-        );
-        self.pool.write(PageId(0), meta)?;
-        self.pool.unpin(PageId(0));
-        self.pool.flush_all()?;
+        self.persist_meta(self.checkpoint_lsn, new_gen)?;
 
         // Free old-generation pages and truncate trailing free pages.
         for page_id in old_heap.into_iter().chain(old_overflow) {
             self.free_page(page_id)?;
+        }
+        // An alternate meta page near the tail (e.g. appended by
+        // the legacy upgrade) would block truncation: relocate it
+        // into a lower free page first. Order matters — new copy
+        // durable and primary repointed before the old copy page
+        // is freed, so a crash leaves a valid pair (plus at most
+        // a stale marker page the next open reclaims).
+        if let Some(alt) = self.alt_meta_page {
+            let blocks_truncation =
+                alt.0 + 1 == self.page_count() || self.free_pages.iter().any(|p| p.0 > alt.0);
+            let lower_free = self
+                .free_pages
+                .iter()
+                .filter(|p| p.0 < alt.0)
+                .min_by_key(|p| p.0)
+                .copied();
+            if blocks_truncation {
+                if let Some(low) = lower_free {
+                    self.free_pages.retain(|p| *p != low);
+                    self.free_page_set.remove(&low);
+                    self.pool.invalidate(low);
+                    self.alt_meta_page = Some(low);
+                    self.persist_meta(self.checkpoint_lsn, new_gen)?;
+                    self.free_page(alt)?;
+                }
+            }
         }
         self.truncate_trailing_free()?;
         self.pool.flush_all()?;
@@ -2185,12 +2639,44 @@ fn write_meta(
     next_txn: u64,
     checkpoint_lsn: u64,
     generation: u64,
+    sequence: u64,
+    alt_page: u64,
 ) {
     meta[META_NEXT_RECORD..META_NEXT_RECORD + 8].copy_from_slice(&next_record.to_le_bytes());
     meta[META_NEXT_TXN..META_NEXT_TXN + 8].copy_from_slice(&next_txn.to_le_bytes());
     meta[META_CHECKPOINT_LSN..META_CHECKPOINT_LSN + 8]
         .copy_from_slice(&checkpoint_lsn.to_le_bytes());
     meta[META_GENERATION..META_GENERATION + 8].copy_from_slice(&generation.to_le_bytes());
+    meta[META_SEQUENCE..META_SEQUENCE + 8].copy_from_slice(&sequence.to_le_bytes());
+    meta[META_ALT_PAGE..META_ALT_PAGE + 8].copy_from_slice(&alt_page.to_le_bytes());
+    meta[page::DUAL_META_MARKER_OFFSET..page::DUAL_META_MARKER_OFFSET + 8]
+        .copy_from_slice(page::DUAL_META_MARKER);
+}
+
+/// A complete meta page image for copy `page_id` (checksum is
+/// finalized by the page manager on write).
+#[allow(clippy::too_many_arguments)]
+fn build_meta_image(
+    page_id: PageId,
+    next_record: u64,
+    next_txn: u64,
+    checkpoint_lsn: u64,
+    generation: u64,
+    sequence: u64,
+    alt_page: u64,
+) -> Vec<u8> {
+    let mut img = page::new_page(page_id, PageType::Meta);
+    write_meta(
+        &mut img,
+        next_record,
+        next_txn,
+        checkpoint_lsn,
+        generation,
+        sequence,
+        alt_page,
+    );
+    page::set_page_lsn(&mut img, checkpoint_lsn);
+    img
 }
 
 fn read_u64(buf: &[u8], offset: usize) -> u64 {
@@ -2352,6 +2838,38 @@ mod tests {
     }
 
     #[test]
+    fn encryption_env_invalid_is_error_never_plaintext() {
+        // Neither set: plaintext (documented default).
+        assert!(DatabaseConfig::parse_encryption_env(None, None)
+            .unwrap()
+            .is_none());
+        // Valid passphrase / valid raw key.
+        assert!(matches!(
+            DatabaseConfig::parse_encryption_env(Some("pw"), None).unwrap(),
+            Some(EncryptionKey::Passphrase(_))
+        ));
+        let hex = "ab".repeat(32);
+        assert!(matches!(
+            DatabaseConfig::parse_encryption_env(None, Some(&hex)).unwrap(),
+            Some(EncryptionKey::RawKey(_))
+        ));
+        // Set-but-invalid: explicit error, NOT silent plaintext.
+        for (pass, key) in [
+            (Some(""), None),
+            (None, Some("")),
+            (None, Some("   ")),
+            (None, Some("not-hex")),
+            (None, Some("abcd")),
+            (None, Some(&"zz".repeat(32))),
+        ] {
+            assert!(
+                DatabaseConfig::parse_encryption_env(pass, key).is_err(),
+                "pass={pass:?} key={key:?} must error"
+            );
+        }
+    }
+
+    #[test]
     fn max_record_bytes_defaults_config_and_lowered_cap_reads() {
         // Media storage defaults: 256 MiB write cap, 1 GiB hard cap.
         assert_eq!(MAX_RECORD_BYTES, 256 * 1024 * 1024);
@@ -2502,11 +3020,15 @@ mod tests {
             }
             db.checkpoint().unwrap();
         }
-        // Flip a byte inside the first heap page (page 1).
+        // Flip a byte inside the first heap page (page 1 is the
+        // alternate meta copy now, whose corruption recovers).
         let data_path = dir.join("data.vazi");
         let mut data = std::fs::read(&data_path).unwrap();
         assert!(data.len() >= 2 * vazi_core::PAGE_SIZE);
-        data[vazi_core::PAGE_SIZE + 500] ^= 0xFF;
+        let heap_page = (1..data.len() / vazi_core::PAGE_SIZE)
+            .find(|&pg| data[pg * vazi_core::PAGE_SIZE + 12] == 1)
+            .expect("a heap page exists");
+        data[heap_page * vazi_core::PAGE_SIZE + 500] ^= 0xFF;
         std::fs::write(&data_path, &data).unwrap();
 
         let err = Database::open(&dir).err().expect("open must fail");
@@ -2862,5 +3384,279 @@ mod tests {
         Database::decrypt_existing(&dir, &EncryptionKey::Passphrase("third-passphrase".into()))
             .unwrap();
         assert!(Database::rotate_key(&dir, &pass1(), &pass2()).is_err());
+    }
+    // ---------------------------------------------------------------
+    // Dual meta (superblock): corrupt/torn copy recovery, both
+    // copies corrupt, legacy single-meta upgrade.
+    // ---------------------------------------------------------------
+
+    fn dual_meta_db(dir: &Path, rows: i64) -> (Vec<RecordId>, u64, u64) {
+        let mut db = Database::open(dir).unwrap();
+        let ids: Vec<RecordId> = (0..rows)
+            .map(|i| db.insert(rec(&format!("row-{i}"), i)).unwrap())
+            .collect();
+        db.checkpoint().unwrap();
+        let status = db.meta_status();
+        assert!(status.sequence >= 1, "meta sequence must advance");
+        assert!(status.heal_error.is_none());
+        let alt = status.alt_page.expect("alternate meta page allocated");
+        assert_ne!(alt, 0);
+        drop(db);
+        (ids, alt, status.sequence)
+    }
+
+    fn assert_rows(db: &mut Database, ids: &[RecordId]) {
+        assert!(db.record_count() >= ids.len());
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(
+                db.get(*id).unwrap(),
+                Some(rec(&format!("row-{i}"), i as i64)),
+                "row {i} lost"
+            );
+        }
+    }
+
+    #[test]
+    fn dual_meta_each_copy_corrupt_or_torn_recovers_with_data() {
+        // Each copy independently: single-byte corruption and a
+        // torn write (half the page garbage / zeroed). The healthy
+        // copy must open the database with all data, heal the bad
+        // copy, and record ids must not be reused afterwards.
+        for (name, damage_primary, torn) in [
+            ("primary-corrupt", true, false),
+            ("primary-torn", true, true),
+            ("alt-corrupt", false, false),
+            ("alt-torn", false, true),
+        ] {
+            let dir = temp_dir(&format!("dualmeta-{name}"));
+            let (ids, alt, _seq) = dual_meta_db(&dir, 20);
+            let data_path = dir.join("data.vazi");
+            let mut data = std::fs::read(&data_path).unwrap();
+            let page = if damage_primary { 0 } else { alt as usize };
+            if torn {
+                // Torn write: first half of the page never landed
+                // (zeros) over a garbage second half.
+                for b in &mut data[page * 8192..page * 8192 + 4096] {
+                    *b = 0;
+                }
+                for b in &mut data[page * 8192 + 4096..(page + 1) * 8192] {
+                    *b = 0xAB;
+                }
+            } else {
+                data[page * 8192 + 500] ^= 0xFF;
+            }
+            std::fs::write(&data_path, &data).unwrap();
+
+            let mut db = Database::open(&dir)
+                .unwrap_or_else(|e| panic!("{name}: open must recover, got {e:?}"));
+            assert_eq!(
+                db.meta_status().recovered_from_alt,
+                damage_primary,
+                "{name}: recovery source"
+            );
+            assert!(
+                db.meta_status().heal_error.is_none(),
+                "{name}: heal must succeed"
+            );
+            assert_rows(&mut db, &ids);
+            let new_id = db.insert(rec("after-recovery", 999)).unwrap();
+            assert!(
+                ids.iter().all(|id| new_id.0 > id.0),
+                "{name}: record id reused after recovery"
+            );
+            db.checkpoint().unwrap();
+            drop(db);
+
+            // The damaged copy was healed: now damage the *other*
+            // copy and the database must still open with the data.
+            let mut data = std::fs::read(&data_path).unwrap();
+            let other = if damage_primary { alt as usize } else { 0 };
+            data[other * 8192 + 500] ^= 0xFF;
+            std::fs::write(&data_path, &data).unwrap();
+            let mut db = Database::open(&dir)
+                .unwrap_or_else(|e| panic!("{name}: healed copy must recover, got {e:?}"));
+            assert_rows(&mut db, &ids);
+            assert_eq!(db.record_count(), ids.len() + 1);
+        }
+    }
+
+    #[test]
+    fn dual_meta_both_copies_corrupt_fails_clearly_and_untouched() {
+        let dir = temp_dir("dualmeta-both-corrupt");
+        let (_ids, alt, _seq) = dual_meta_db(&dir, 10);
+        let data_path = dir.join("data.vazi");
+        let mut data = std::fs::read(&data_path).unwrap();
+        data[500] ^= 0xFF; // primary
+        data[alt as usize * 8192 + 500] ^= 0xFF; // alternate
+        std::fs::write(&data_path, &data).unwrap();
+        let wal_before = std::fs::read(dir.join("wal.log")).unwrap();
+
+        let err = Database::open(&dir).err().expect("open must fail");
+        assert_eq!(err.code, ErrorCode::PageCorrupt);
+        assert!(
+            err.message.contains("both meta copies"),
+            "error must name both copies, got: {}",
+            err.message
+        );
+        // No silent reset/repair: files byte-for-byte untouched.
+        assert_eq!(std::fs::read(&data_path).unwrap(), data);
+        assert_eq!(std::fs::read(dir.join("wal.log")).unwrap(), wal_before);
+    }
+
+    #[test]
+    fn legacy_single_meta_opens_and_upgrades_without_loss() {
+        // Build a current database, then rewrite it into the old
+        // single-meta format: drop the alternate page, renumber
+        // the remaining pages, and zero the dual-meta fields in
+        // page 0 (sequence / alt pointer / marker) exactly as a
+        // pre-dual-meta file looks.
+        let dir = temp_dir("dualmeta-legacy");
+        let (ids, alt, _seq) = dual_meta_db(&dir, 20);
+        let data_path = dir.join("data.vazi");
+        let data = std::fs::read(&data_path).unwrap();
+        let pages = data.len() / 8192;
+        let mut legacy: Vec<u8> = Vec::new();
+        for pg in 0..pages {
+            if pg as u64 == alt {
+                continue; // no second copy in the old format
+            }
+            let mut img = data[pg * 8192..(pg + 1) * 8192].to_vec();
+            let new_id = (legacy.len() / 8192) as u64;
+            img[4..12].copy_from_slice(&new_id.to_le_bytes());
+            if pg == 0 {
+                for b in &mut img[96..120] {
+                    *b = 0; // sequence + alt pointer + marker
+                }
+            }
+            page::finalize_checksum(&mut img);
+            legacy.extend_from_slice(&img);
+        }
+        std::fs::write(&data_path, &legacy).unwrap();
+        assert!(
+            !legacy[112..120].windows(8).any(|w| w == b"VAZMETA2"),
+            "legacy fixture must have no dual-meta marker in page 0"
+        );
+
+        // Opens as-is, data intact, and is upgraded in place.
+        let mut db = Database::open(&dir).unwrap();
+        assert_rows(&mut db, &ids);
+        let status = db.meta_status();
+        assert!(!status.recovered_from_alt);
+        assert!(status.heal_error.is_none(), "upgrade heal: {status:?}");
+        assert!(status.alt_page.is_some(), "alternate copy created");
+        assert!(status.sequence >= 1);
+        let new_id = db.insert(rec("after-upgrade", 1000)).unwrap();
+        assert!(ids.iter().all(|id| new_id.0 > id.0));
+        db.checkpoint().unwrap();
+        drop(db);
+
+        // The upgrade is real: corrupting the primary now recovers
+        // from the alternate copy with every row.
+        let mut data = std::fs::read(&data_path).unwrap();
+        data[500] ^= 0xFF;
+        std::fs::write(&data_path, &data).unwrap();
+        let mut db = Database::open(&dir).unwrap();
+        assert!(db.meta_status().recovered_from_alt);
+        assert_rows(&mut db, &ids);
+        assert_eq!(db.record_count(), ids.len() + 1);
+    }
+
+    #[test]
+    fn legacy_upgrade_alt_at_tail_does_not_block_vacuum_shrink() {
+        // The upgrade appends the alternate copy at the tail when
+        // no free page exists; vacuum must relocate it instead of
+        // letting it block file truncation forever.
+        let dir = temp_dir("dualmeta-legacy-vacuum");
+        let mut db = Database::open(&dir).unwrap();
+        let mut ids = Vec::new();
+        for i in 0..200 {
+            ids.push(
+                db.insert(rec(&format!("row-{i}-{}", "z".repeat(200)), i))
+                    .unwrap(),
+            );
+        }
+        db.checkpoint().unwrap();
+        let alt = db.meta_status().alt_page.unwrap();
+        drop(db);
+        // Simulate legacy: strip dual-meta fields and free the
+        // alternate page (old format had no second copy).
+        let data_path = dir.join("data.vazi");
+        let mut data = std::fs::read(&data_path).unwrap();
+        for b in &mut data[96..120] {
+            *b = 0;
+        }
+        let mut primary = data[0..8192].to_vec();
+        page::finalize_checksum(&mut primary);
+        data[0..8192].copy_from_slice(&primary);
+        // Occupy the old alternate slot with an empty heap page so
+        // the upgrade has no free page to reuse and must append
+        // the new alternate copy at the tail.
+        let generation = u64::from_le_bytes(data[88..96].try_into().unwrap());
+        let mut heap = page::new_page(PageId(alt), PageType::Heap);
+        page::set_page_generation(&mut heap, generation);
+        page::finalize_checksum(&mut heap);
+        data[alt as usize * 8192..(alt as usize + 1) * 8192].copy_from_slice(&heap);
+        std::fs::write(&data_path, &data).unwrap();
+
+        let mut db = Database::open(&dir).unwrap();
+        assert_eq!(db.record_count(), 200);
+        assert!(db.meta_status().alt_page.is_some(), "upgraded");
+        assert_eq!(
+            db.meta_status().alt_page,
+            Some(db.page_count() - 1),
+            "alternate copy appended at the tail"
+        );
+        for id in ids.iter().skip(10) {
+            db.delete_record(*id).unwrap();
+        }
+        db.checkpoint().unwrap();
+        let before = db.data_file_bytes();
+        let stats = db.vacuum().unwrap();
+        assert!(
+            stats.bytes_after < before,
+            "vacuum must shrink after legacy upgrade: {} !< {}",
+            stats.bytes_after,
+            before
+        );
+        assert_eq!(db.record_count(), 10);
+        drop(db);
+        let mut db = Database::open(&dir).unwrap();
+        assert_eq!(db.record_count(), 10);
+        for id in ids.iter().take(10) {
+            assert!(db.get(*id).unwrap().is_some());
+        }
+    }
+    #[test]
+    fn dual_meta_encrypted_each_copy_corrupt_recovers() {
+        // Sealed copies: AEAD failure on one copy recovers from
+        // the other (the alternate is found by marker scan when
+        // the primary slot is unreadable).
+        let dir = temp_dir("dualmeta-encrypted");
+        let config = DatabaseConfig {
+            encryption: Some(EncryptionKey::Passphrase("dual-meta-pass".into())),
+            encryption_kdf_params: Argon2Params::fast_for_tests(),
+            ..DatabaseConfig::default()
+        };
+        let ids: Vec<RecordId>;
+        {
+            let mut db = Database::open_with_config(&dir, config.clone()).unwrap();
+            ids = (0..10)
+                .map(|i| db.insert(rec(&format!("row-{i}"), i)).unwrap())
+                .collect();
+            db.checkpoint().unwrap();
+            assert_eq!(db.meta_status().alt_page, Some(1));
+        }
+        // Encrypted layout: 256-byte header, then 8220-byte slots.
+        let data_path = dir.join("data.vazi");
+        for (slot, from_alt) in [(0usize, true), (1usize, false)] {
+            let mut raw = std::fs::read(&data_path).unwrap();
+            raw[256 + slot * 8220 + 100] ^= 0xFF;
+            std::fs::write(&data_path, &raw).unwrap();
+            let mut db = Database::open_with_config(&dir, config.clone())
+                .unwrap_or_else(|e| panic!("slot {slot} corrupt must recover: {e:?}"));
+            assert_eq!(db.meta_status().recovered_from_alt, from_alt);
+            assert_rows(&mut db, &ids);
+            db.checkpoint().unwrap();
+        }
     }
 }

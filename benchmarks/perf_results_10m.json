@@ -1,0 +1,476 @@
+{
+  "environment": {
+    "date_utc": "2026-12-21T01:27:40.477305+00:00",
+    "host": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+    "hostname": "htch-runtime",
+    "cpu": "AMD EPYC 9D25 126-Core Processor",
+    "cores_visible": 4,
+    "mem_total": "8189768 kB",
+    "mem_available_at_start": "6279956 kB",
+    "load_avg_at_start": [
+      1.17333984375,
+      1.03759765625,
+      1.10205078125
+    ],
+    "python": "3.12.3",
+    "sqlite_version": "3.45.1",
+    "postgres_version": "psql (PostgreSQL) 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1)",
+    "postgres_bins": {
+      "psql": "/usr/bin/psql",
+      "pgbench": "/usr/bin/pgbench",
+      "initdb": "/usr/lib/postgresql/16/bin/initdb",
+      "pg_ctl": "/usr/lib/postgresql/16/bin/pg_ctl"
+    },
+    "postgres_missing_bins": [],
+    "vazi_cli_bin": "/home/hatch/workspace/evora-db/target/release/vazi (14954352 bytes, mtime 2026-12-20T23:47:06.805552+00:00)",
+    "vazi_server_bin": "/home/hatch/workspace/evora-db/target/release/vazi-server (13178864 bytes, mtime 2026-12-20T23:46:57.055552+00:00)",
+    "vazi_embedded_bin": "/home/hatch/workspace/evora-db/target/release/examples/perf_suite (6604072 bytes, mtime 2026-12-21T01:10:47.775025+00:00)",
+    "git_rev": "c14e070",
+    "git_dirty_files": 9,
+    "workdir": "/home/hatch/workspace/evora-db/benchmarks/.perf-work",
+    "workdir_fs": "btrfs",
+    "workdir_is_tmp": false,
+    "euid": 0,
+    "args": {
+      "scales": "10000000",
+      "engines": "vazi-embedded,sqlite,postgres",
+      "workdir": null,
+      "json": "benchmarks/perf_results_10m.json",
+      "md": "benchmarks/perf_results_10m.md",
+      "vazi_embedded_bin": null,
+      "rss_limit_kb": 4200000,
+      "server_scale": 10000000,
+      "skip_build": true,
+      "pg_workdir": "/home/hatch/workspace/evora-db/benchmarks/.perf-pg",
+      "keep": false
+    }
+  },
+  "scales": [
+    10000000
+  ],
+  "engines": [
+    "vazi-embedded",
+    "sqlite",
+    "postgres"
+  ],
+  "records": [
+    {
+      "engine": "vazi-embedded",
+      "scale": 10000000,
+      "kind": "aborted",
+      "reason": "rss_limit",
+      "rows_loaded": 1460000,
+      "rss_kb": 4202540
+    },
+    {
+      "engine": "vazi-embedded",
+      "scale": 10000000,
+      "kind": "aborted",
+      "notes": "RSS limit 4200000 KiB exceeded during load (rows_loaded=1460000, rss_kb=4202540); remaining workloads NOT run and NOT estimated: ['load_batch_insert', 'index_build', 'point_read_pk', 'index_scan_grp_count', 'range_scan_1000', 'group_by', 'join_group_by', 'mixed_90r_10w', 'concurrent_readers_4', 'concurrent_writers_4', 'concurrent_mixed_2r2w', 'point_update_autocommit', 'txn_1row', 'txn_10row', 'recovery_reopen']",
+      "exit_code": 3
+    },
+    {
+      "engine": "sqlite",
+      "scale": 10000000,
+      "workload": "load_batch_insert",
+      "ops": 10000000,
+      "secs": 183.465747,
+      "ops_per_s": 54506.1,
+      "p50_us": null,
+      "p95_us": null,
+      "p99_us": null,
+      "notes": "1000 rows per INSERT, autocommit, literal multi-row VALUES; WAL synchronous=FULL"
+    },
+    {
+      "engine": "sqlite",
+      "scale": 10000000,
+      "workload": "index_build",
+      "ops": 1,
+      "secs": 3.373466,
+      "ops_per_s": 0.3,
+      "p50_us": 3373465.8,
+      "p95_us": 3373465.8,
+      "p99_us": 3373465.8,
+      "notes": "CREATE INDEX items_grp ON items(grp)"
+    },
+    {
+      "engine": "sqlite",
+      "scale": 10000000,
+      "workload": "point_read_pk",
+      "ops": 2000,
+      "secs": 0.020986,
+      "ops_per_s": 95301.8,
+      "p50_us": 9.5,
+      "p95_us": 12.8,
+      "p99_us": 20.9,
+      "notes": "parameterised PK lookup, deterministic LCG ids (same as Rust)"
+    },
+    {
+      "engine": "sqlite",
+      "scale": 10000000,
+      "workload": "index_scan_grp_count",
+      "ops": 200,
+      "secs": 0.520374,
+      "ops_per_s": 384.3,
+      "p50_us": 2586.0,
+      "p95_us": 2663.8,
+      "p99_us": 2960.4,
+      "notes": "COUNT(*) WHERE grp=?, grp cycles 0..99 twice"
+    },
+    {
+      "engine": "sqlite",
+      "scale": 10000000,
+      "workload": "range_scan_1000",
+      "ops": 30,
+      "secs": 0.023557,
+      "ops_per_s": 1273.5,
+      "p50_us": 750.1,
+      "p95_us": 1065.0,
+      "p99_us": 1404.6,
+      "notes": "30 range queries, 1000 rows each, deterministic starts"
+    },
+    {
+      "engine": "sqlite",
+      "scale": 10000000,
+      "workload": "group_by",
+      "ops": 3,
+      "secs": 41.710471,
+      "ops_per_s": 0.1,
+      "p50_us": 13849032.0,
+      "p95_us": 14035427.4,
+      "p99_us": 14035427.4,
+      "notes": "GROUP BY grp COUNT/SUM over full table"
+    },
+    {
+      "engine": "sqlite",
+      "scale": 10000000,
+      "workload": "join_group_by",
+      "ops": 3,
+      "secs": 14.700025,
+      "ops_per_s": 0.2,
+      "p50_us": 4852431.8,
+      "p95_us": 4995671.0,
+      "p99_us": 4995671.0,
+      "notes": "items JOIN grps GROUP BY name COUNT/SUM"
+    },
+    {
+      "engine": "sqlite",
+      "scale": 10000000,
+      "workload": "concurrent_readers_4",
+      "ops": 8000,
+      "secs": 0.171272,
+      "ops_per_s": 46709.3,
+      "p50_us": 56.2,
+      "p95_us": 159.8,
+      "p99_us": 241.9,
+      "notes": "4 threads x 2000 point reads, connection per thread; Python GIL applies"
+    },
+    {
+      "engine": "sqlite",
+      "scale": 10000000,
+      "workload": "mixed_90r_10w",
+      "ops": 2000,
+      "secs": 2.224237,
+      "ops_per_s": 899.2,
+      "p50_us": 14.0,
+      "p95_us": 10330.4,
+      "p99_us": 11137.6,
+      "notes": "1800 point reads + 200 point updates (autocommit), single connection"
+    },
+    {
+      "engine": "sqlite",
+      "scale": 10000000,
+      "workload": "concurrent_writers_4",
+      "ops": 1000,
+      "secs": 15.011885,
+      "ops_per_s": 66.6,
+      "p50_us": 10502.9,
+      "p95_us": 28197.5,
+      "p99_us": 51747.9,
+      "notes": "4 threads x 250 autocommit point updates, disjoint quarters; SQLite serialises writers (busy_timeout=30000)"
+    },
+    {
+      "engine": "sqlite",
+      "scale": 10000000,
+      "workload": "concurrent_mixed_2r2w",
+      "ops": 4500,
+      "secs": 7.63382,
+      "ops_per_s": 589.5,
+      "p50_us": 10.9,
+      "p95_us": 10571.1,
+      "p99_us": 25248.3,
+      "notes": "2 readers x 2000 + 2 writers x 250 (disjoint halves), connection per thread"
+    },
+    {
+      "engine": "sqlite",
+      "scale": 10000000,
+      "workload": "point_update_autocommit",
+      "ops": 500,
+      "secs": 6.23112,
+      "ops_per_s": 80.2,
+      "p50_us": 10504.1,
+      "p95_us": 22001.2,
+      "p99_us": 46737.9,
+      "notes": "UPDATE amount=amount+1 WHERE id=?, autocommit, fsync/commit"
+    },
+    {
+      "engine": "sqlite",
+      "scale": 10000000,
+      "workload": "txn_1row",
+      "ops": 200,
+      "secs": 3.045275,
+      "ops_per_s": 65.7,
+      "p50_us": 10543.2,
+      "p95_us": 33801.5,
+      "p99_us": 46419.7,
+      "notes": "200x BEGIN/INSERT(1 row, parameterised)/COMMIT"
+    },
+    {
+      "engine": "sqlite",
+      "scale": 10000000,
+      "workload": "txn_10row",
+      "ops": 100,
+      "secs": 2.528948,
+      "ops_per_s": 39.5,
+      "p50_us": 27809.3,
+      "p95_us": 41868.4,
+      "p99_us": 65231.9,
+      "notes": "100x BEGIN/10x INSERT(1 row each, parameterised)/COMMIT"
+    },
+    {
+      "engine": "sqlite",
+      "scale": 10000000,
+      "workload": "recovery_reopen",
+      "ops": 1,
+      "secs": 0.031597,
+      "ops_per_s": 31.6,
+      "p50_us": 31596.9,
+      "p95_us": 31596.9,
+      "p99_us": 31596.9,
+      "notes": "close + reopen + COUNT(*); recovered_count=10001200 (loaded 10000000 + 1200 txn rows); clean close, not a crash"
+    },
+    {
+      "engine": "sqlite",
+      "scale": 10000000,
+      "kind": "meta",
+      "rss_kb": 55884,
+      "rss_peak_kb": 66852,
+      "disk_bytes": 561610752,
+      "recovery_ms": 31.597,
+      "checksum_count": 10000000,
+      "checksum_sum": 499995000000,
+      "notes": "rss_kb = Python process VmRSS after load; rss_peak_kb = ru_maxrss of the whole perf_suite process (cumulative, includes interpreter and any engines run before sqlite); pragmas={'journal_mode': 'wal', 'synchronous': 2, 'page_size': 4096, 'cache_size': -2000, 'busy_timeout': 30000}"
+    },
+    {
+      "engine": "postgres",
+      "scale": 10000000,
+      "workload": "load_batch_insert",
+      "ops": 10000000,
+      "secs": 201.814528,
+      "ops_per_s": 49550.4,
+      "p50_us": null,
+      "p95_us": null,
+      "p99_us": null,
+      "notes": "1000 rows per INSERT via psql stdin, autocommit; includes Python row generation + pipe; fsync=on synchronous_commit=on"
+    },
+    {
+      "engine": "postgres",
+      "scale": 10000000,
+      "workload": "index_build",
+      "ops": 1,
+      "secs": 5.240641,
+      "ops_per_s": 0.2,
+      "p50_us": 5240641.1,
+      "p95_us": 5240641.1,
+      "p99_us": 5240641.1,
+      "notes": "CREATE INDEX items_grp ON items(grp) via psql (includes psql process start)"
+    },
+    {
+      "engine": "postgres",
+      "scale": 10000000,
+      "workload": "point_read_pk",
+      "ops": 2000,
+      "secs": 0.090428,
+      "ops_per_s": 22117.1,
+      "p50_us": 27.0,
+      "p95_us": 40.0,
+      "p99_us": 77.0,
+      "notes": "pgbench -c1 -t2000 prepared protocol, unix socket; wall time incl. client start; pgbench-reported tps=33086.289042; latencies from --log (2000 txns)"
+    },
+    {
+      "engine": "postgres",
+      "scale": 10000000,
+      "workload": "index_scan_grp_count",
+      "ops": 200,
+      "secs": 1.920061,
+      "ops_per_s": 104.2,
+      "p50_us": 9041.0,
+      "p95_us": 11432.0,
+      "p99_us": 15350.0,
+      "notes": "pgbench -c1 -t200 prepared protocol, unix socket; wall time incl. client start; pgbench-reported tps=105.826489; latencies from --log (200 txns)"
+    },
+    {
+      "engine": "postgres",
+      "scale": 10000000,
+      "workload": "range_scan_1000",
+      "ops": 30,
+      "secs": 0.043292,
+      "ops_per_s": 693.0,
+      "p50_us": 331.0,
+      "p95_us": 423.0,
+      "p99_us": 1631.0,
+      "notes": "pgbench -c1 -t30 prepared protocol, unix socket; wall time incl. client start; pgbench-reported tps=2635.509093; latencies from --log (30 txns)"
+    },
+    {
+      "engine": "postgres",
+      "scale": 10000000,
+      "workload": "group_by",
+      "ops": 3,
+      "secs": 3.020939,
+      "ops_per_s": 1.0,
+      "p50_us": 994979.0,
+      "p95_us": 1006031.0,
+      "p99_us": 1006031.0,
+      "notes": "pgbench -c1 -t3 prepared protocol, unix socket; wall time incl. client start; pgbench-reported tps=1.003052; latencies from --log (3 txns)"
+    },
+    {
+      "engine": "postgres",
+      "scale": 10000000,
+      "workload": "join_group_by",
+      "ops": 3,
+      "secs": 4.939055,
+      "ops_per_s": 0.6,
+      "p50_us": 1635807.0,
+      "p95_us": 1676026.0,
+      "p99_us": 1676026.0,
+      "notes": "pgbench -c1 -t3 prepared protocol, unix socket; wall time incl. client start; pgbench-reported tps=0.612197; latencies from --log (3 txns)"
+    },
+    {
+      "engine": "postgres",
+      "scale": 10000000,
+      "workload": "concurrent_readers_4",
+      "ops": 8000,
+      "secs": 0.184867,
+      "ops_per_s": 43274.4,
+      "p50_us": 28.0,
+      "p95_us": 63.0,
+      "p99_us": 98.0,
+      "notes": "pgbench -c4 -t2000 prepared protocol, unix socket; wall time incl. client start; pgbench-reported tps=71025.880055; latencies from --log (8000 txns)"
+    },
+    {
+      "engine": "postgres",
+      "scale": 10000000,
+      "workload": "mixed_90r_10w",
+      "ops": 2000,
+      "secs": 2.899925,
+      "ops_per_s": 689.7,
+      "p50_us": 33.0,
+      "p95_us": 10348.0,
+      "p99_us": 25831.0,
+      "notes": "pgbench -c1 -t2000 prepared protocol, unix socket; wall time incl. client start; pgbench-reported tps=706.674826; latencies from --log (2000 txns); weighted script choice 9:1 = expected 90/10, exact read/write counts not fixed"
+    },
+    {
+      "engine": "postgres",
+      "scale": 10000000,
+      "workload": "concurrent_writers_4",
+      "ops": 1000,
+      "secs": 8.716839,
+      "ops_per_s": 114.7,
+      "p50_us": 21446.0,
+      "p95_us": 59858.0,
+      "p99_us": 83957.0,
+      "notes": "pgbench -c4 -t250 prepared protocol, unix socket; wall time incl. client start; pgbench-reported tps=115.151416; latencies from --log (1000 txns)"
+    },
+    {
+      "engine": "postgres",
+      "scale": 10000000,
+      "workload": "concurrent_mixed_2r2w",
+      "ops": 4500,
+      "secs": 10.218259,
+      "ops_per_s": 440.4,
+      "p50_us": 25.0,
+      "p95_us": 42902.0,
+      "p99_us": 69257.0,
+      "notes": "two concurrent pgbench processes: 2 readers x 2000 + 2 writers x 250 (disjoint halves); wall time of both"
+    },
+    {
+      "engine": "postgres",
+      "scale": 10000000,
+      "workload": "point_update_autocommit",
+      "ops": 500,
+      "secs": 7.383698,
+      "ops_per_s": 67.7,
+      "p50_us": 10600.0,
+      "p95_us": 27941.0,
+      "p99_us": 38726.0,
+      "notes": "pgbench -c1 -t500 prepared protocol, unix socket; wall time incl. client start; pgbench-reported tps=68.003026; latencies from --log (500 txns)"
+    },
+    {
+      "engine": "postgres",
+      "scale": 10000000,
+      "workload": "txn_1row",
+      "ops": 200,
+      "secs": 2.965729,
+      "ops_per_s": 67.4,
+      "p50_us": 10818.0,
+      "p95_us": 26235.0,
+      "p99_us": 31537.0,
+      "notes": "pgbench -c1 -t200 prepared protocol, unix socket; wall time incl. client start; pgbench-reported tps=68.132654; latencies from --log (200 txns); BEGIN/INSERT(1 row via sequence)/COMMIT; SQL shape differs from parameterised insert in embedded engines"
+    },
+    {
+      "engine": "postgres",
+      "scale": 10000000,
+      "workload": "txn_10row",
+      "ops": 100,
+      "secs": 1.195634,
+      "ops_per_s": 83.6,
+      "p50_us": 11037.0,
+      "p95_us": 13550.0,
+      "p99_us": 15195.0,
+      "notes": "pgbench -c1 -t100 prepared protocol, unix socket; wall time incl. client start; pgbench-reported tps=85.859019; latencies from --log (100 txns); BEGIN/10x INSERT(1 row via sequence)/COMMIT"
+    },
+    {
+      "engine": "postgres",
+      "scale": 10000000,
+      "workload": "recovery_reopen",
+      "ops": 1,
+      "secs": 2.304337,
+      "ops_per_s": 0.4,
+      "p50_us": 2304337.0,
+      "p95_us": 2304337.0,
+      "p99_us": 2304337.0,
+      "notes": "pg_ctl restart (clean, fast shutdown) + psql COUNT(*); recovered_count=10001200 (loaded 10000000 + 1200 txn rows); not crash recovery"
+    },
+    {
+      "engine": "postgres",
+      "scale": 10000000,
+      "kind": "meta",
+      "rss_kb": 235872,
+      "rss_peak_kb": 235872,
+      "disk_bytes": 985005079,
+      "recovery_ms": 2304.337,
+      "checksum_count": 10000000,
+      "checksum_sum": 499995000000,
+      "notes": "rss = sum of VmRSS over postmaster process tree before restart; rss_peak = sum of VmHWM (upper bound, peaks may not coincide); disk_bytes = pg_database_size('bench'); whole cluster dir (incl. system catalogs + WAL) = 2065850548 bytes; settings fsync/synchronous_commit/shared_buffers/version=on|on|128MB|16.16 (Ubuntu 16.16-0ubuntu0.24.04.1); ANALYZE run untimed after index build; cluster location: --pg-workdir /home/hatch/workspace/evora-db/benchmarks/.perf-pg"
+    }
+  ],
+  "checksum_checks": [
+    {
+      "scale": 10000000,
+      "expected_count": 10000000,
+      "expected_sum": 499995000000,
+      "per_engine": {
+        "sqlite": {
+          "checksum_count": 10000000,
+          "checksum_sum": 499995000000
+        },
+        "postgres": {
+          "checksum_count": 10000000,
+          "checksum_sum": 499995000000
+        }
+      },
+      "match": true,
+      "note": "all engines with a meta record agree with each other and with the analytic expected checksum"
+    }
+  ]
+}

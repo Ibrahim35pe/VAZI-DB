@@ -217,12 +217,14 @@ Primary→standby: `HELLO_OK(16)` primary_id, epoch, per-database seq;
 - Loopback-tested only; not multi-host, not WAN-latency tested. Sync
   ack latency is one apply round-trip per write transaction, and writes
   to one database serialize through the replication write lock.
-- Snapshot transfer holds the per-database write lock while the dump is
-  taken and sent, so writes to that database wait for initial sync of a
-  new standby to finish.
-- The replication log grows without bound (no pruning/compaction yet);
-  snapshot resync is the way to reset a standby, and primary disk usage
-  must be monitored.
+- Snapshot capture (dump + LSN) still happens under the per-database
+  write lock, but chunks are sent after the lock is released, so
+  writes continue during transmission (Phase 3 WP-5). The in-memory
+  dump capture itself still blocks writes briefly.
+- The replication log is pruned up to the lowest LSN confirmed by
+  every registered standby (see Phase 3 section below); a standby
+  that never returns blocks pruning past its last ack until it is
+  unregistered, so primary disk usage still needs monitoring.
 - Manual promotion only; fencing is best-effort (see above). For
   automatic failover use consensus mode instead.
 - One primary per database set; no multi-primary, no cascading standbys
@@ -231,3 +233,39 @@ Primary→standby: `HELLO_OK(16)` primary_id, epoch, per-database seq;
   snapshots, identities/blobs/migrations not replicated).
 - A sync write that times out is committed on the primary (documented
   above); clients must not blindly retry non-idempotent writes.
+
+
+## Phase 3 additions (LSN, pruning, timeline, safe promotion)
+
+- **LSN naming.** The per-database `seq` is the LSN; admin status
+  exposes `*_lsn` fields additively next to the existing `*_seq`.
+- **Log pruning.** Entries are pruned only up to the lowest LSN
+  confirmed applied by every registered standby for that database,
+  minus `replication_log_prune_margin_entries` (default 0), always
+  keeping at least `replication_log_retention_entries` recent
+  entries (default 1024). Configure via config file,
+  `VAZI_REPLICATION_LOG_RETENTION_ENTRIES` /
+  `VAZI_REPLICATION_LOG_PRUNE_MARGIN_ENTRIES`, or
+  `--replication-log-retention-entries` /
+  `--replication-log-prune-margin-entries`. A standby returning
+  behind the pruned base is forced into an explicit snapshot
+  resync, never silently merged. Unregistering a dead standby is
+  what lets pruning move past its last ack.
+- **Timeline.** Each promotion opens a timeline (new epoch)
+  recording parent epoch and fork LSN/hash per database; rejoin
+  verifies the fork point against the hash chain.
+- **Safer manual promotion.** Before promoting, the standby probes
+  the old primary: promotion is refused when the standby is behind
+  the old primary's committed LSN, when its history diverges, or
+  while apply is paused. Disaster recovery can override the
+  lag/paused refusal explicitly with `{"force": true}` on
+  `POST /v1/admin/replication/promote` (admin-only, audited as
+  `forced=true`); divergence is never overridden. If the old
+  primary is unreachable, promotion proceeds only with no known
+  lag and the response states plainly that the old primary may
+  still accept writes until fenced — that split-brain window is
+  inherent to manual promotion; automatic failover with
+  split-brain safety is consensus mode.
+
+Proof level remains loopback / multiple processes on one host;
+not multi-host or WAN tested (see `docs/MULTI_HOST_TEST_PLAN.md`).

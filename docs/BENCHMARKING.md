@@ -132,7 +132,14 @@ Two layers, both using the existing `VAZI_FAULT_POINT` /
   end); and a repeated SIGKILL loop against the server verifying no
   acknowledged batch is lost and no batch is ever partial.
 
+The hook is behind the opt-in `fault-injection` Cargo feature (off by
+default; production builds compile `fault_point` to a no-op that never
+reads the environment), so build the binaries under test with it and run
+the Rust fault tests explicitly:
+
 ```bash
+cargo build --release -p vazi-cli -p vazi-server --features fault-injection
+cargo test -p vazi-cli --features fault-injection --test phase_c_fault
 python3 benchmarks/fault_injection.py            # --kill-rounds N to vary
 python3 benchmarks/soak.py                       # --duration/--writers/--readers
 ./fuzz/run.sh                                    # parser fuzz, fixed seeds

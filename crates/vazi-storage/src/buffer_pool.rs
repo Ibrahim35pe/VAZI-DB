@@ -96,6 +96,16 @@ impl EncHeader {
             t_cost: u32_at(base + 4),
             p_lanes: u32_at(base + 8),
         };
+        // Stored KDF parameters are untrusted input (corrupt or
+        // crafted file): cap them before any key derivation so
+        // opening a database cannot be turned into a huge
+        // allocation / multi-minute Argon2 run.
+        params.validate().map_err(|e| {
+            VaziError::corrupt(format!(
+                "encrypted data file: KDF parameters out of accepted range ({})",
+                e.message
+            ))
+        })?;
         let check_at = base + 12;
         let sealed_len =
             u16::from_le_bytes(raw[check_at..check_at + 2].try_into().unwrap()) as usize;
@@ -188,47 +198,89 @@ fn read_slot(file: &mut File, key: Option<&AeadKey>, id: PageId) -> Result<Vec<u
 }
 
 /// Prove every complete page in the file is intact before a torn
-/// trailing partial page is truncated away at open: page 0 must be a
-/// CRC-valid Meta page (or there are no complete pages at all — a
-/// fresh database whose first write tore, holding no commits), and
-/// every other complete page must be all-zero (allocated, never
-/// written) or CRC-valid (AEAD-valid too when encrypted). The one
-/// exception mirrors the open scan: a plaintext Index page with a
-/// bad CRC is derived data the caller quarantines and rebuilds, so
-/// it does not block recovery. Returns the reason on failure.
+/// trailing partial page is truncated away at open. Dual meta: at
+/// least one meta copy must be CRC-valid — the primary (page 0) or
+/// the alternate meta page (a Meta page carrying the dual-meta
+/// marker) — so a corrupt/torn copy does not block recovery from
+/// the healthy one; if both copies are unreadable the open refuses
+/// (unless every page is zero: a fresh database whose first meta
+/// flush tore, holding no commits). Every non-meta complete page
+/// must be all-zero (allocated, never written) or CRC-valid (AEAD-
+/// valid too when encrypted). The one exception mirrors the open
+/// scan: a plaintext Index page with a bad CRC is derived data the
+/// caller quarantines and rebuilds, so it does not block recovery.
+/// An encrypted page that fails AEAD cannot be classified, so only
+/// page 0 gets the meta-copy exemption there; a corrupt encrypted
+/// alternate copy plus a torn tail refuses conservatively rather
+/// than risk truncating over corrupt heap data. Returns the reason
+/// on failure.
 fn verify_complete_pages(
     file: &mut File,
     key: Option<&AeadKey>,
     page_count: u64,
 ) -> std::result::Result<(), String> {
-    let mut meta_is_zero = false;
+    let mut primary_ok = false;
+    let mut alt_ok = false;
+    let mut any_nonzero = false;
+    let mut meta_err: Option<String> = None;
+    let mut other_err: Option<String> = None;
     for pid in 0..page_count {
         let id = PageId(pid);
-        let img = read_slot(file, key, id).map_err(|e| e.message)?;
-        if page::is_zero_page(&img) {
-            if pid == 0 {
-                // Fresh database whose first meta flush tore:
-                // recoverable only if every other complete page is
-                // also zero (no checkpointed data can exist yet);
-                // WAL replay then restores any committed work.
-                meta_is_zero = true;
+        let img = match read_slot(file, key, id) {
+            Ok(img) => img,
+            Err(e) => {
+                any_nonzero = true;
+                if pid == 0 {
+                    meta_err.get_or_insert(e.message);
+                } else {
+                    other_err.get_or_insert(e.message);
+                }
+                continue;
             }
+        };
+        if page::is_zero_page(&img) {
             continue;
         }
-        if meta_is_zero {
-            return Err("page 0 is a zero page but later pages hold data (meta lost)".to_string());
-        }
-        if let Err(e) = page::verify(&img, id) {
-            if key.is_none() && matches!(page::page_type(&img), Ok(PageType::Index)) {
-                continue; // derived index page: quarantined at open
+        any_nonzero = true;
+        match page::verify(&img, id) {
+            Ok(()) => match page::page_type(&img) {
+                Ok(PageType::Meta) if pid == 0 => primary_ok = true,
+                Ok(PageType::Meta) if page::has_dual_meta_marker(&img) => alt_ok = true,
+                Ok(PageType::Meta) => {
+                    meta_err.get_or_insert_with(|| {
+                        format!("page {pid}: meta page without dual-meta marker")
+                    });
+                }
+                _ if pid == 0 => {
+                    meta_err.get_or_insert_with(|| "page 0 is not a meta page".to_string());
+                }
+                _ => {}
+            },
+            Err(e) => {
+                if key.is_none() && matches!(page::page_type(&img), Ok(PageType::Index)) {
+                    continue; // derived index page: quarantined at open
+                }
+                let is_meta_copy = pid == 0
+                    || (matches!(page::page_type(&img), Ok(PageType::Meta))
+                        && page::has_dual_meta_marker(&img));
+                if is_meta_copy {
+                    meta_err.get_or_insert(e.message);
+                } else {
+                    other_err.get_or_insert(e.message);
+                }
             }
-            return Err(e.message);
-        }
-        if pid == 0 && !matches!(page::page_type(&img), Ok(PageType::Meta)) {
-            return Err("page 0 is not a meta page".to_string());
         }
     }
-    Ok(())
+    if let Some(reason) = other_err {
+        return Err(reason);
+    }
+    if primary_ok || alt_ok || !any_nonzero {
+        return Ok(());
+    }
+    Err(format!(
+        "both meta copies are unreadable ({})",
+        meta_err.unwrap_or_else(|| "meta page missing".to_string())
+    ))
 }
 
 /// Owns the data file: random-access verified page reads/writes.
@@ -824,6 +876,13 @@ impl BufferPool {
         self.pm.sync()
     }
 
+    /// fsync the data file without flushing (dual-meta persist
+    /// syncs between the alternate and primary copy writes so a
+    /// crash can tear at most one of them).
+    pub fn sync(&mut self) -> Result<()> {
+        self.pm.sync()
+    }
+
     pub fn fetch_unverified(&mut self, id: PageId) -> Result<Vec<u8>> {
         if let Some(f) = self.frames.get(&id) {
             return Ok(f.data.clone());
@@ -1057,5 +1116,46 @@ mod tests {
             ENC_HEADER_SIZE + ENC_PAGE_SLOT
         );
         page::verify(&pm.read_page(p0).unwrap(), p0).unwrap();
+    }
+    #[test]
+    fn torn_tail_with_corrupt_primary_recovers_via_alt_meta() {
+        // Dual meta at the page-manager level: primary corrupt +
+        // valid alternate + torn trailing partial page truncates
+        // the tail; both copies corrupt refuses, untouched.
+        let (path, mut pm) = temp_pm("torn-dual-meta");
+        let p0 = pm.allocate_page().unwrap();
+        let mut primary = page::new_page(p0, PageType::Meta);
+        primary[104..112].copy_from_slice(&1u64.to_le_bytes());
+        primary[page::DUAL_META_MARKER_OFFSET..page::DUAL_META_MARKER_OFFSET + 8]
+            .copy_from_slice(page::DUAL_META_MARKER);
+        pm.write_page(p0, &primary).unwrap();
+        let p1 = pm.allocate_page().unwrap();
+        let mut alt = page::new_page(p1, PageType::Meta);
+        alt[104..112].copy_from_slice(&1u64.to_le_bytes());
+        alt[page::DUAL_META_MARKER_OFFSET..page::DUAL_META_MARKER_OFFSET + 8]
+            .copy_from_slice(page::DUAL_META_MARKER);
+        pm.write_page(p1, &alt).unwrap();
+        let p2 = pm.allocate_page().unwrap();
+        pm.write_page(p2, &page::new_page(p2, PageType::Heap))
+            .unwrap();
+        pm.sync().unwrap();
+        drop(pm);
+
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[500] ^= 0xFF; // corrupt primary meta copy
+        bytes.extend_from_slice(&[0xAB; 2000]); // torn tail
+        std::fs::write(&path, &bytes).unwrap();
+        let pm = PageManager::open(&path).unwrap();
+        assert_eq!(pm.recovered_torn_bytes(), 2000);
+        assert_eq!(pm.page_count(), 3);
+        drop(pm);
+
+        // Both copies corrupt + torn tail: refuse, untouched.
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[PAGE_SIZE + 500] ^= 0xFF; // corrupt alternate copy
+        bytes.extend_from_slice(&[0xCD; 1000]);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(PageManager::open(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 }

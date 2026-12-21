@@ -130,17 +130,41 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Random bytes from the OS RNG (`/dev/urandom` on Unix). Falls back to a
-/// time/pid xorshift only if the OS RNG is unavailable — that fallback is
-/// NOT cryptographic and is logged by callers via the returned flag.
-pub fn random_bytes(n: usize) -> (Vec<u8>, bool) {
-    use std::io::Read;
-    let mut buf = vec![0u8; n];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        if f.read_exact(&mut buf).is_ok() {
-            return (buf, true);
-        }
+/// Cryptographic random bytes from the OS RNG only (`/dev/urandom`
+/// on Unix). Returns `None` when the OS RNG is unavailable — callers
+/// generating secrets, tokens or unguessable ids MUST fail closed on
+/// `None`, never substitute a weaker source. On non-Unix targets
+/// this build has no OS-RNG binding yet, so it always returns
+/// `None` (compiles everywhere; secret generation refuses rather
+/// than degrading — same policy as `vazi_crypto::random_bytes`).
+pub fn try_random_bytes(n: usize) -> Option<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut buf = vec![0u8; n];
+        let mut f = std::fs::File::open("/dev/urandom").ok()?;
+        f.read_exact(&mut buf).ok()?;
+        Some(buf)
     }
+    #[cfg(not(unix))]
+    {
+        let _ = n;
+        None
+    }
+}
+
+/// Random bytes, preferring the OS RNG. Falls back to a time/pid
+/// xorshift only if the OS RNG is unavailable — that fallback is NOT
+/// cryptographic (predictable from time+pid) and must never be used
+/// for secrets, tokens or unguessable ids; use
+/// [`try_random_bytes`] and fail closed there. Kept for
+/// non-security uses (jitter, sampling) and API compatibility; the
+/// returned flag says whether the OS RNG served the request.
+pub fn random_bytes(n: usize) -> (Vec<u8>, bool) {
+    if let Some(buf) = try_random_bytes(n) {
+        return (buf, true);
+    }
+    let mut buf = vec![0u8; n];
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
@@ -226,5 +250,10 @@ mod tests {
         let (a, os) = random_bytes(16);
         assert_eq!(a.len(), 16);
         assert!(os, "OS RNG expected on this platform");
+        // Secret-grade path: OS RNG only, distinct draws.
+        let x = try_random_bytes(32).expect("OS RNG expected on this platform");
+        let y = try_random_bytes(32).unwrap();
+        assert_eq!(x.len(), 32);
+        assert_ne!(x, y);
     }
 }

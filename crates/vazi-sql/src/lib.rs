@@ -365,8 +365,9 @@ impl VaziDb {
         // Encryption at rest is opt-in via environment for every entry
         // point (server, CLI, embedded): VAZI_ENCRYPTION_PASSPHRASE or
         // VAZI_ENCRYPTION_KEY_HEX. Unset = plaintext (documented
-        // default). An encrypted database opened without it fails.
-        let encryption = vazi_storage::DatabaseConfig::encryption_from_env();
+        // default); set-but-invalid is an error, never silent
+        // plaintext. An encrypted database opened without it fails.
+        let encryption = vazi_storage::DatabaseConfig::encryption_from_env()?;
         Self::open_named_with_encryption(dir, database_name, encryption)
     }
 
@@ -405,6 +406,8 @@ impl VaziDb {
         let config = vazi_storage::DatabaseConfig {
             encryption,
             max_record_bytes,
+            buffer_pool_pages: vazi_storage::DatabaseConfig::buffer_pool_pages_from_env(),
+            wal_compression: vazi_storage::DatabaseConfig::wal_compression_from_env(),
             ..vazi_storage::DatabaseConfig::default()
         };
         let engine = Arc::new(MvccEngine::open_with_config(dir, config)?);
@@ -830,6 +833,46 @@ impl VaziDb {
     /// optionally filtered by table, oldest first, at most `limit`.
     pub fn changes_since(&self, since: u64, table: Option<&str>, limit: usize) -> Vec<ChangeEvent> {
         self.change_log.since(since, table, limit)
+    }
+
+    /// Grant-filter change events for one identity: restricted
+    /// users (and non-admins under strict_permissions) only receive
+    /// events on tables/columns they hold SELECT on, so the change
+    /// feed cannot bypass table/column grants. Admins and
+    /// unrestricted users get the events unchanged (role baseline).
+    /// Callers must still advance their resume cursor past filtered
+    /// events.
+    pub fn filter_changes_for(
+        &self,
+        user: &str,
+        is_admin: bool,
+        events: Vec<ChangeEvent>,
+    ) -> Vec<ChangeEvent> {
+        if is_admin {
+            return events;
+        }
+        let strict = self.catalog_snapshot().strict_permissions;
+        let meta = self.meta.lock().unwrap();
+        events
+            .into_iter()
+            .filter(|event| {
+                let mut columns: Vec<String> =
+                    event.row.iter().map(|(name, _)| name.clone()).collect();
+                if let Some((pk, _)) = &event.pk {
+                    if !columns.iter().any(|c| c.eq_ignore_ascii_case(pk)) {
+                        columns.push(pk.clone());
+                    }
+                }
+                grants::change_event_visible(
+                    &meta.grants,
+                    strict,
+                    user,
+                    is_admin,
+                    &event.table,
+                    &columns,
+                )
+            })
+            .collect()
     }
 
     /// Like `changes_since` but blocks up to `timeout` for new events

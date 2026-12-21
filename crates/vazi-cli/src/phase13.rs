@@ -47,6 +47,38 @@
 //! `base_lsn + 1` (a checkpoint truncated the intervening frames)
 //! is rejected instead of silently restoring a state with missing
 //! transactions.
+//!
+//! Phase 5 additions:
+//! - **Streaming blobs in full backups**: `backup create` and hot
+//!   backup copy every committed blob pair (`blobs/<id>.blob` +
+//!   `blobs/<id>.meta.json`; incomplete uploads under
+//!   `blobs/uploads/` are excluded) into `<backup>/blobs/`, list
+//!   them in `files=` with backup-relative paths (so SHA256SUMS
+//!   and `--encrypt` cover them), and record `blobs=<count>,<bytes>`
+//!   in the manifest. Verify/restore check pair completeness and
+//!   each blob's CRC-32 against its metadata. A full backup whose
+//!   manifest has no `blobs=` line predates this: verify/restore
+//!   print an explicit warning that it contains no blobs (rows may
+//!   reference blob ids that will not exist after restore) instead
+//!   of silently succeeding. Incremental backups and WAL archives
+//!   still carry no blobs.
+//! - **Blob PITR semantics**: blob commits stamp `commit_lsn`
+//!   (engine LSN at commit) into the metadata. `restore
+//!   --target-lsn N` excludes blobs stamped after N; unstamped
+//!   blobs (committed before the stamp existed) are kept with a
+//!   warning. This is not full PITR consistency for blobs: blobs
+//!   committed after the base backup are not in it (missing), and
+//!   blobs deleted after the base backup reappear (no deferred-
+//!   deletion log). Restore prints this limit whenever WAL
+//!   archives/incrementals or a target LSN are involved.
+//! - **Safe restore**: the manifest `format=`/`vazi_version=` are
+//!   checked before anything is copied (unknown format, a version
+//!   newer than this binary, or a different major version are
+//!   refused), checksums and blob pairs are verified up front, and
+//!   the restore is built in a staging directory next to the
+//!   destination and swapped into place only after the query
+//!   proof passes — a failed restore never touches the existing
+//!   destination.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -362,9 +394,138 @@ fn read_manifest(dir: &Path) -> Result<HashMap<String, String>, String> {
         .collect())
 }
 
+/// Refuse backups this binary cannot safely interpret, before any
+/// file is copied: unknown `format=`, a missing/unparseable
+/// `vazi_version=`, a different major version, or a version newer
+/// than this binary (its format may have changed in ways this
+/// binary does not know). Older-or-equal versions with the same
+/// major are accepted — that is the upgrade path.
+fn check_backup_compat(manifest: &HashMap<String, String>) -> Result<(), String> {
+    match manifest.get("format").map(|v| v.as_str()) {
+        Some("vazi-backup-v1") => {}
+        other => {
+            return Err(format!(
+                "unsupported backup format {:?} (this binary reads format=vazi-backup-v1); refusing to restore/verify",
+                other.unwrap_or("<missing>")
+            ));
+        }
+    }
+    let parse = |text: &str| -> Option<(u64, u64, u64)> {
+        let mut parts = text.trim().split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        let patch = parts
+            .next()
+            .map(|p| p.split(['-', '+']).next().unwrap_or(p))
+            .unwrap_or("0")
+            .parse()
+            .ok()?;
+        Some((major, minor, patch))
+    };
+    let version_text = manifest
+        .get("vazi_version")
+        .ok_or("backup manifest has no vazi_version; refusing to restore/verify a backup of unknown origin")?;
+    let version = parse(version_text).ok_or_else(|| {
+        format!("backup manifest vazi_version={version_text:?} is not a version; refusing")
+    })?;
+    let current = parse(env!("CARGO_PKG_VERSION")).expect("own version parses");
+    if version.0 != current.0 {
+        return Err(format!(
+            "backup was created by VAZI {version_text} (major {}) but this binary is {} (major {}); refusing an incompatible restore",
+            version.0,
+            env!("CARGO_PKG_VERSION"),
+            current.0
+        ));
+    }
+    if version > current {
+        return Err(format!(
+            "backup was created by newer VAZI {version_text} but this binary is {}; upgrade VAZI before restoring it",
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+    Ok(())
+}
+
+/// Parse the manifest `blobs=<count>,<bytes>` line. `Ok(None)` =
+/// the field is absent: a full backup taken before blobs were
+/// included (callers warn explicitly), or an incremental (which
+/// never carries blobs).
+fn parse_blobs_field(manifest: &HashMap<String, String>) -> Result<Option<(usize, u64)>, String> {
+    match manifest.get("blobs") {
+        None => Ok(None),
+        Some(text) => {
+            let (count, bytes) = text.split_once(',').ok_or_else(|| {
+                format!("manifest blobs={text:?} is malformed (want <count>,<bytes>)")
+            })?;
+            Ok(Some((
+                count
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("manifest blobs={text:?} has a bad count"))?,
+                bytes
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("manifest blobs={text:?} has a bad byte total"))?,
+            )))
+        }
+    }
+}
+
+const OLD_BACKUP_NO_BLOBS_WARNING: &str = "WARNING: this backup's manifest has no blobs= line — it was taken before streaming blobs were included in backups, so it contains NO blobs; rows referencing blob ids will point at blobs that do not exist after restore";
+
+/// Verify the blob pairs of a materialized (decrypted if needed)
+/// backup against its manifest: pair completeness, per-blob
+/// size + CRC-32 vs metadata, count/byte totals, and that the
+/// manifest `files=` list names exactly those pairs. Returns the
+/// verified metadata, or `None` for a pre-blobs backup.
+fn verify_backup_blobs(
+    materialized: &Path,
+    manifest: &HashMap<String, String>,
+) -> Result<Option<Vec<vazi_server::blob::BlobMeta>>, String> {
+    let Some((count, bytes)) = parse_blobs_field(manifest)? else {
+        return Ok(None);
+    };
+    let metas = vazi_server::blob::verify_blob_pairs(&materialized.join("blobs"))
+        .map_err(|e| format!("blob verification failed: {e}"))?;
+    let actual_bytes: u64 = metas.iter().map(|m| m.size).sum();
+    if metas.len() != count || actual_bytes != bytes {
+        return Err(format!(
+            "manifest says blobs={count},{bytes} but the backup holds {} blob(s), {actual_bytes} byte(s); the backup is incomplete or tampered",
+            metas.len()
+        ));
+    }
+    // files= must name exactly these pairs (stored names may carry
+    // the .enc suffix in an encrypted backup's manifest).
+    let listed: std::collections::BTreeSet<String> = manifest
+        .get("files")
+        .cloned()
+        .unwrap_or_default()
+        .split(',')
+        .filter(|n| !n.is_empty())
+        .map(|n| n.strip_suffix(".enc").unwrap_or(n).to_string())
+        .filter(|n| n.starts_with("blobs/"))
+        .collect();
+    let expected: std::collections::BTreeSet<String> = metas
+        .iter()
+        .flat_map(|m| {
+            [
+                format!("blobs/{}.blob", m.id),
+                format!("blobs/{}.meta.json", m.id),
+            ]
+        })
+        .collect();
+    if listed != expected {
+        return Err(format!(
+            "manifest files= blob entries {listed:?} do not match the blob pairs in the backup {expected:?}; refusing"
+        ));
+    }
+    Ok(Some(metas))
+}
+
 /// Verify SHA256SUMS; returns manifest on success.
 fn verify_checksums(dir: &Path) -> Result<HashMap<String, String>, String> {
     let manifest = read_manifest(dir)?;
+    check_backup_compat(&manifest)?;
     let sums = std::fs::read_to_string(dir.join("SHA256SUMS"))
         .map_err(|_| format!("no SHA256SUMS in {}", dir.display()))?;
     let mut checked = 0usize;
@@ -500,6 +661,10 @@ fn materialize_backup(
             let key =
                 vazi_crypto::derive_key(&passphrase, &salt, vazi_crypto::Argon2Params::default())
                     .map_err(|e| e.to_string())?;
+            // Blob payloads live under blobs/ in the backup.
+            if let Some(parent) = tmp.join(plain_name).parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
             let dst = std::fs::File::create(tmp.join(plain_name)).map_err(|e| e.to_string())?;
             vazi_crypto::open_stream(&key, &header, src, dst).map_err(|e| {
                 format!("decrypt {name} failed (wrong VAZI_BACKUP_PASSPHRASE?): {e}")
@@ -609,7 +774,7 @@ fn backup_incremental(
         ),
     );
     println!(
-        "incremental backup created at {} base_lsn={through} through_lsn={new_through} wal_bytes={} encrypted={encrypt}",
+        "incremental backup created at {} base_lsn={through} through_lsn={new_through} wal_bytes={} encrypted={encrypt} (incrementals carry no blobs; blobs come from the full base backup)",
         backup_dir.display(),
         segment.len()
     );
@@ -720,6 +885,22 @@ fn backup_create(data_dir: &Path, backup_dir: &Path, encrypt: bool) -> CmdResult
     copied.push("logical.sql".into());
     copied.push("schema.sql".into());
 
+    // Committed streaming blobs (pairs only; uploads/ excluded and
+    // incomplete half-pairs reported, never silently archived).
+    // Listed in files= with backup-relative paths, so SHA256SUMS
+    // and --encrypt cover them like every other payload file.
+    let blobs =
+        vazi_server::blob::copy_committed_pairs(&data_dir.join("blobs"), &backup_dir.join("blobs"))
+            .map_err(|e| format!("copy blobs: {e}"))?;
+    if blobs.skipped_incomplete > 0 {
+        eprintln!(
+            "WARNING: {} incomplete blob pair(s) in {} were excluded from the backup (crash mid-commit, or a server is still running against this data dir)",
+            blobs.skipped_incomplete,
+            data_dir.join("blobs").display()
+        );
+    }
+    copied.extend(blobs.files.iter().cloned());
+
     let stored = if encrypt {
         let pass = backup_passphrase().ok_or("--encrypt needs VAZI_BACKUP_PASSPHRASE set")?;
         seal_backup_files(backup_dir, &copied, &pass)?
@@ -727,9 +908,11 @@ fn backup_create(data_dir: &Path, backup_dir: &Path, encrypt: bool) -> CmdResult
         copied
     };
     let manifest = format!(
-        "format=vazi-backup-v1\ntype=full\ncreated_at_micros={}\ndatabase={database}\nbase_lsn={base_lsn}\nthrough_lsn={base_lsn}\nschema_revision={revision}\nencrypted={encrypt}\nvazi_version={}\nfiles={}\n",
+        "format=vazi-backup-v1\ntype=full\ncreated_at_micros={}\ndatabase={database}\nbase_lsn={base_lsn}\nthrough_lsn={base_lsn}\nschema_revision={revision}\nencrypted={encrypt}\nvazi_version={}\nblobs={},{}\nfiles={}\n",
         now_micros(),
         env!("CARGO_PKG_VERSION"),
+        blobs.count,
+        blobs.bytes,
         stored.join(",")
     );
     std::fs::write(backup_dir.join("manifest.txt"), manifest).map_err(|e| e.to_string())?;
@@ -737,8 +920,10 @@ fn backup_create(data_dir: &Path, backup_dir: &Path, encrypt: bool) -> CmdResult
     summed.push("manifest.txt".into());
     write_checksums(backup_dir, &summed)?;
     println!(
-        "backup created at {} base_lsn={base_lsn} schema_revision={revision} encrypted={encrypt} files={}",
+        "backup created at {} base_lsn={base_lsn} schema_revision={revision} encrypted={encrypt} blobs={} blob_bytes={} files={}",
         backup_dir.display(),
+        blobs.count,
+        blobs.bytes,
         stored.join(",")
     );
     Ok(())
@@ -763,7 +948,7 @@ fn backup_list(root: &Path) -> CmdResult {
         if let Ok(manifest) = read_manifest(&path) {
             found += 1;
             println!(
-                "{} database={} base_lsn={} schema_revision={} created_at_micros={}",
+                "{} database={} base_lsn={} schema_revision={} blobs={} created_at_micros={}",
                 path.display(),
                 manifest.get("database").map(|s| s.as_str()).unwrap_or("?"),
                 manifest.get("base_lsn").map(|s| s.as_str()).unwrap_or("?"),
@@ -771,6 +956,10 @@ fn backup_list(root: &Path) -> CmdResult {
                     .get("schema_revision")
                     .map(|s| s.as_str())
                     .unwrap_or("?"),
+                manifest
+                    .get("blobs")
+                    .map(|s| s.as_str())
+                    .unwrap_or("none(pre-blobs)"),
                 manifest
                     .get("created_at_micros")
                     .map(|s| s.as_str())
@@ -796,7 +985,7 @@ fn backup_verify(backup_dir: &Path) -> CmdResult {
             let _ = std::fs::remove_dir_all(&materialized);
         }
         println!(
-            "incremental backup OK {} base_lsn={} through_lsn={} wal_segment_bytes={frames} checksums verified (restore with its full backup to query-prove)",
+            "incremental backup OK {} base_lsn={} through_lsn={} wal_segment_bytes={frames} checksums verified (restore with its full backup to query-prove; incrementals carry no blobs)",
             backup_dir.display(),
             manifest.get("base_lsn").map(|v| v.as_str()).unwrap_or("?"),
             manifest.get("through_lsn").map(|v| v.as_str()).unwrap_or("?"),
@@ -804,6 +993,20 @@ fn backup_verify(backup_dir: &Path) -> CmdResult {
         return Ok(());
     }
     let (materialized, owned) = materialize_backup(backup_dir, &manifest)?;
+    // Blob pairs: completeness + CRC vs metadata + manifest totals.
+    // A pre-blobs backup warns explicitly instead of passing silently.
+    let blob_metas = match verify_backup_blobs(&materialized, &manifest) {
+        Ok(metas) => metas,
+        Err(e) => {
+            if owned {
+                let _ = std::fs::remove_dir_all(&materialized);
+            }
+            return Err(e);
+        }
+    };
+    if blob_metas.is_none() {
+        eprintln!("{OLD_BACKUP_NO_BLOBS_WARNING}");
+    }
     // Query proof on a throwaway copy so verification never mutates the backup.
     let tmp = std::env::temp_dir().join(format!(
         "vazi-backup-verify-{}-{}",
@@ -825,8 +1028,16 @@ fn backup_verify(backup_dir: &Path) -> CmdResult {
         let _ = std::fs::remove_dir_all(&materialized);
     }
     let counts = result?;
+    let blob_summary = match &blob_metas {
+        Some(metas) => format!(
+            "blobs={} blob_bytes={} (pairs complete, CRC verified)",
+            metas.len(),
+            metas.iter().map(|m| m.size).sum::<u64>()
+        ),
+        None => "blobs=none (pre-blobs backup, see warning)".to_string(),
+    };
     println!(
-        "backup OK {} base_lsn={} checksums verified, restored-copy query proof:",
+        "backup OK {} base_lsn={} checksums verified, {blob_summary}, restored-copy query proof:",
         backup_dir.display(),
         manifest.get("base_lsn").map(|s| s.as_str()).unwrap_or("?")
     );
@@ -1046,6 +1257,7 @@ fn backup_restore(
     force: bool,
     incrementals: &[PathBuf],
 ) -> CmdResult {
+    // Format/version gate + checksums run before anything is copied.
     let manifest = verify_checksums(backup_dir)?;
     if manifest.get("type").map(|v| v.as_str()) == Some("incremental") {
         return Err(
@@ -1054,20 +1266,140 @@ fn backup_restore(
         );
     }
     let (materialized, owned) = materialize_backup(backup_dir, &manifest)?;
-    let result = backup_restore_inner(
-        &materialized,
-        &manifest,
-        dest,
-        wal_archives,
-        target_lsn,
-        force,
-        incrementals,
-        backup_dir,
-    );
+    let result = (|| -> CmdResult {
+        // Blob pairs verified (completeness + CRC + manifest totals)
+        // before the destination is touched at all.
+        let blob_metas = verify_backup_blobs(&materialized, &manifest)?;
+        if blob_metas.is_none() {
+            eprintln!("{OLD_BACKUP_NO_BLOBS_WARNING}");
+        }
+        backup_restore_inner(
+            &materialized,
+            &manifest,
+            dest,
+            wal_archives,
+            target_lsn,
+            force,
+            incrementals,
+            backup_dir,
+            blob_metas.as_deref(),
+        )
+    })();
     if owned {
         let _ = std::fs::remove_dir_all(&materialized);
     }
     result
+}
+
+/// Unique sibling path next to `dest` (same filesystem, so the
+/// final rename is atomic): `.<name>.<kind>-<pid>-<micros>`.
+fn staging_sibling(dest: &Path, kind: &str) -> PathBuf {
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "vazi-data".into());
+    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty());
+    let sibling = format!(".{name}.{kind}-{}-{}", std::process::id(), now_micros());
+    match parent {
+        Some(parent) => parent.join(sibling),
+        None => PathBuf::from(sibling),
+    }
+}
+
+/// Swap a fully-built staging directory into `dest`. An existing
+/// non-empty destination (only reachable with `--force`) is first
+/// renamed aside and removed only after the staging directory is
+/// in place; if the swap rename fails, the old destination is
+/// renamed back best-effort.
+fn swap_into_place(staging: &Path, dest: &Path) -> Result<(), String> {
+    if !dest.exists() {
+        return std::fs::rename(staging, dest)
+            .map_err(|e| format!("move restored data into {}: {e}", dest.display()));
+    }
+    let empty_dir = dest.is_dir()
+        && std::fs::read_dir(dest)
+            .map(|mut d| d.next().is_none())
+            .unwrap_or(false);
+    if empty_dir {
+        std::fs::remove_dir(dest).map_err(|e| e.to_string())?;
+        return std::fs::rename(staging, dest)
+            .map_err(|e| format!("move restored data into {}: {e}", dest.display()));
+    }
+    let trash = staging_sibling(dest, "vazi-restore-old");
+    std::fs::rename(dest, &trash)
+        .map_err(|e| format!("move existing {} aside: {e}", dest.display()))?;
+    match std::fs::rename(staging, dest) {
+        Ok(()) => {
+            if trash.is_dir() {
+                let _ = std::fs::remove_dir_all(&trash);
+            } else {
+                let _ = std::fs::remove_file(&trash);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::rename(&trash, dest);
+            Err(format!(
+                "move restored data into {}: {e} (previous destination restored)",
+                dest.display()
+            ))
+        }
+    }
+}
+
+/// Install verified blob pairs from the materialized backup into
+/// `<staging>/blobs/`. With a PITR target, blobs stamped with a
+/// `commit_lsn` after the target are excluded (they did not exist
+/// yet); unstamped blobs are kept and counted for the warning —
+/// their position on the LSN timeline is unknown.
+fn install_backup_blobs(
+    materialized: &Path,
+    staging: &Path,
+    metas: &[vazi_server::blob::BlobMeta],
+    target_lsn: Option<u64>,
+    notes: &mut Vec<String>,
+) -> Result<(), String> {
+    let mut installed = 0usize;
+    let mut installed_bytes = 0u64;
+    let mut excluded_newer = 0usize;
+    let mut kept_unstamped = 0usize;
+    for meta in metas {
+        if let (Some(target), Some(commit_lsn)) = (target_lsn, meta.commit_lsn) {
+            if commit_lsn > target {
+                excluded_newer += 1;
+                continue;
+            }
+        }
+        if target_lsn.is_some() && meta.commit_lsn.is_none() {
+            kept_unstamped += 1;
+        }
+        let dest_blobs = staging.join("blobs");
+        std::fs::create_dir_all(&dest_blobs).map_err(|e| e.to_string())?;
+        for suffix in ["blob", "meta.json"] {
+            let name = format!("{}.{suffix}", meta.id);
+            std::fs::copy(
+                materialized.join("blobs").join(&name),
+                dest_blobs.join(&name),
+            )
+            .map_err(|e| format!("copy blob {name}: {e}"))?;
+        }
+        installed += 1;
+        installed_bytes += meta.size;
+    }
+    notes.push(format!(
+        "blobs restored: {installed} ({installed_bytes} bytes)"
+    ));
+    if excluded_newer > 0 {
+        notes.push(format!(
+            "blobs excluded by --target-lsn: {excluded_newer} (committed after the target LSN)"
+        ));
+    }
+    if kept_unstamped > 0 {
+        notes.push(format!(
+            "WARNING: {kept_unstamped} blob(s) have no commit_lsn stamp (committed before stamping existed) and were kept; whether they existed at the target LSN is unknown"
+        ));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1080,6 +1412,7 @@ fn backup_restore_inner(
     force: bool,
     incrementals: &[PathBuf],
     backup_dir: &Path,
+    blob_metas: Option<&[vazi_server::blob::BlobMeta]>,
 ) -> CmdResult {
     let base_lsn: u64 = manifest
         .get("base_lsn")
@@ -1092,26 +1425,123 @@ fn backup_restore_inner(
             ));
         }
     }
-    if dest.exists()
-        && std::fs::read_dir(dest)
-            .map(|mut d| d.next().is_some())
-            .unwrap_or(false)
-        && !force
-    {
+    // Never restore into (or over) the backup being read.
+    if let (Ok(backup_abs), Ok(dest_abs)) = (
+        std::fs::canonicalize(backup_dir),
+        std::fs::canonicalize(dest),
+    ) {
+        if dest_abs == backup_abs || dest_abs.starts_with(&backup_abs) {
+            return Err(format!(
+                "destination {} is inside the backup {}; refusing",
+                dest.display(),
+                backup_dir.display()
+            ));
+        }
+    }
+    if dest.exists() && !force {
+        let empty_dir = dest.is_dir()
+            && std::fs::read_dir(dest)
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(false);
+        if !empty_dir {
+            return Err(format!(
+                "destination {} is not empty; pass --force to overwrite it",
+                dest.display()
+            ));
+        }
+    }
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    // Build the restore in a staging sibling and swap it into
+    // place only after every step (including the query proof)
+    // succeeds: a failed restore never touches the destination.
+    let staging = staging_sibling(dest, "vazi-restore-staging");
+    if staging.exists() {
         return Err(format!(
-            "destination {} is not empty; pass --force to overwrite it",
-            dest.display()
+            "staging path {} already exists; remove it and retry",
+            staging.display()
         ));
     }
-    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    let built = restore_into_staging(
+        materialized,
+        manifest,
+        &staging,
+        wal_archives,
+        target_lsn,
+        incrementals,
+        blob_metas,
+    );
+    let (counts, applied_through, notes) = match built {
+        Ok(done) => done,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    };
+    if let Err(e) = swap_into_place(&staging, dest) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    audit(
+        dest,
+        "restore",
+        "restore",
+        "success",
+        &format!(
+            "from={} base_lsn={base_lsn} applied_through_lsn={applied_through}",
+            backup_dir.display()
+        ),
+    );
+    println!(
+        "restored {} -> {} base_lsn={base_lsn} applied_through_lsn={applied_through}",
+        backup_dir.display(),
+        dest.display()
+    );
+    for note in &notes {
+        println!("  {note}");
+    }
+    for (table, count) in counts {
+        println!("  {table}: {count} row(s)");
+    }
+    Ok(())
+}
+
+/// (table row counts, applied-through LSN, operator notes)
+type RestoreOutcome = (Vec<(String, u64)>, u64, Vec<String>);
+
+/// Build the restored data directory inside `staging` (base files,
+/// blobs, incremental chain, PITR WAL install, query proof +
+/// checkpoint). Nothing outside `staging` is modified.
+#[allow(clippy::too_many_arguments)]
+fn restore_into_staging(
+    materialized: &Path,
+    manifest: &HashMap<String, String>,
+    staging: &Path,
+    wal_archives: &[PathBuf],
+    target_lsn: Option<u64>,
+    incrementals: &[PathBuf],
+    blob_metas: Option<&[vazi_server::blob::BlobMeta]>,
+) -> Result<RestoreOutcome, String> {
+    let mut notes: Vec<String> = Vec::new();
     for name in BACKUP_FILES {
         if *name == "logical.sql" || *name == "schema.sql" {
             continue; // exports stay in the backup, not the data dir
         }
         let src = materialized.join(name);
         if src.exists() {
-            std::fs::copy(&src, dest.join(name)).map_err(|e| format!("copy {name}: {e}"))?;
+            std::fs::copy(&src, staging.join(name)).map_err(|e| format!("copy {name}: {e}"))?;
         }
+    }
+    if let Some(metas) = blob_metas {
+        install_backup_blobs(materialized, staging, metas, target_lsn, &mut notes)?;
+    }
+    if target_lsn.is_some() || !wal_archives.is_empty() || !incrementals.is_empty() {
+        notes.push(
+            "note: blobs are restored as of the full base backup (filtered by commit_lsn when --target-lsn is given); blobs committed after the base backup are not in it, and blobs deleted after the base backup reappear — WAL archives/incrementals do not track blob changes"
+                .to_string(),
+        );
     }
 
     // Incremental chain: append each segment's WAL frames in order,
@@ -1140,7 +1570,7 @@ fn backup_restore_inner(
         let apply = (|| -> Result<u64, String> {
             let segment = std::fs::read(inc_materialized.join("wal-incremental.log"))
                 .map_err(|e| format!("read wal-incremental.log: {e}"))?;
-            let dest_wal = dest.join("wal.log");
+            let dest_wal = staging.join("wal.log");
             let current_len = std::fs::metadata(&dest_wal).map(|m| m.len()).unwrap_or(0);
             if let Some(expected) = inc_manifest
                 .get("wal_offset_start")
@@ -1165,7 +1595,7 @@ fn backup_restore_inner(
             for name in ["users.vazi", "tokens.vazi"] {
                 let src = inc_materialized.join(name);
                 if src.exists() {
-                    std::fs::copy(&src, dest.join(name)).map_err(|e| e.to_string())?;
+                    std::fs::copy(&src, staging.join(name)).map_err(|e| e.to_string())?;
                 }
             }
             manifest_through_lsn(&inc_manifest)
@@ -1179,7 +1609,7 @@ fn backup_restore_inner(
     // PITR: replace wal.log with archived frames up to the target LSN.
     let mut applied_through = chain_through;
     if !wal_archives.is_empty() {
-        applied_through = install_wal_archives(dest, wal_archives, target_lsn, chain_through)?;
+        applied_through = install_wal_archives(staging, wal_archives, target_lsn, chain_through)?;
     } else if target_lsn.is_some() {
         return Err(
             "--target-lsn needs --wal-archive (the backup WAL alone cannot reach past base_lsn)"
@@ -1188,32 +1618,13 @@ fn backup_restore_inner(
     }
 
     // Open (recovery replays committed WAL <= target), checkpoint, prove.
-    let counts = query_proof(dest)?;
+    let counts = query_proof(staging)?;
     {
-        let db = vazi_sql::VaziDb::open(dest).map_err(|e| e.to_string())?;
+        let db = vazi_sql::VaziDb::open(staging).map_err(|e| e.to_string())?;
         db.checkpoint().map_err(|e| e.to_string())?;
     }
-    audit(
-        dest,
-        "restore",
-        "restore",
-        "success",
-        &format!(
-            "from={} base_lsn={base_lsn} applied_through_lsn={applied_through}",
-            backup_dir.display()
-        ),
-    );
-    println!(
-        "restored {} -> {} base_lsn={base_lsn} applied_through_lsn={applied_through}",
-        backup_dir.display(),
-        dest.display()
-    );
-    for (table, count) in counts {
-        println!("  {table}: {count} row(s)");
-    }
-    Ok(())
+    Ok((counts, applied_through, notes))
 }
-
 fn backup_command(args: &[String]) -> CmdResult {
     match args {
         [cmd, data_dir, backup_dir, rest @ ..] if cmd == "create" => {
@@ -1613,6 +2024,7 @@ fn database_command(args: &[String]) -> Result<(), String> {
                     .ok_or("usage: vazi database encrypt|decrypt <data-dir> (passphrase: VAZI_ENCRYPTION_PASSPHRASE or VAZI_ENCRYPTION_KEY_HEX; server must be stopped)")?,
             );
             let encryption = vazi_storage::DatabaseConfig::encryption_from_env()
+                .map_err(|e| e.to_string())?
                 .ok_or("set VAZI_ENCRYPTION_PASSPHRASE or VAZI_ENCRYPTION_KEY_HEX")?;
             // Refuse while a server pidfile says it is running
             // (the data-directory lock is the authoritative guard).

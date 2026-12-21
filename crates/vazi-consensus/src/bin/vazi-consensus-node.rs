@@ -26,22 +26,41 @@
 //!
 //! Authentication: set VAZI_CONSENSUS_SECRET (same value on every
 //! node and client) or pass --secret-file PATH. Without a secret
-//! the wire is plaintext and anyone reaching the port can propose
-//! writes; the node logs an explicit insecure-mode warning. See
-//! docs/CONSENSUS_HA.md.
+//! (and without mTLS) the wire is plaintext and anyone reaching
+//! the port can propose writes, so a non-loopback `--listen`
+//! refuses to start unless `--allow-insecure-plaintext-remote`
+//! is given explicitly. See docs/CONSENSUS_HA.md.
+//!
+//! mTLS + per-node identity (Phase 3 WP-9, builds with the `tls`
+//! feature): pass --tls-cert/--tls-key/--identity-file (all three)
+//! to node mode, and the same three plus --node-id N (the id of
+//! the node at --addr, for fingerprint verification) to client
+//! mode. Peer/client addresses may be DNS hostnames; they are
+//! resolved at connect time by the pooled transport.
 
 use std::collections::HashMap;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Duration;
+#[cfg(feature = "tls")]
+use vazi_consensus::identity::IdentityConfig;
 use vazi_consensus::sql::{validate_read, validate_write, SqlApplier};
-use vazi_consensus::transport::{send_tcp, serve_tcp, TcpTransport};
+#[cfg(feature = "tls")]
+use vazi_consensus::tls_transport::{
+    serve_tls_until, TlsIdentity, TlsPooledTransport, TlsTransportConfig,
+};
+use vazi_consensus::transport::{send_tcp, serve_pooled_until, split_host_port};
 use vazi_consensus::wire::{AuthKey, Envelope, CLIENT_SENDER_ID};
-use vazi_consensus::{encode_batch, ClusterConfig, Node, Rpc, RpcResponse};
+use vazi_consensus::{
+    encode_batch, ClusterConfig, Node, PoolConfig, PooledTcpTransport, Rpc, RpcResponse,
+    ServeConfig, Transport,
+};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  vazi-consensus-node node --id N --listen ADDR --peers 1=ADDR,2=ADDR,... --data-dir DIR [--secret-file PATH] [--snapshot-threshold N] [--snapshot-retention N] [--election-timeout-min-ms N] [--election-timeout-max-ms N] [--heartbeat-ms N]\n  vazi-consensus-node client --addr ADDR [--secret-file PATH] status|write \"SQL\"|batch \"SQL\" \"SQL\"...|read \"SQL\"|add-member ID ADDR|remove-member ID"
+        "usage:\n  vazi-consensus-node node --id N --listen ADDR --peers 1=ADDR,2=ADDR,... --data-dir DIR [--secret-file PATH] [--tls-cert PATH --tls-key PATH --identity-file PATH] [--allow-insecure-plaintext-remote] [--snapshot-threshold N] [--snapshot-retention N] [--election-timeout-min-ms N] [--election-timeout-max-ms N] [--heartbeat-ms N]\n  vazi-consensus-node client --addr ADDR [--secret-file PATH] [--tls-cert PATH --tls-key PATH --identity-file PATH --node-id N] status|write \"SQL\"|batch \"SQL\" \"SQL\"...|read \"SQL\"|add-member ID ADDR|remove-member ID"
     );
     std::process::exit(2);
 }
@@ -71,15 +90,34 @@ fn load_auth_key(args: &[String]) -> Result<Option<AuthKey>, String> {
     }
 }
 
-fn parse_peers(text: &str) -> HashMap<u64, SocketAddr> {
+fn parse_peers(text: &str) -> HashMap<u64, String> {
     let mut peers = HashMap::new();
     for part in text.split(',') {
         let (id, addr) = part.split_once('=').unwrap_or_else(|| usage());
         let id: u64 = id.trim().parse().unwrap_or_else(|_| usage());
-        let addr: SocketAddr = addr.trim().parse().unwrap_or_else(|_| usage());
+        let addr = addr.trim().to_string();
+        if split_host_port(&addr).is_err() {
+            usage();
+        }
         peers.insert(id, addr);
     }
     peers
+}
+
+/// `--tls-cert/--tls-key/--identity-file`: all three or none.
+fn tls_args(args: &[String]) -> Result<Option<(PathBuf, PathBuf, PathBuf)>, String> {
+    let cert = arg_value(args, "--tls-cert");
+    let key = arg_value(args, "--tls-key");
+    let identity = arg_value(args, "--identity-file");
+    match (cert, key, identity) {
+        (None, None, None) => Ok(None),
+        (Some(cert), Some(key), Some(identity)) => Ok(Some((
+            PathBuf::from(cert),
+            PathBuf::from(key),
+            PathBuf::from(identity),
+        ))),
+        _ => Err("--tls-cert, --tls-key and --identity-file must be given together".to_string()),
+    }
 }
 
 fn run_node(args: &[String]) -> Result<(), String> {
@@ -94,7 +132,12 @@ fn run_node(args: &[String]) -> Result<(), String> {
     // fresh cluster, and excludes it for a node joining as a
     // learner. If present, it must match --listen.
     if let Some(own) = peers.get(&id) {
-        if *own != listen {
+        let (own_host, own_port) = split_host_port(own).unwrap_or_default();
+        let mismatch = own_port != 0
+            && (own_port != listen.port()
+                || (own_host.parse::<std::net::IpAddr>().is_ok()
+                    && own.parse::<SocketAddr>().ok() != Some(listen)));
+        if mismatch {
             return Err(format!(
                 "--peers lists this node as {id}={own}, not {listen}"
             ));
@@ -103,19 +146,35 @@ fn run_node(args: &[String]) -> Result<(), String> {
     let data_dir = PathBuf::from(arg_value(args, "--data-dir").unwrap_or_else(|| usage()));
     let mut peer_ids: Vec<u64> = peers.keys().copied().collect();
     peer_ids.sort_unstable();
+    let tls = tls_args(args)?;
+    let auth_key = load_auth_key(args)?;
+    // Secure default (mirrors the main server): a non-loopback
+    // listen address with neither a shared secret nor mTLS is an
+    // open plaintext write endpoint — refuse before binding unless
+    // the operator explicitly opted into the unsafe override.
+    let allow_insecure = args
+        .iter()
+        .any(|a| a == "--allow-insecure-plaintext-remote");
+    if !listen.ip().is_loopback() && auth_key.is_none() && tls.is_none() && !allow_insecure {
+        return Err(format!(
+            "refusing to start consensus node {id} on {listen}: address is not loopback and neither a shared secret (VAZI_CONSENSUS_SECRET/--secret-file) nor mTLS (--tls-cert/--tls-key/--identity-file) is configured, so anyone reaching the port could propose writes in plaintext. Configure a secret or mTLS, bind a loopback address, or explicitly pass --allow-insecure-plaintext-remote on a trusted private network"
+        ));
+    }
 
     let listener = TcpListener::bind(listen).map_err(|e| format!("bind {listen}: {e}"))?;
     let applier = SqlApplier::open(&data_dir.join("db"))?;
     let mut transport_peers = peers.clone();
-    transport_peers.insert(id, listen);
-    let transport = TcpTransport::new(transport_peers);
+    transport_peers.insert(id, listen.to_string());
+    #[cfg(not(feature = "tls"))]
+    if tls.is_some() {
+        return Err(
+            "this build has no tls feature; rebuild vazi-consensus with --features tls".to_string(),
+        );
+    }
     let mut cfg = ClusterConfig::new(id, peer_ids, data_dir.join("raft"));
-    cfg.peer_addrs = peers
-        .iter()
-        .map(|(peer_id, addr)| (*peer_id, addr.to_string()))
-        .collect();
+    cfg.peer_addrs = peers.clone();
     cfg.peer_addrs.insert(id, listen.to_string());
-    cfg.auth_key = load_auth_key(args)?;
+    cfg.auth_key = auth_key;
     if let Some(threshold) = arg_value(args, "--snapshot-threshold") {
         cfg.snapshot_threshold = threshold
             .parse()
@@ -146,6 +205,34 @@ fn run_node(args: &[String]) -> Result<(), String> {
             .map_err(|_| "--snapshot-retention must be a positive integer".to_string())?;
     }
     let joining = !cfg.peers.contains(&id);
+    // Transport + serve loop: pooled plaintext by default, pooled
+    // mTLS with identity enforcement when the TLS trio is given.
+    #[cfg(feature = "tls")]
+    let (transport, tls_server_config): (
+        Arc<dyn Transport>,
+        Option<Arc<rustls::ServerConfig>>,
+    ) = match &tls {
+        Some((cert, key, identity_file)) => {
+            let identity = TlsIdentity::load(cert, key)?;
+            let identity_config = IdentityConfig::from_registry_file(identity_file.clone())?
+                .with_own_fingerprint(identity.fingerprint());
+            let tls_config =
+                TlsTransportConfig::new(identity).with_registry(identity_config.shared_registry());
+            let server_config = tls_config.server_config()?;
+            cfg.identity = Some(identity_config);
+            (
+                TlsPooledTransport::new(transport_peers, tls_config)? as Arc<dyn Transport>,
+                Some(server_config),
+            )
+        }
+        None => (
+            PooledTcpTransport::new(transport_peers, PoolConfig::default())? as Arc<dyn Transport>,
+            None,
+        ),
+    };
+    #[cfg(not(feature = "tls"))]
+    let transport: Arc<dyn Transport> =
+        PooledTcpTransport::new(transport_peers, PoolConfig::default())?;
     let node = Node::start(cfg, transport, Box::new(applier))?;
     println!(
         "vazi-consensus-node id={id} listening={listen} data_dir={}{}",
@@ -157,14 +244,29 @@ fn run_node(args: &[String]) -> Result<(), String> {
         }
     );
     // Serve peer RPC + client requests until killed.
-    serve_tcp(listener, node);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    #[cfg(feature = "tls")]
+    match tls_server_config {
+        Some(server_config) => serve_tls_until(
+            listener,
+            node,
+            server_config,
+            ServeConfig::default(),
+            Duration::from_secs(5),
+            shutdown,
+        ),
+        None => serve_pooled_until(listener, node, ServeConfig::default(), shutdown),
+    }
+    #[cfg(not(feature = "tls"))]
+    serve_pooled_until(listener, node, ServeConfig::default(), shutdown);
     Ok(())
 }
 
 fn run_client(args: &[String]) -> Result<(), String> {
-    let addr: SocketAddr = arg_value(args, "--addr")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| usage());
+    let addr = arg_value(args, "--addr").unwrap_or_else(|| usage());
+    if split_host_port(&addr).is_err() {
+        usage();
+    }
     let command_index = args
         .iter()
         .position(|a| {
@@ -223,9 +325,9 @@ fn run_client(args: &[String]) -> Result<(), String> {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or_else(|| usage());
             let member_addr = rest.get(1).unwrap_or_else(|| usage()).clone();
-            if member_addr.parse::<SocketAddr>().is_err() {
+            if split_host_port(&member_addr).is_err() {
                 return Err(format!(
-                    "add-member address {member_addr:?} is not a socket address"
+                    "add-member address {member_addr:?} is not host:port"
                 ));
             }
             (
@@ -264,7 +366,41 @@ fn run_client(args: &[String]) -> Result<(), String> {
         .filter(|id| *id != 0)
         .unwrap_or(1);
     let request = Envelope::request(auth_key.as_ref(), CLIENT_SENDER_ID, boot_id, 1, &rpc)?;
-    let response_envelope = send_tcp(addr, &request, Duration::from_secs(2), io_timeout)?;
+    let tls = tls_args(args)?;
+    #[cfg(not(feature = "tls"))]
+    if tls.is_some() {
+        return Err(
+            "this build has no tls feature; rebuild vazi-consensus with --features tls".to_string(),
+        );
+    }
+    let response_envelope = match &tls {
+        #[cfg(feature = "tls")]
+        Some((cert, key, identity_file)) => {
+            // The client certificate must be registered as a
+            // client in the nodes' identity registry; --node-id
+            // names whose fingerprint to verify at --addr.
+            let node_id: u64 = arg_value(args, "--node-id")
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| {
+                    "--node-id N (id of the node at --addr) is required with TLS".to_string()
+                })?;
+            let identity = TlsIdentity::load(cert, key)?;
+            let registry = vazi_consensus::IdentityRegistry::load_from_file(identity_file)?;
+            let tls_config = TlsTransportConfig::new(identity)
+                .with_registry(Arc::new(std::sync::RwLock::new(registry)));
+            let transport =
+                TlsPooledTransport::new(HashMap::from([(node_id, addr.clone())]), tls_config)?;
+            transport.send_with_timeout(node_id, request.clone(), io_timeout)?
+        }
+        _ => {
+            let sock_addr = addr
+                .to_socket_addrs()
+                .map_err(|e| format!("resolve {addr}: {e}"))?
+                .next()
+                .ok_or_else(|| format!("resolve {addr}: no addresses"))?;
+            send_tcp(sock_addr, &request, Duration::from_secs(2), io_timeout)?
+        }
+    };
     let response = response_envelope.open_response(auth_key.as_ref(), &request)?;
     match response {
         RpcResponse::Status(text) => {

@@ -7,7 +7,7 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 publish = true
-description = "Vazi DB sharding layer: consistent-hash shard map with epochs, replication, online rebalancing and epoch fencing over local VaziDb nodes"
+description = "Vazi DB sharding layer: consistent-hash shard map with epochs, replication, online rebalancing and epoch fencing over local VaziDb nodes or independent shard-node processes over TCP"
 
 [dependencies]
 vazi-core = { path = "../vazi-core", version = "0.1.0" }

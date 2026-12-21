@@ -1247,7 +1247,20 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Maximum ARRAY nesting accepted by the value decoder. Adversarial
+/// encodings nested tens of thousands deep otherwise overflow the
+/// stack (found by the fuzz harness, Phase 5); 128 matches the JSON
+/// depth cap and is far beyond legitimate data.
+pub const MAX_VALUE_NESTING_DEPTH: usize = 128;
+
 fn decode_value_body(r: &mut Reader) -> Result<Value> {
+    decode_value_body_depth(r, 0)
+}
+
+fn decode_value_body_depth(r: &mut Reader, depth: usize) -> Result<Value> {
+    if depth > MAX_VALUE_NESTING_DEPTH {
+        return Err(VaziError::encoding("value nesting too deep"));
+    }
     let tag = r.u8()?;
     Ok(match tag {
         tags::NULL => Value::Null,
@@ -1303,7 +1316,7 @@ fn decode_value_body(r: &mut Reader) -> Result<Value> {
             }
             let mut items = Vec::with_capacity(n as usize);
             for _ in 0..n {
-                items.push(decode_value_body(r)?);
+                items.push(decode_value_body_depth(r, depth + 1)?);
             }
             Value::Array(items)
         }
@@ -1805,5 +1818,24 @@ mod tests {
         // Prefix property.
         let prefix = encode_composite_key(&[Value::Int64(1)]);
         assert!(a.starts_with(&prefix));
+    }
+
+    #[test]
+    fn decode_rejects_adversarial_array_nesting() {
+        // Phase 5 fuzz finding: ~20k-deep ARRAY encoding overflowed
+        // the stack. The decoder must error, not abort.
+        let mut buf = vec![ENCODING_VERSION];
+        for _ in 0..20_000 {
+            buf.push(tags::ARRAY);
+            buf.extend_from_slice(&1u32.to_le_bytes());
+        }
+        buf.push(tags::NULL);
+        assert!(decode_value(&buf).is_err());
+        // Legitimate nesting within the cap still round-trips.
+        let mut v = Value::Null;
+        for _ in 0..32 {
+            v = Value::Array(vec![v]);
+        }
+        assert_eq!(decode_value(&encode_value(&v)).unwrap(), v);
     }
 }

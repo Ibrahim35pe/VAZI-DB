@@ -10,6 +10,11 @@ categories.workspace = true
 publish = true
 description = "Vazi DB Phase 3: SQL lexer/parser, planner and executor over MVCC"
 
+[features]
+default = []
+# See vazi-core: enables the VAZI_FAULT_POINT crash-test hook.
+fault-injection = ["vazi-core/fault-injection", "vazi-storage/fault-injection"]
+
 [dependencies]
 vazi-core = { path = "../vazi-core", version = "0.1.0" }
 vazi-types = { path = "../vazi-types", version = "0.1.0" }

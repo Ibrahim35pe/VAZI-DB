@@ -218,10 +218,17 @@ fn minority_partition_cannot_commit() {
     let result = nodes[leader]
         .node
         .propose(b"INSERT INTO t VALUES (999)", Duration::from_millis(800));
+    // CheckQuorum: the isolated leader steps down once it loses
+    // majority contact, so the proposal may also fail fast with
+    // NotLeader instead of timing out. All three are refusals; the
+    // safety assertions below (commit index unchanged, write
+    // invisible, convergence after heal) are unchanged.
     assert!(
         matches!(
             result,
-            Err(ProposeError::Timeout) | Err(ProposeError::LeadershipLost)
+            Err(ProposeError::Timeout)
+                | Err(ProposeError::LeadershipLost)
+                | Err(ProposeError::NotLeader { .. })
         ),
         "minority leader must not commit, got {result:?}"
     );

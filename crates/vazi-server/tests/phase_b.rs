@@ -201,3 +201,172 @@ fn rest_grants_hot_backup_metrics_and_auth_audit() {
     assert_eq!(format!("{:?}", result.rows[0][0]), "Int64(1)");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn http_bytes(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    auth: Option<&str>,
+    body: &[u8],
+) -> (u16, Json) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(auth) = auth {
+        request.push_str(&format!("Authorization: {auth}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.write_all(body).unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").expect("http response");
+    let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let json = parse(body).unwrap_or_else(|_| Json::str(body.to_string()));
+    (status, json)
+}
+
+/// Phase 5: hot backup includes committed streaming blobs (pair +
+/// manifest `blobs=` + SHA256SUMS coverage), excludes incomplete
+/// uploads, and blob commits stamp `commit_lsn` for PITR filtering.
+#[test]
+fn hot_backup_includes_committed_blobs() {
+    let (dir, handle) = start_server("hot-blobs");
+    let addr = handle.http_addr.unwrap();
+    let admin = basic("admin", ADMIN_PW);
+    let (status, _) = query(
+        addr,
+        &admin,
+        "CREATE TABLE media (id BIGINT PRIMARY KEY, blob_id TEXT)",
+    );
+    assert_eq!(status, 200);
+
+    // Upload + commit a real blob over HTTP (2 chunks).
+    let payload: Vec<u8> = (0..20_000u32).map(|i| b'a' + (i % 26) as u8).collect();
+    let body = Json::obj(vec![
+        ("name", Json::str("clip.bin")),
+        ("chunk_size", Json::u64(16 * 1024)),
+        ("expected_size", Json::u64(payload.len() as u64)),
+    ])
+    .to_string_compact();
+    let (status, up) = http(addr, "POST", "/v1/blobs/uploads", Some(&admin), Some(&body));
+    assert_eq!(status, 201, "{up:?}");
+    let upload_id = up.get("upload_id").unwrap().as_str().unwrap().to_string();
+    for (i, piece) in payload.chunks(16 * 1024).enumerate() {
+        let (status, resp) = http_bytes(
+            addr,
+            "PUT",
+            &format!("/v1/blobs/uploads/{upload_id}/chunks/{i}"),
+            Some(&admin),
+            piece,
+        );
+        assert_eq!(status, 200, "{resp:?}");
+    }
+    let (status, blob) = http(
+        addr,
+        "POST",
+        &format!("/v1/blobs/uploads/{upload_id}/commit"),
+        Some(&admin),
+        Some("{}"),
+    );
+    assert_eq!(status, 201, "{blob:?}");
+    let blob_id = blob.get("id").unwrap().as_str().unwrap().to_string();
+    assert!(
+        blob.get("commit_lsn").and_then(|v| v.as_u64()).is_some(),
+        "commit must stamp commit_lsn: {blob:?}"
+    );
+    query(
+        addr,
+        &admin,
+        &format!("INSERT INTO media VALUES (1, '{blob_id}')"),
+    );
+
+    // An incomplete upload must not enter the backup.
+    let (status, up2) = http(addr, "POST", "/v1/blobs/uploads", Some(&admin), Some("{}"));
+    assert_eq!(status, 201, "{up2:?}");
+    let upload2 = up2.get("upload_id").unwrap().as_str().unwrap().to_string();
+    let (status, _) = http_bytes(
+        addr,
+        "PUT",
+        &format!("/v1/blobs/uploads/{upload2}/chunks/0"),
+        Some(&admin),
+        b"partial",
+    );
+    assert_eq!(status, 200);
+
+    let backup_dir = dir.join("hot-backup-blobs");
+    let body =
+        Json::obj(vec![("dest", Json::str(backup_dir.display().to_string()))]).to_string_compact();
+    let (status, resp) = http(addr, "POST", "/v1/admin/backup", Some(&admin), Some(&body));
+    assert_eq!(status, 201, "{resp:?}");
+
+    let manifest = std::fs::read_to_string(backup_dir.join("manifest.txt")).unwrap();
+    assert!(
+        manifest.contains(&format!("blobs=1,{}", payload.len())),
+        "{manifest}"
+    );
+    assert!(
+        manifest.contains(&format!("blobs/{blob_id}.blob")),
+        "{manifest}"
+    );
+    let sums = std::fs::read_to_string(backup_dir.join("SHA256SUMS")).unwrap();
+    assert!(sums.contains(&format!("blobs/{blob_id}.blob")), "{sums}");
+    assert!(
+        sums.contains(&format!("blobs/{blob_id}.meta.json")),
+        "{sums}"
+    );
+    assert_eq!(
+        std::fs::read(backup_dir.join("blobs").join(format!("{blob_id}.blob"))).unwrap(),
+        payload
+    );
+    let meta = std::fs::read_to_string(
+        backup_dir
+            .join("blobs")
+            .join(format!("{blob_id}.meta.json")),
+    )
+    .unwrap();
+    assert!(meta.contains("\"commit_lsn\":"), "{meta}");
+    assert!(!backup_dir.join("blobs").join("uploads").exists());
+    // Pair verifies through the same code CLI restore uses.
+    let verified = vazi_server::blob::verify_blob_pairs(&backup_dir.join("blobs")).unwrap();
+    assert_eq!(verified.len(), 1);
+    assert_eq!(verified[0].id, blob_id);
+
+    // Encrypted hot backup seals blob pairs too.
+    std::env::set_var("VAZI_BACKUP_PASSPHRASE", "hot-blob-pass");
+    let enc_dir = dir.join("hot-backup-blobs-enc");
+    let body = Json::obj(vec![
+        ("dest", Json::str(enc_dir.display().to_string())),
+        ("encrypt", Json::Bool(true)),
+    ])
+    .to_string_compact();
+    let (status, resp) = http(addr, "POST", "/v1/admin/backup", Some(&admin), Some(&body));
+    std::env::remove_var("VAZI_BACKUP_PASSPHRASE");
+    assert_eq!(status, 201, "{resp:?}");
+    assert!(enc_dir
+        .join("blobs")
+        .join(format!("{blob_id}.blob.enc"))
+        .exists());
+    assert!(enc_dir
+        .join("blobs")
+        .join(format!("{blob_id}.meta.json.enc"))
+        .exists());
+    assert!(!enc_dir
+        .join("blobs")
+        .join(format!("{blob_id}.blob"))
+        .exists());
+    let manifest = std::fs::read_to_string(enc_dir.join("manifest.txt")).unwrap();
+    assert!(manifest.contains("encrypted=true"), "{manifest}");
+    assert!(
+        manifest.contains(&format!("blobs/{blob_id}.blob.enc")),
+        "{manifest}"
+    );
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

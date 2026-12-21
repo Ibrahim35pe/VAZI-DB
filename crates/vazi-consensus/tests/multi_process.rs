@@ -234,3 +234,35 @@ fn three_processes_survive_leader_kill() {
     }
     result.unwrap();
 }
+
+#[test]
+fn remote_listen_without_secret_or_tls_refused() {
+    let dir = std::env::temp_dir().join(format!(
+        "vazi-consensus-remote-refused-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let output = Command::new(env!("CARGO_BIN_EXE_vazi-consensus-node"))
+        .args([
+            "node",
+            "--id",
+            "1",
+            "--listen",
+            "0.0.0.0:0",
+            "--peers",
+            "1=127.0.0.1:0",
+            "--data-dir",
+            dir.to_str().unwrap(),
+        ])
+        .env_remove("VAZI_CONSENSUS_SECRET")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("not loopback"), "{stderr}");
+    assert!(
+        stderr.contains("--allow-insecure-plaintext-remote"),
+        "{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -7,9 +7,21 @@
 //!
 //! Phase B: TLS via rustls (ring) for all listeners when configured
 //! (`tls_cert`/`tls_key` or `tls_self_signed`; see `tls` module),
-//! Argon2id password hashing, optional encryption at rest. Plaintext
-//! remains the default transport: loopback/trusted networks only, and
-//! `tls_require` makes the server refuse to start without TLS.
+//! Argon2id password hashing, optional encryption at rest.
+//!
+//! Secure transport defaults: plaintext listeners may bind
+//! **loopback only**. Binding a non-loopback host (including
+//! `0.0.0.0`/`::` and hostnames, which are never trusted to resolve
+//! to loopback) without TLS configured refuses to start, because
+//! passwords (VZP/PG cleartext, HTTP Basic) and data would cross
+//! the network unencrypted. The only escape hatch is the explicit,
+//! loudly-logged `allow_insecure_plaintext_remote` policy key
+//! (config/env/CLI), intended for a trusted private network or a
+//! TLS-terminating proxy in front. With TLS configured on a
+//! non-loopback host, PG-wire plaintext startup is refused too
+//! (no downgrade); on loopback, existing plaintext behaviour is
+//! unchanged. `tls_require` additionally refuses plaintext even on
+//! loopback. Pre-auth Argon2 work is bounded (see `auth` module).
 
 pub mod auth;
 pub mod backup;
@@ -21,6 +33,7 @@ pub mod json;
 pub mod multidb;
 pub mod pg;
 pub mod replication;
+pub mod shard_router;
 pub mod static_files;
 pub mod tls;
 pub mod tokens;
@@ -61,6 +74,15 @@ pub const DEFAULT_MAX_REQUEST_BYTES: usize = 192 * 1024 * 1024;
 /// Ceiling for `max_request_bytes`: base64 of a hard-cap 1 GiB
 /// record plus JSON framing.
 pub const HARD_MAX_REQUEST_BYTES: usize = 1536 * 1024 * 1024;
+/// Default per-connection read/idle timeout (seconds): bounds TLS
+/// handshake, HTTP header/body drip, and idle VZP/HTTP/PG/WebSocket
+/// connections so slow-loris peers cannot hold connection slots
+/// forever. `read_timeout_secs = 0` in config/env explicitly
+/// disables the idle bound (the TLS handshake keeps a 30s cap).
+/// Long-lived idle clients (VZP heartbeat PING, WebSocket
+/// subscriptions — kept alive by server ping frames, PG LISTEN)
+/// either heartbeat or should raise this value.
+pub const DEFAULT_READ_TIMEOUT_SECS: u64 = 60;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -77,8 +99,28 @@ pub struct ServerConfig {
     pub max_connections: usize,
     /// Dev only: skip AUTH, sessions get the admin role. Default false.
     pub allow_anonymous: bool,
+    /// Explicit unsafe override: allow plaintext (unencrypted)
+    /// listeners on a non-loopback host. Default false = refuse to
+    /// start. Only for trusted private networks / behind a
+    /// TLS-terminating proxy; startup logs a SECURITY WARNING.
+    /// Config `allow_insecure_plaintext_remote`, env
+    /// `VAZI_ALLOW_INSECURE_PLAINTEXT_REMOTE`, CLI
+    /// `--allow-insecure-plaintext-remote`.
+    pub allow_insecure_plaintext_remote: bool,
+    /// Max concurrent Argon2 operations (verify/dummy/rehash/create).
+    /// Default 4 (~76 MiB at OWASP parameters). Config
+    /// `auth_max_concurrent` / env `VAZI_AUTH_MAX_CONCURRENT`.
+    pub auth_max_concurrent: usize,
+    /// Failed password attempts per (user, source IP) per minute
+    /// before further attempts are refused pre-hash (per-source and
+    /// per-user caps are 3x). Default 10; 0 disables (warned at
+    /// startup). Config `auth_failure_limit_per_minute` / env
+    /// `VAZI_AUTH_FAILURE_LIMIT_PER_MINUTE`.
+    pub auth_failure_limit_per_minute: u32,
     pub lease_ttl_millis: Option<u64>,
     pub pbkdf2_iterations: u32,
+    /// Per-connection read/idle timeout; default
+    /// [`DEFAULT_READ_TIMEOUT_SECS`], 0 = explicitly disabled.
     pub read_timeout_secs: u64,
     /// Bootstrap admin (created only if the auth store is empty).
     /// Prefer env VAZI_ADMIN_PASSWORD; never hardcode in a repo.
@@ -168,6 +210,17 @@ pub struct ServerConfig {
     pub consensus_election_timeout_min_ms: u64,
     pub consensus_election_timeout_max_ms: u64,
     pub consensus_heartbeat_ms: u64,
+    /// Consensus mTLS + per-node identity (Phase 3 WP-9): this
+    /// node's certificate/key (PEM) and the identity registry
+    /// file binding node ids (and direct clients) to certificate
+    /// SHA-256 fingerprints. All three or none; partial
+    /// configuration refuses to start. With all three, the Raft
+    /// channel is pooled mTLS, every envelope's sender must match
+    /// its registered fingerprint, and the shared secret becomes
+    /// optional defence-in-depth instead of the only credential.
+    pub consensus_tls_cert: Option<PathBuf>,
+    pub consensus_tls_key: Option<PathBuf>,
+    pub consensus_identity_file: Option<PathBuf>,
     /// Leader-follower replication (see `replication` module and
     /// docs/DISTRIBUTED_REPLICATION.md). Mutually exclusive with
     /// consensus mode. Primary: `replication_port` (Some(0) =
@@ -196,6 +249,13 @@ pub struct ServerConfig {
     pub replication_tls_key: Option<PathBuf>,
     /// Standby side: TLS server name to verify (default localhost).
     pub replication_tls_server_name: Option<String>,
+    /// Replication log pruning bounds (Phase 3 WP-5/WP-9):
+    /// entries kept behind the slowest confirmed standby LSN,
+    /// plus an extra safety margin. Env
+    /// `VAZI_REPLICATION_LOG_RETENTION_ENTRIES` /
+    /// `VAZI_REPLICATION_LOG_PRUNE_MARGIN_ENTRIES` still override.
+    pub replication_log_retention_entries: u64,
+    pub replication_log_prune_margin_entries: u64,
 }
 
 impl Default for ServerConfig {
@@ -209,9 +269,12 @@ impl Default for ServerConfig {
             max_record_bytes: DEFAULT_MAX_RECORD_BYTES,
             max_connections: 128,
             allow_anonymous: false,
+            allow_insecure_plaintext_remote: false,
+            auth_max_concurrent: auth::DEFAULT_AUTH_MAX_CONCURRENT,
+            auth_failure_limit_per_minute: auth::DEFAULT_AUTH_FAILURE_LIMIT_PER_MINUTE,
             lease_ttl_millis: None,
             pbkdf2_iterations: auth::DEFAULT_ITERATIONS,
-            read_timeout_secs: 0,
+            read_timeout_secs: DEFAULT_READ_TIMEOUT_SECS,
             http_port: Some(7655),
             pg_port: None,
             rate_limit_per_minute: 600,
@@ -243,6 +306,9 @@ impl Default for ServerConfig {
             consensus_election_timeout_min_ms: 1500,
             consensus_election_timeout_max_ms: 3000,
             consensus_heartbeat_ms: 200,
+            consensus_tls_cert: None,
+            consensus_tls_key: None,
+            consensus_identity_file: None,
             replication_port: None,
             replication_id: None,
             replication_primary: None,
@@ -255,6 +321,8 @@ impl Default for ServerConfig {
             replication_tls_cert: None,
             replication_tls_key: None,
             replication_tls_server_name: None,
+            replication_log_retention_entries: 1024,
+            replication_log_prune_margin_entries: 0,
         }
     }
 }
@@ -304,6 +372,18 @@ impl ServerConfig {
             }
             "allow_anonymous" => {
                 self.allow_anonymous = parse_bool(value).ok_or_else(|| bad("allow_anonymous"))?
+            }
+            "allow_insecure_plaintext_remote" => {
+                self.allow_insecure_plaintext_remote =
+                    parse_bool(value).ok_or_else(|| bad("allow_insecure_plaintext_remote"))?
+            }
+            "auth_max_concurrent" => {
+                self.auth_max_concurrent =
+                    value.parse().map_err(|_| bad("auth_max_concurrent"))?
+            }
+            "auth_failure_limit_per_minute" => {
+                self.auth_failure_limit_per_minute =
+                    value.parse().map_err(|_| bad("auth_failure_limit_per_minute"))?
             }
             "lease_ttl_millis" => {
                 self.lease_ttl_millis = Some(value.parse().map_err(|_| bad("lease_ttl_millis"))?)
@@ -403,6 +483,11 @@ impl ServerConfig {
                 self.consensus_heartbeat_ms =
                     value.parse().map_err(|_| bad("consensus_heartbeat_ms"))?
             }
+            "consensus_tls_cert" => self.consensus_tls_cert = Some(PathBuf::from(value)),
+            "consensus_tls_key" => self.consensus_tls_key = Some(PathBuf::from(value)),
+            "consensus_identity_file" => {
+                self.consensus_identity_file = Some(PathBuf::from(value))
+            }
             "replication_port" => {
                 self.replication_port =
                     parse_optional_port(value).ok_or_else(|| bad("replication_port"))?
@@ -441,6 +526,16 @@ impl ServerConfig {
             "replication_tls_server_name" => {
                 self.replication_tls_server_name = Some(value.to_string())
             }
+            "replication_log_retention_entries" => {
+                self.replication_log_retention_entries = value
+                    .parse()
+                    .map_err(|_| bad("replication_log_retention_entries"))?
+            }
+            "replication_log_prune_margin_entries" => {
+                self.replication_log_prune_margin_entries = value
+                    .parse()
+                    .map_err(|_| bad("replication_log_prune_margin_entries"))?
+            }
             "admin_username" => self.admin_username = value.to_string(),
             // Deliberately not accepted from a config file: secrets come
             // from the environment or the CLI, not a file in a repo.
@@ -467,6 +562,15 @@ impl ServerConfig {
             ("VAZI_MAX_RECORD_BYTES", "max_record_bytes"),
             ("VAZI_MAX_CONNECTIONS", "max_connections"),
             ("VAZI_ALLOW_ANONYMOUS", "allow_anonymous"),
+            (
+                "VAZI_ALLOW_INSECURE_PLAINTEXT_REMOTE",
+                "allow_insecure_plaintext_remote",
+            ),
+            ("VAZI_AUTH_MAX_CONCURRENT", "auth_max_concurrent"),
+            (
+                "VAZI_AUTH_FAILURE_LIMIT_PER_MINUTE",
+                "auth_failure_limit_per_minute",
+            ),
             ("VAZI_LEASE_TTL_MILLIS", "lease_ttl_millis"),
             ("VAZI_PBKDF2_ITERATIONS", "pbkdf2_iterations"),
             ("VAZI_READ_TIMEOUT_SECS", "read_timeout_secs"),
@@ -505,6 +609,9 @@ impl ServerConfig {
                 "consensus_snapshot_retention",
             ),
             ("VAZI_CONSENSUS_SYNC", "consensus_sync"),
+            ("VAZI_CONSENSUS_TLS_CERT", "consensus_tls_cert"),
+            ("VAZI_CONSENSUS_TLS_KEY", "consensus_tls_key"),
+            ("VAZI_CONSENSUS_IDENTITY_FILE", "consensus_identity_file"),
             ("VAZI_REPLICATION_PORT", "replication_port"),
             ("VAZI_REPLICATION_ID", "replication_id"),
             ("VAZI_REPLICATION_PRIMARY", "replication_primary"),
@@ -522,6 +629,14 @@ impl ServerConfig {
             (
                 "VAZI_REPLICATION_TLS_SERVER_NAME",
                 "replication_tls_server_name",
+            ),
+            (
+                "VAZI_REPLICATION_LOG_RETENTION_ENTRIES",
+                "replication_log_retention_entries",
+            ),
+            (
+                "VAZI_REPLICATION_LOG_PRUNE_MARGIN_ENTRIES",
+                "replication_log_prune_margin_entries",
             ),
         ];
         for (env, key) in pairs {
@@ -545,6 +660,39 @@ impl ServerConfig {
                 self.admin_password = Some(password);
             }
         }
+    }
+
+    /// True when `host` is provably loopback without DNS: a loopback
+    /// IP literal (`127.0.0.0/8`, `::1`, optionally bracketed) or
+    /// `localhost`. Everything else — `0.0.0.0`, `::`, LAN/public
+    /// IPs, and hostnames (never trusted to resolve to loopback) —
+    /// counts as remote.
+    pub fn host_is_loopback(host: &str) -> bool {
+        let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+        if host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.") {
+            return true;
+        }
+        host.parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+    }
+
+    /// TLS will be configured for the client listeners.
+    pub fn tls_configured(&self) -> bool {
+        (self.tls_cert.is_some() && self.tls_key.is_some()) || self.tls_self_signed
+    }
+
+    /// Plaintext on this bind host is acceptable policy-wise:
+    /// loopback, or the operator explicitly opted into insecure
+    /// remote plaintext. Used for the PG-wire downgrade check.
+    pub fn plaintext_permitted(&self) -> bool {
+        Self::host_is_loopback(&self.host) || self.allow_insecure_plaintext_remote
+    }
+
+    /// Effective read/idle timeout, `None` only when the operator
+    /// explicitly set `read_timeout_secs = 0`.
+    pub fn read_timeout(&self) -> Option<Duration> {
+        (self.read_timeout_secs > 0).then(|| Duration::from_secs(self.read_timeout_secs))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -592,11 +740,65 @@ impl ServerConfig {
                 "tls_require is on but no TLS certificate is configured (set tls_cert/tls_key or tls_self_signed)",
             ));
         }
+        // Secure default: plaintext is loopback-only. A non-loopback
+        // bind without TLS would put cleartext passwords (VZP/PG/
+        // HTTP Basic) and data on the network, so refuse to start
+        // unless the operator explicitly opted into the unsafe
+        // override. This covers VZP/HTTP/PG and the replication
+        // listener, which share `host` and the TLS config.
+        if !Self::host_is_loopback(&self.host)
+            && !self.tls_configured()
+            && !self.allow_insecure_plaintext_remote
+        {
+            return Err(VaziError::invalid(format!(
+                "refusing to start: host {:?} is not loopback and TLS is not configured, so passwords and data would cross the network in plaintext. Configure TLS (tls_cert/tls_key, or tls_self_signed for development), bind a loopback host (127.0.0.1 / ::1 / localhost), or — only on a trusted private network or behind a TLS-terminating proxy — explicitly set allow_insecure_plaintext_remote = true (env VAZI_ALLOW_INSECURE_PLAINTEXT_REMOTE=1, CLI --allow-insecure-plaintext-remote)",
+                self.host
+            )));
+        }
+        // Same policy for the outbound replication connection: a
+        // standby must not send its secret and receive data in
+        // plaintext from a non-loopback primary.
+        if let Some(primary) = &self.replication_primary {
+            let primary_host = primary
+                .rsplit_once(':')
+                .map(|(host, _)| host)
+                .unwrap_or(primary.as_str());
+            if !Self::host_is_loopback(primary_host)
+                && self.replication_tls_ca.is_none()
+                && !self.allow_insecure_plaintext_remote
+            {
+                return Err(VaziError::invalid(format!(
+                    "refusing to start: replication_primary {primary:?} is not loopback and replication_tls_ca is not configured, so the standby secret and replicated data would cross the network in plaintext. Configure replication TLS (replication_tls_ca, plus replication_tls_cert/replication_tls_key for mTLS), or explicitly set allow_insecure_plaintext_remote = true on a trusted private network"
+                )));
+            }
+        }
+        if self.auth_max_concurrent == 0 || self.auth_max_concurrent > 64 {
+            return Err(VaziError::invalid(
+                "auth_max_concurrent must be 1..=64 (default 4; each concurrent Argon2 operation holds argon2_m_kib of memory)",
+            ));
+        }
+        if self.auth_failure_limit_per_minute > 10_000 {
+            return Err(VaziError::invalid(
+                "auth_failure_limit_per_minute must be <= 10000 (default 10, 0 disables)",
+            ));
+        }
         if self.argon2_m_kib < 8 || self.argon2_t_cost == 0 || self.argon2_p_lanes == 0 {
             return Err(VaziError::invalid(
                 "argon2 parameters must be m_kib >= 8, t_cost >= 1, p_lanes >= 1 (OWASP default m=19456,t=2,p=1)",
             ));
         }
+        vazi_crypto::Argon2Params {
+            m_kib: self.argon2_m_kib,
+            t_cost: self.argon2_t_cost,
+            p_lanes: self.argon2_p_lanes,
+        }
+        .validate()
+        .map_err(|e| {
+            VaziError::invalid(format!(
+                "argon2 parameters out of accepted range: {}",
+                e.message
+            ))
+        })?;
         if self.consensus {
             match self.consensus_id {
                 None | Some(0) => {
@@ -627,6 +829,16 @@ impl ServerConfig {
             if self.consensus_snapshot_retention == 0 {
                 return Err(VaziError::invalid(
                     "consensus_snapshot_retention must be > 0",
+                ));
+            }
+            let tls_parts = [
+                self.consensus_tls_cert.is_some(),
+                self.consensus_tls_key.is_some(),
+                self.consensus_identity_file.is_some(),
+            ];
+            if tls_parts.iter().any(|set| *set) && !tls_parts.iter().all(|set| *set) {
+                return Err(VaziError::invalid(
+                    "consensus mTLS identity needs all of consensus_tls_cert, consensus_tls_key and consensus_identity_file (or none of them)",
                 ));
             }
             if self.consensus_election_timeout_min_ms == 0
@@ -676,21 +888,34 @@ impl ServerConfig {
                 ));
             }
         }
-        if self.pbkdf2_iterations < 1000 {
-            return Err(VaziError::invalid(
-                "pbkdf2_iterations must be >= 1000 (default 210000)",
-            ));
+        if !(1000..=auth::MAX_PBKDF2_ITERATIONS).contains(&self.pbkdf2_iterations) {
+            return Err(VaziError::invalid(format!(
+                "pbkdf2_iterations must be 1000..={} (default 210000)",
+                auth::MAX_PBKDF2_ITERATIONS
+            )));
         }
         Ok(())
     }
 }
 
-fn vazi_storage_env_key() -> Option<vazi_sql::EncryptionKey> {
+fn vazi_storage_env_key() -> Result<Option<vazi_sql::EncryptionKey>> {
     // VAZI_ENCRYPTION_KEY_HEX (passphrase is handled via config).
-    std::env::var("VAZI_ENCRYPTION_KEY_HEX")
-        .ok()
-        .and_then(|hex| vazi_crypto::key_from_hex(&hex).ok())
-        .map(vazi_sql::EncryptionKey::RawKey)
+    // Set-but-invalid is an explicit startup error, never a silent
+    // fall-back to plaintext storage.
+    match std::env::var("VAZI_ENCRYPTION_KEY_HEX") {
+        Err(_) => Ok(None),
+        Ok(hex) if hex.trim().is_empty() => Err(VaziError::invalid(
+            "VAZI_ENCRYPTION_KEY_HEX is set but empty; unset it for plaintext or set a 64-hex-char key",
+        )),
+        Ok(hex) => vazi_crypto::key_from_hex(&hex)
+            .map(|key| Some(vazi_sql::EncryptionKey::RawKey(key)))
+            .map_err(|e| {
+                VaziError::invalid(format!(
+                    "VAZI_ENCRYPTION_KEY_HEX is set but invalid ({}); refusing to start with plaintext storage",
+                    e.message
+                ))
+            }),
+    }
 }
 
 fn parse_optional_port(value: &str) -> Option<Option<u16>> {
@@ -885,8 +1110,9 @@ impl Shared {
         &self,
         authorization: Option<&str>,
         query_token: Option<&str>,
+        peer_ip: Option<&str>,
     ) -> Result<Identity> {
-        let result = self.authenticate_inner(authorization, query_token);
+        let result = self.authenticate_inner(authorization, query_token, peer_ip);
         match &result {
             Err(_) => {
                 self.audit("auth", "unknown", "http_authenticate", "failure", "");
@@ -911,6 +1137,7 @@ impl Shared {
         &self,
         authorization: Option<&str>,
         query_token: Option<&str>,
+        peer_ip: Option<&str>,
     ) -> Result<Identity> {
         if let Some(header) = authorization {
             let header = header.trim();
@@ -929,6 +1156,14 @@ impl Shared {
                 .strip_prefix("Basic ")
                 .or_else(|| header.strip_prefix("basic "))
             {
+                // Reject oversized credentials before decoding or
+                // hashing: base64 of username(64) + ':' + password(1024).
+                if encoded.trim().len() > 1460 {
+                    return Err(VaziError::new(
+                        ErrorCode::AuthenticationFailed,
+                        "malformed Basic authorization header",
+                    ));
+                }
                 let decoded = codec::base64_decode(encoded.trim()).ok_or_else(|| {
                     VaziError::new(
                         ErrorCode::AuthenticationFailed,
@@ -942,7 +1177,7 @@ impl Shared {
                         "malformed Basic authorization header",
                     )
                 })?;
-                let role = self.auth.verify(username, password)?;
+                let role = self.auth.verify_from(username, password, peer_ip)?;
                 return Ok(Identity {
                     name: username.to_string(),
                     role,
@@ -1039,6 +1274,23 @@ pub struct ServerHandle {
     shared: Arc<Shared>,
     /// Exclusive data-directory lock for this server's lifetime.
     _dir_lock: Option<vazi_storage::DataDirLock>,
+}
+
+/// Address to connect to in order to wake an accept loop bound to
+/// `addr`. For wildcard binds (`0.0.0.0`/`::`) connecting to the
+/// unspecified address does not reliably reach the listener, so
+/// wake via loopback instead.
+pub(crate) fn wake_addr(addr: std::net::SocketAddr) -> std::net::SocketAddr {
+    if addr.ip().is_unspecified() {
+        let loopback = if addr.is_ipv6() {
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        } else {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        };
+        std::net::SocketAddr::new(loopback, addr.port())
+    } else {
+        addr
+    }
 }
 
 impl ServerHandle {
@@ -1164,12 +1416,12 @@ impl ServerHandle {
     pub fn shutdown(mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         // Wake the accept loops.
-        let _ = TcpStream::connect(self.addr);
+        let _ = TcpStream::connect(wake_addr(self.addr));
         if let Some(addr) = self.http_addr {
-            let _ = TcpStream::connect(addr);
+            let _ = TcpStream::connect(wake_addr(addr));
         }
         if let Some(addr) = self.pg_addr {
-            let _ = TcpStream::connect(addr);
+            let _ = TcpStream::connect(wake_addr(addr));
         }
         for join in self.joins.drain(..) {
             let _ = join.join();
@@ -1205,7 +1457,7 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
         vazi_storage::DataDirLock::acquire_exclusive(&config.data_dir, "start a second server")?;
     let encryption = match &config.encryption_passphrase {
         Some(passphrase) => Some(vazi_sql::EncryptionKey::Passphrase(passphrase.clone())),
-        None => vazi_storage_env_key(),
+        None => vazi_storage_env_key()?,
     };
     let db_name = config.database.clone().unwrap_or_else(|| {
         config
@@ -1242,13 +1494,17 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
         encryption.clone(),
         config.max_record_bytes,
     )?;
-    let auth = AuthStore::open_with_params(
+    let auth = AuthStore::open_with_limits(
         &config.data_dir,
         config.pbkdf2_iterations,
         vazi_crypto::Argon2Params {
             m_kib: config.argon2_m_kib,
             t_cost: config.argon2_t_cost,
             p_lanes: config.argon2_p_lanes,
+        },
+        auth::AuthLimits {
+            max_concurrent: config.auth_max_concurrent,
+            failure_limit_per_minute: config.auth_failure_limit_per_minute,
         },
     )?;
     let token_store = tokens::TokenStore::open(&config.data_dir)?;
@@ -1273,11 +1529,63 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
             }
         }
     }
+    // Loud warnings for insecure-but-explicit configurations.
+    // (Remote plaintext without the override never reaches here:
+    // validate() refuses it.)
+    let remote_bind = !ServerConfig::host_is_loopback(&config.host);
     if config.allow_anonymous {
+        if remote_bind {
+            log(
+                "warn",
+                "anonymous_access_enabled_remote",
+                &format!(
+                    "host={} msg=\"SECURITY WARNING: allow_anonymous is on AND the bind host is not loopback: ANY client that can reach this server gets the admin role with no password. Turn allow_anonymous off before exposing this server\"",
+                    config.host
+                ),
+            );
+        } else {
+            log(
+                "warn",
+                "anonymous_access_enabled",
+                "msg=\"allow_anonymous is on: unauthenticated clients get the admin role (local development only)\"",
+            );
+        }
+    }
+    if remote_bind && !config.tls_configured() && config.allow_insecure_plaintext_remote {
         log(
             "warn",
-            "anonymous_access_enabled",
-            "msg=\"allow_anonymous is on: unauthenticated clients get the admin role (local development only)\"",
+            "insecure_plaintext_remote_enabled",
+            &format!(
+                "host={} msg=\"SECURITY WARNING: allow_insecure_plaintext_remote is on: VZP/HTTP/PG (and replication, if enabled) are PLAINTEXT on a non-loopback host — passwords and data cross the network unencrypted and can be read or altered by anyone on the path. Use TLS unless this is a trusted private network or a TLS-terminating proxy sits in front\"",
+                config.host
+            ),
+        );
+    }
+    if remote_bind && config.tls_self_signed && config.tls_cert.is_none() {
+        log(
+            "warn",
+            "tls_self_signed_remote",
+            &format!(
+                "host={} msg=\"SECURITY WARNING: tls_self_signed on a non-loopback host: the generated certificate only covers localhost/127.0.0.1/::1, so remote clients cannot hostname-verify it and must pin this exact certificate; use tls_cert/tls_key with a real certificate for remote access\"",
+                config.host
+            ),
+        );
+    }
+    if config.auth_failure_limit_per_minute == 0 {
+        log(
+            "warn",
+            "auth_failure_rate_limit_disabled",
+            "msg=\"SECURITY WARNING: auth_failure_limit_per_minute = 0 disables failed-login rate limiting; online password guessing is bounded only by Argon2 cost and the concurrency cap\"",
+        );
+    }
+    if remote_bind && config.rate_limit_per_minute == 0 {
+        log(
+            "warn",
+            "http_rate_limit_disabled_remote",
+            &format!(
+                "host={} msg=\"SECURITY WARNING: rate_limit_per_minute = 0 (unlimited HTTP requests) on a non-loopback host\"",
+                config.host
+            ),
         );
     }
     // Phase B TLS: bring-your-own cert, or generated self-signed dev
@@ -1668,6 +1976,18 @@ fn accept_loop(
                 }
                 let shared = shared.clone();
                 std::thread::spawn(move || {
+                    // Bound the pre-auth phase (TLS handshake, PG
+                    // startup) even if the operator disabled the
+                    // idle timeout: a handshake never legitimately
+                    // takes longer than this, and unbounded pre-auth
+                    // sockets are a slow-loris slot exhaustion.
+                    let handshake_timeout = shared
+                        .config
+                        .read_timeout()
+                        .unwrap_or(Duration::from_secs(30))
+                        .min(Duration::from_secs(30));
+                    let _ = stream.set_read_timeout(Some(handshake_timeout));
+                    let _ = stream.set_write_timeout(Some(handshake_timeout));
                     let peer = stream
                         .peer_addr()
                         .map(|a| a.to_string())
@@ -1708,6 +2028,12 @@ fn accept_loop(
                                 }
                                 None => ConnStream::plain(stream),
                             };
+                            // Handshake done: the write cap was for
+                            // the handshake flight only; large
+                            // results to slow clients must not be
+                            // cut at 30s. Reads stay bounded by the
+                            // configured timeout in the handlers.
+                            let _ = conn.set_write_timeout(None);
                             match kind {
                                 ListenerKind::Evp => handle_connection(conn, &shared),
                                 _ => http::handle_http_connection(conn, &shared),
@@ -1772,6 +2098,8 @@ pub fn serve_forever(config: ServerConfig) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 struct Connection {
+    /// Peer IP for auth failure rate limiting.
+    peer_ip: Option<String>,
     hello: Option<Hello>,
     /// Database selected in HELLO (None = primary).
     database: Option<String>,
@@ -1838,10 +2166,8 @@ fn send_error(stream: &mut ConnStream, code: u32, message: &str, fatal: bool) ->
 
 fn handle_connection(mut stream: ConnStream, shared: &Shared) -> Result<()> {
     let _ = stream.set_nodelay();
-    if shared.config.read_timeout_secs > 0 {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(shared.config.read_timeout_secs)));
-    }
     let mut conn = Connection {
+        peer_ip: stream.peer_addr().ok().map(|a| a.ip().to_string()),
         hello: None,
         database: None,
         username: None,
@@ -1852,7 +2178,29 @@ fn handle_connection(mut stream: ConnStream, shared: &Shared) -> Result<()> {
         next_prepared: 1,
     };
     loop {
-        let frame = match read_frame(&mut stream, shared.config.max_frame) {
+        // Pre-auth frames (HELLO/AUTH) are tiny; cap them far below
+        // max_frame so an unauthenticated peer cannot make the
+        // server buffer a media-sized frame before proving identity.
+        // Pre-auth reads keep a hard 30s cap even when the operator
+        // disabled the idle timeout; after AUTH the configured
+        // timeout (possibly disabled) applies.
+        let _ = stream.set_read_timeout(if conn.username.is_none() {
+            Some(
+                shared
+                    .config
+                    .read_timeout()
+                    .unwrap_or(Duration::from_secs(30))
+                    .min(Duration::from_secs(30)),
+            )
+        } else {
+            shared.config.read_timeout()
+        });
+        let frame_cap = if conn.username.is_none() && !shared.config.allow_anonymous {
+            shared.config.max_frame.min(64 * 1024)
+        } else {
+            shared.config.max_frame
+        };
+        let frame = match read_frame(&mut stream, frame_cap) {
             Ok(Some(frame)) => frame,
             Ok(None) => break, // clean EOF
             Err(e) => {
@@ -1968,7 +2316,10 @@ fn dispatch(
             let username = r.string()?;
             let password = r.string()?;
             r.finish()?;
-            let role = match shared.auth.verify(&username, &password) {
+            let role = match shared
+                .auth
+                .verify_from(&username, &password, conn.peer_ip.as_deref())
+            {
                 Ok(role) => role,
                 Err(e) => {
                     shared.audit("auth", &username, "evp_login", "failure", "");
@@ -2079,33 +2430,89 @@ fn open_session(shared: &Shared, conn: &Connection) -> Result<Session> {
 
 /// Minimum role a statement needs. EXPLAIN ANALYZE executes its inner
 /// statement, so it inherits the inner requirement.
+///
+/// This match is deliberately exhaustive with NO wildcard default:
+/// a new `Statement` variant must be classified here explicitly
+/// (compile error) instead of silently inheriting ReadOnly — the
+/// old `_ => ReadOnly` default let readonly users run TRUNCATE and
+/// CALL (procedure bodies write). Classification:
+/// - Admin: DDL, GRANT/REVOKE, VACUUM/ANALYZE, COPY, TRUNCATE
+///   (mass delete + CASCADE/RESTART IDENTITY; no grantable
+///   TRUNCATE privilege exists), trigger-body-only statements.
+/// - ReadWrite: INSERT/UPDATE/DELETE, CALL (bodies are DML/SELECT
+///   only, validated at CREATE PROCEDURE, and grant-checked per
+///   body statement), SELECT .. FOR UPDATE/SHARE (locking),
+///   EXECUTE of a prepared statement (its text is not re-derived
+///   here, so it stays write-class as before).
+/// - ReadOnly: plain SELECT, SHOW/DESCRIBE, transaction/session
+///   control, cursors, session-local SET (except
+///   `strict_permissions`, which is Admin and also checked in the
+///   engine).
 fn required_role(stmt: &Statement) -> Role {
     match stmt {
         Statement::CreateTable { .. }
+        | Statement::CreateTableAs { .. }
+        | Statement::Truncate { .. }
+        | Statement::CreatePartition { .. }
         | Statement::DropTable { .. }
         | Statement::AlterTable { .. }
         | Statement::CreateIndex { .. }
         | Statement::DropIndex { .. }
         | Statement::CreateView { .. }
         | Statement::DropView { .. }
+        | Statement::Vacuum { .. }
         | Statement::Grant { .. }
         | Statement::Revoke { .. }
         | Statement::CreateTrigger { .. }
         | Statement::DropTrigger { .. }
         | Statement::CreateSequence { .. }
-        | Statement::CreatePartition { .. }
         | Statement::DropSequence { .. }
         | Statement::AlterSequence { .. }
         | Statement::Copy { .. }
         | Statement::Analyze(_)
-        | Statement::Vacuum { .. } => Role::Admin,
+        | Statement::CreateSchema { .. }
+        | Statement::DropSchema { .. }
+        | Statement::CreatePolicy { .. }
+        | Statement::DropPolicy { .. }
+        | Statement::CreateFunction { .. }
+        | Statement::DropFunction { .. }
+        | Statement::CreateProcedure { .. }
+        | Statement::DropProcedure { .. }
+        | Statement::TriggerSetNew { .. }
+        | Statement::TriggerReturn { .. } => Role::Admin,
+        Statement::SetConfig { name, .. } if name.eq_ignore_ascii_case("strict_permissions") => {
+            Role::Admin
+        }
         Statement::Insert { .. }
         | Statement::Update { .. }
         | Statement::Delete { .. }
+        | Statement::Call { .. }
         | Statement::ExecutePrepared { .. } => Role::ReadWrite,
+        Statement::Select(select) if select.locking.is_some() => Role::ReadWrite,
         Statement::Prepare { statement, .. } => required_role(statement),
         Statement::Explain { inner, .. } => required_role(inner),
-        _ => Role::ReadOnly,
+        Statement::Select(_)
+        | Statement::Begin { .. }
+        | Statement::Commit
+        | Statement::Rollback
+        | Statement::SetIsolation(_)
+        | Statement::ShowTables
+        | Statement::ShowTriggers
+        | Statement::Describe(_)
+        | Statement::ShowGrants(_)
+        | Statement::Savepoint(_)
+        | Statement::ReleaseSavepoint(_)
+        | Statement::RollbackToSavepoint(_)
+        | Statement::Deallocate(_)
+        | Statement::DeclareCursor { .. }
+        | Statement::FetchCursor { .. }
+        | Statement::CloseCursor(_)
+        | Statement::SetConfig { .. }
+        | Statement::ShowConfig(_)
+        | Statement::ShowSchemas
+        | Statement::ShowPolicies(_)
+        | Statement::ShowFunctions
+        | Statement::ShowStats(_) => Role::ReadOnly,
     }
 }
 

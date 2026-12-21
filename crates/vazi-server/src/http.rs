@@ -95,6 +95,12 @@ pub const ROUTES: &[(&str, &str)] = &[
 ];
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// Body cap for requests without an Authorization header (they will
+/// be refused 401 by routing, public GETs need no body): an
+/// unauthenticated peer must not make the server buffer a
+/// media-sized body before proving identity. Authenticated
+/// requests keep the configured `max_request_bytes`.
+const MAX_UNAUTHENTICATED_BODY_BYTES: usize = 1024 * 1024;
 const OPENAPI_YAML: &str = include_str!("../assets/docs/openapi.yaml");
 
 #[derive(Debug)]
@@ -189,12 +195,23 @@ pub(crate) fn handle_http_connection(stream: ConnStream, shared: &Shared) -> Res
         .peer_addr()
         .map(|a| a.ip().to_string())
         .unwrap_or_else(|_| "?".into());
-    if shared.config.read_timeout_secs > 0 {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(shared.config.read_timeout_secs)));
-    }
+    let _ = stream.set_read_timeout(shared.config.read_timeout());
+    // Request-head deadline: capped at 30s even if the operator
+    // disabled/raised the idle timeout (headers never legitimately
+    // drip longer than that; slow-loris bound).
+    let head_timeout = shared
+        .config
+        .read_timeout()
+        .unwrap_or(Duration::from_secs(30))
+        .min(Duration::from_secs(30));
     let mut reader = BufReader::new(stream);
     loop {
-        let request = match read_request(&mut reader, shared.config.max_request_bytes) {
+        let request = match read_request(
+            &mut reader,
+            shared.config.max_request_bytes,
+            shared.config.allow_anonymous,
+            head_timeout,
+        ) {
             Ok(Some(request)) => request,
             Ok(None) => return Ok(()), // clean EOF
             Err(e) => {
@@ -315,21 +332,97 @@ pub(crate) fn handle_http_connection(stream: ConnStream, shared: &Shared) -> Res
     }
 }
 
+/// Read one line with a hard cap enforced *during* the read (the
+/// old `BufRead::read_line` buffered an unbounded line before the
+/// length check ran, so a peer could force arbitrary allocation
+/// with a single header line). `Ok(None)` = clean EOF before any
+/// byte. Also enforces the request-head deadline between chunks.
+fn read_line_capped(
+    reader: &mut BufReader<ConnStream>,
+    max_bytes: usize,
+    head_timeout: Option<Duration>,
+    deadline: &mut Option<Instant>,
+) -> std::result::Result<Option<String>, HttpError> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        if deadline.map(|d| Instant::now() > d).unwrap_or(false) {
+            return Err(err(408, 1012, "request head read timeout"));
+        }
+        let available = reader
+            .fill_buf()
+            .map_err(|e| err(400, 1012, format!("cannot read request: {e}")))?;
+        // The head deadline starts at the first byte, not when we
+        // began waiting: keep-alive idle time between requests is
+        // bounded by the socket read timeout, not the head cap.
+        if !available.is_empty() && deadline.is_none() {
+            if let Some(timeout) = head_timeout {
+                *deadline = Some(Instant::now() + timeout);
+            }
+        }
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break; // EOF mid-line: return what arrived (parsers reject)
+        }
+        let take = match available.iter().position(|b| *b == b'\n') {
+            Some(pos) => pos + 1,
+            None => available.len(),
+        };
+        if buf.len() + take > max_bytes {
+            return Err(err(431, 1014, "request line/header too large"));
+        }
+        buf.extend_from_slice(&available[..take]);
+        let done = buf.last() == Some(&b'\n');
+        reader.consume(take);
+        if done {
+            break;
+        }
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| err(400, 1012, "request head is not valid UTF-8"))
+}
+
+/// Stream exactly `length` body bytes into `body` in bounded pieces
+/// (never pre-allocate the announced Content-Length: a peer
+/// announcing 192 MiB and sending nothing must cost ~nothing).
+fn read_body_pieces(
+    reader: &mut BufReader<ConnStream>,
+    body: &mut Vec<u8>,
+    length: usize,
+) -> std::result::Result<(), HttpError> {
+    body.reserve(length.min(1024 * 1024));
+    let mut remaining = length;
+    let mut piece = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(piece.len());
+        reader
+            .read_exact(&mut piece[..want])
+            .map_err(|e| err(400, 1012, format!("cannot read request body: {e}")))?;
+        body.extend_from_slice(&piece[..want]);
+        remaining -= want;
+    }
+    Ok(())
+}
+
 fn read_request(
     reader: &mut BufReader<ConnStream>,
     max_body: usize,
+    allow_anonymous: bool,
+    head_timeout: Duration,
 ) -> std::result::Result<Option<Request>, HttpError> {
+    let mut head_deadline: Option<Instant> = None;
     // Request line.
-    let mut line = String::new();
-    let read = reader
-        .read_line(&mut line)
-        .map_err(|e| err(400, 1012, format!("cannot read request: {e}")))?;
-    if read == 0 {
+    let Some(line) = read_line_capped(
+        reader,
+        MAX_HEADER_BYTES,
+        Some(head_timeout),
+        &mut head_deadline,
+    )?
+    else {
         return Ok(None);
-    }
-    if line.len() > MAX_HEADER_BYTES {
-        return Err(err(431, 1014, "request line too large"));
-    }
+    };
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("").to_ascii_uppercase();
     let target = parts.next().unwrap_or("").to_string();
@@ -340,17 +433,19 @@ fn read_request(
     let http11 = version != "HTTP/1.0";
     // Headers.
     let mut headers = Vec::new();
-    let mut header_bytes = 0usize;
+    let mut header_bytes = line.len();
     loop {
-        let mut hline = String::new();
-        let n = reader
-            .read_line(&mut hline)
-            .map_err(|e| err(400, 1012, format!("cannot read headers: {e}")))?;
-        if n == 0 {
+        let Some(hline) = read_line_capped(
+            reader,
+            MAX_HEADER_BYTES.saturating_sub(header_bytes),
+            Some(head_timeout),
+            &mut head_deadline,
+        )?
+        else {
             return Err(err(400, 1012, "connection closed inside headers"));
-        }
-        header_bytes += n;
-        if header_bytes > MAX_HEADER_BYTES {
+        };
+        header_bytes += hline.len();
+        if header_bytes > MAX_HEADER_BYTES || headers.len() > 256 {
             return Err(err(431, 1014, "headers too large"));
         }
         let hline = hline.trim_end();
@@ -383,6 +478,18 @@ fn read_request(
     } else {
         max_body
     };
+    // Pre-auth allocation bound: without an Authorization header
+    // the request cannot pass routing auth (public GETs need no
+    // body), so cap what we buffer for it. Anonymous mode is an
+    // explicit operator choice and keeps the configured cap.
+    let has_authorization = headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+    let max_body = if has_authorization || allow_anonymous {
+        max_body
+    } else {
+        max_body.min(MAX_UNAUTHENTICATED_BODY_BYTES)
+    };
     let mut request = Request {
         method,
         path,
@@ -391,25 +498,26 @@ fn read_request(
         body: Vec::new(),
         http11,
     };
-    // Body: chunked or Content-Length.
+    // Body: chunked or Content-Length, streamed in bounded pieces.
     if request
         .header("transfer-encoding")
         .map(|v| v.to_ascii_lowercase().contains("chunked"))
         .unwrap_or(false)
     {
         loop {
-            let mut size_line = String::new();
-            reader
-                .read_line(&mut size_line)
-                .map_err(|e| err(400, 1012, format!("cannot read chunk: {e}")))?;
+            let Some(size_line) = read_line_capped(reader, 8 * 1024, None, &mut None)? else {
+                return Err(err(400, 1012, "connection closed inside chunked body"));
+            };
             let size = usize::from_str_radix(size_line.trim().split(';').next().unwrap_or(""), 16)
                 .map_err(|_| err(400, 1012, "malformed chunk size"))?;
             if size == 0 {
-                // Trailer headers until blank line.
-                loop {
-                    let mut trailer = String::new();
-                    let n = reader.read_line(&mut trailer).unwrap_or(0);
-                    if n == 0 || trailer.trim().is_empty() {
+                // Trailer headers until blank line (capped).
+                let mut trailer_bytes = 0usize;
+                while let Some(trailer) =
+                    read_line_capped(reader, MAX_HEADER_BYTES, None, &mut None)?
+                {
+                    trailer_bytes += trailer.len();
+                    if trailer.trim().is_empty() || trailer_bytes > MAX_HEADER_BYTES {
                         break;
                     }
                 }
@@ -422,11 +530,11 @@ fn read_request(
                     format!("request body exceeds limit of {max_body} bytes"),
                 ));
             }
-            let mut chunk = vec![0u8; size + 2]; // data + CRLF
+            read_body_pieces(reader, &mut request.body, size)?;
+            let mut crlf = [0u8; 2];
             reader
-                .read_exact(&mut chunk)
-                .map_err(|e| err(400, 1012, format!("cannot read chunk body: {e}")))?;
-            request.body.extend_from_slice(&chunk[..size]);
+                .read_exact(&mut crlf)
+                .map_err(|e| err(400, 1012, format!("cannot read chunk terminator: {e}")))?;
         }
     } else if let Some(length) = request.header("content-length") {
         let length: usize = length
@@ -440,11 +548,7 @@ fn read_request(
                 format!("request body exceeds limit of {max_body} bytes"),
             ));
         }
-        let mut body = vec![0u8; length];
-        reader
-            .read_exact(&mut body)
-            .map_err(|e| err(400, 1012, format!("cannot read request body: {e}")))?;
-        request.body = body;
+        read_body_pieces(reader, &mut request.body, length)?;
     }
     Ok(Some(request))
 }
@@ -606,7 +710,7 @@ fn route(shared: &Shared, request: &Request, peer_ip: &str) -> HttpResult {
     }
     // Throttle unauthenticated attempts by IP, then by identity.
     shared.rate_check(&format!("ip:{peer_ip}"))?;
-    let identity = shared.authenticate(request.header("authorization"), None)?;
+    let identity = shared.authenticate(request.header("authorization"), None, Some(peer_ip))?;
     shared.rate_check(&identity.rate_key())?;
 
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
@@ -676,7 +780,7 @@ fn route(shared: &Shared, request: &Request, peer_ip: &str) -> HttpResult {
             evolution_gate_apply(shared, &identity, request)
         }
         ("POST", ["v1", "evolution", "twin"]) => evolution_twin(shared, &identity, request),
-        ("GET", ["v1", "changes"]) => changes_endpoint(shared, request),
+        ("GET", ["v1", "changes"]) => changes_endpoint(shared, &identity, request),
         ("POST", ["v1", "admin", "tokens"]) => token_create(shared, &identity, request),
         ("GET", ["v1", "admin", "tokens"]) => {
             require_admin(shared, &identity)?;
@@ -804,9 +908,17 @@ fn route(shared: &Shared, request: &Request, peer_ip: &str) -> HttpResult {
             require_admin(shared, &identity)?;
             let body = request.json_body()?;
             let port = body.get("port").and_then(|v| v.as_u64()).map(|v| v as u16);
+            // `force: true` is the explicit disaster-recovery
+            // override of the lag/paused promotion refusal
+            // (divergence is still refused). Admin-only route;
+            // the promotion audit record carries forced=true.
+            let force = body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
             Ok((
                 200,
-                shared.replication.clone().promote(&identity.name, port)?,
+                shared
+                    .replication
+                    .clone()
+                    .promote_with_force(&identity.name, port, force)?,
             ))
         }
         ("POST", ["v1", "admin", "replication", "rejoin"]) => {
@@ -1532,7 +1644,11 @@ fn txn_begin(shared: &Shared, identity: &Identity, request: &Request) -> HttpRes
     .with_database(database.clone());
     shared.execute_routed(&mut session, &mut router, begin_sql, &[])?;
     let pinned = session.schema_revision().map(|r| r.0);
-    let (random, _) = crypto::random_bytes(16);
+    // Unguessable id: OS RNG only, fail closed (never the weak
+    // xorshift fallback).
+    let random = crypto::try_random_bytes(16).ok_or_else(|| {
+        VaziError::internal("OS RNG unavailable; refusing to mint a transaction id")
+    })?;
     let id = format!("txn_{}", crypto::hex(&random));
     shared.rest_txns.lock().unwrap().insert(
         id.clone(),
@@ -2342,7 +2458,7 @@ pub(crate) fn change_event_json(event: &ChangeEvent) -> Json {
     ])
 }
 
-fn changes_endpoint(shared: &Shared, request: &Request) -> HttpResult {
+fn changes_endpoint(shared: &Shared, identity: &Identity, request: &Request) -> HttpResult {
     let since: u64 = match request.query_param("since") {
         Some(v) => v
             .parse()
@@ -2357,8 +2473,30 @@ fn changes_endpoint(shared: &Shared, request: &Request) -> HttpResult {
         None => 100,
     };
     let table = request.query_param("table");
-    let events = shared.db().changes_since(since, table, limit);
-    let next_since = events.last().map(|e| e.seq).unwrap_or(since);
+    // Grant filtering: restricted users only receive events on
+    // tables/columns they hold SELECT on (admins/unrestricted keep
+    // the role-baseline view). Scan past filtered events (bounded)
+    // so a page full of invisible events cannot wedge the cursor;
+    // next_since always advances past everything scanned.
+    let db = shared.db();
+    let is_admin = identity.role == Role::Admin;
+    let mut events = Vec::new();
+    let mut cursor = since;
+    let mut scanned = 0usize;
+    loop {
+        let page = db.changes_since(cursor, table, limit);
+        if page.is_empty() {
+            break;
+        }
+        cursor = page.last().map(|e| e.seq).unwrap_or(cursor);
+        scanned += page.len();
+        let page_len = page.len();
+        events.extend(db.filter_changes_for(&identity.name, is_admin, page));
+        if events.len() >= limit || page_len < limit || scanned >= 10_000 {
+            break;
+        }
+    }
+    events.truncate(limit);
     Ok((
         200,
         Json::obj(vec![
@@ -2366,8 +2504,8 @@ fn changes_endpoint(shared: &Shared, request: &Request) -> HttpResult {
                 "events",
                 Json::Array(events.iter().map(change_event_json).collect()),
             ),
-            ("next_since", Json::u64(next_since)),
-            ("latest_seq", Json::u64(shared.db().latest_change_seq())),
+            ("next_since", Json::u64(cursor)),
+            ("latest_seq", Json::u64(db.latest_change_seq())),
         ]),
     ))
 }

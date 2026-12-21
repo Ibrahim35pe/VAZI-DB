@@ -1,6 +1,37 @@
 # Changelog
 
-## Unreleased (NOT PUBLISHED to any registry)
+## Unreleased — Production Hardening Phases 1-5 (2026-12-21)
+
+All 17 Rust crates v0.1.0 were published on crates.io on
+2026-12-21; other registries remain pending. Hardening phases:
+(1) secure defaults (non-loopback plaintext refused), fault
+injection behind an off-by-default feature, Argon2id limits,
+index/snapshot race fix, dual meta superblock; (2) lock split so
+readers do not wait on commit fsync, reopen 239s -> 1.7s at 100k
+rows, incremental vacuum (memory ceiling remains: versions are
+RAM-resident, ~2.9 KiB/row measured); (3) distributed identity/
+mTLS transport, pre-vote/CheckQuorum, streamed snapshots, LSN
+replication guards, network sharding + SQL routing — proven on
+loopback/multi-process only, multi-host not yet proven; (4)
+benchmark suite vs SQLite/PostgreSQL (100k/1M measured, 10M not
+completed for VAZI due to the memory ceiling); (5) release
+readiness: authorization fixes (TRUNCATE/CALL roles, change-feed
+grant filtering), pre-auth DoS caps and default timeouts,
+fail-closed OS randomness for secrets, KDF parameter caps,
+invalid encryption-env keys now error instead of silent plaintext,
+shard/consensus binaries refuse unauthenticated non-loopback
+listen, streaming blobs included in full/hot backups with
+checksums/encryption and partial PITR filtering, atomic restore
+with format/version checks, frozen 0.1.0 backup fixture, value
+decoder nesting cap (fuzz-found stack overflow), fuzz targets for
+record/WAL encoding, fuzz+audit CI workflow file (to be uploaded
+by the owner), cargo audit clean, docs/LIMITS.md, regenerated
+SBOM, local Release Candidate with SHA-256 checksums. Phase 5
+full test run: 557 passed, 4 timing-sensitive failures (3
+replication loopback tests also failing on the pre-Phase-5 tree in
+this environment, 1 pool test passing alone), 2 ignored.
+
+## Earlier unreleased work
 
 Advanced Evolution wave 2 (2026-12-20): sharding crate (consistent
 hash, epochs/fencing, RF, online rebalance, replica promotion);

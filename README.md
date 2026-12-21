@@ -15,7 +15,7 @@ cryptography/TLS (Argon2id, ChaCha20-Poly1305, rustls — see SECURITY.md).
 <p>
   <img alt="Licence: Apache-2.0" src="https://img.shields.io/badge/licence-Apache--2.0-blue">
   <img alt="Language: Rust" src="https://img.shields.io/badge/language-Rust-b7410e">
-  <img alt="Version: v0.1.0, not published" src="https://img.shields.io/badge/version-v0.1.0%20(not%20published)-yellow">
+  <img alt="Version: v0.1.0 on crates.io" src="https://img.shields.io/badge/version-v0.1.0%20crates.io-green">
   <img alt="External crates: crypto/TLS only" src="https://img.shields.io/badge/external%20crates-crypto%2FTLS%20only-green">
 </p>
 
@@ -30,12 +30,16 @@ cryptography/TLS (Argon2id, ChaCha20-Poly1305, rustls — see SECURITY.md).
 > streaming blobs, VECTOR/graph/time-series/document operations,
 > row-level security, SQL schemas, SQL functions/procedures, adaptive
 > advisor, benchmark/soak/fault harnesses) are implemented and tested
-> (353 Rust + 21 TypeScript SDK + 20 Python SDK + 21 TypeScript
-> integration + 7 Prisma-adapter tests + 143-check ODBC harness,
-> plus a 10-check real-browser test and the 17-check demo-game
-> end-to-end verification).
-> **v0.1.0 is NOT PUBLISHED** — there are no registry accounts yet, so nothing
-> is on crates.io / npm / PyPI / Docker Hub. Build from this source tree.
+> (**557 Rust tests passed + 2 ignored at hardening Phase 5,
+> 2026-12-21**, with 4 timing-sensitive failures in that run — 3
+> replication loopback tests that also fail on the pre-Phase-5 tree
+> in this environment and 1 pool eviction test that passes alone; earlier SDK counts: 21 TypeScript SDK + 20 Python
+> SDK + 21 TypeScript integration + 7 Prisma-adapter tests +
+> 143-check ODBC harness, plus a 10-check real-browser test and the
+> 17-check demo-game end-to-end verification).
+> **v0.1.0 Rust crates are published on crates.io** (all 17 crates,
+> 2026-12-21). npm / PyPI / Docker Hub and other registries are not
+> published yet.
 > Known limits are listed plainly [below](#honest-status--limits).
 
 <!-- The promo video and poster ship with the release/folder; the paths below
@@ -109,7 +113,8 @@ an isolated copy before they touch real data.
 
 **Not yet:** multi-region automatic HA, very large analytical
 workloads, or production use that needs registry-published packages —
-v0.1.0 is pre-production and not published; WAL replication is manual
+v0.1.0 is pre-production (Rust crates on crates.io, other registries
+pending); WAL replication is manual
 failover, while opt-in Raft consensus mode is tested on local nodes
 but not yet proven across real multi-device/multi-region deployments
 (limits stated plainly in
@@ -409,7 +414,8 @@ Requires a Rust toolchain. External crates are used only for vetted
 cryptography/TLS (see SECURITY.md); everything else is VAZI's own code.
 
 ```bash
-cargo test --workspace        # 309 Rust tests (+1 ignored 128 MiB media proof)
+cargo test --workspace        # 557 Rust tests passed + 2 ignored (Phase 5, 2026-12-21;
+                              # 4 timing-sensitive failures in that local run, see docs/RELEASE_CANDIDATE.md)
 cargo build --release --workspace
 ```
 
@@ -721,12 +727,34 @@ Security/ops (Phase B): TLS for VZP/REST/WS/PG (opt-in, verified
 clients, no insecure mode), Argon2id password hashing, table/column
 GRANT/REVOKE permissions, opt-in ChaCha20-Poly1305 encryption at
 rest + encrypted/hot/incremental backups, disk/WAL monitoring,
-audit rotation, chunked resumable migration backfill. Plaintext and
-unencrypted operation remain the defaults — see
-[SECURITY.md](SECURITY.md).
+audit rotation, chunked resumable migration backfill. Since
+hardening Phase 1 (2026-12-21) plaintext on the wire is
+**loopback-only by default** (non-loopback bind without TLS refuses
+to start; explicit `allow_insecure_plaintext_remote` override only),
+while **encryption at rest remains opt-in — plaintext at rest is
+still the default**. See [SECURITY.md](SECURITY.md) and the full
+honest list in [docs/LIMITS.md](docs/LIMITS.md).
 
-What is **not** there yet, claimed nowhere:
+What is **not** there yet, claimed nowhere (full list:
+[docs/LIMITS.md](docs/LIMITS.md); RC status:
+[docs/RELEASE_CANDIDATE.md](docs/RELEASE_CANDIDATE.md)):
 
+- **Memory ceiling**: MVCC versions/indexes are RAM-resident,
+  measured ≈2.9 KiB/row (Phase 4, 2026-12-21); 10M rows did not
+  complete on an 8 GiB VM (≈29 GiB extrapolated). Lazy versions via
+  the buffer pool are designed, not implemented. Reopen at 1M rows
+  took 36.8 s in that run
+- **Multi-host is not proven**: Raft/replication/sharding/SQL
+  routing are tested on loopback and multiple processes on one
+  host (plus a local fault proxy); independent-machine/WAN proof is
+  planned in docs/MULTI_HOST_TEST_PLAN.md, not executed
+- **Blobs/PITR bounds**: streaming blobs are node-local plaintext
+  files outside WAL, replication, hot backups and PITR; PITR goes
+  to a target LSN (not wall-clock time), not before the base
+  backup, with RPO bounded by the WAL-archive interval (default
+  60 s)
+- **No CRL/OCSP** revocation checking for TLS; no LDAP/OIDC/KMS;
+  no external security audit yet
 - WAL-shipping standby remains manual-failover with no automatic
   fencing. Opt-in Raft consensus mode is wired into `vazi-server`
   write paths and tested with local in-process and multi-process
@@ -750,8 +778,20 @@ What is **not** there yet, claimed nowhere:
   needs Ibrahim's accounts and package-name checks; the Advanced
   Evolution changes in this tree still need their own CI run after
   upload/push
-- **v0.1.0 is NOT PUBLISHED** to any registry; publishing configs are ready
-  in [packaging/PUBLISHING.md](packaging/PUBLISHING.md)
+- **v0.1.0 Rust crates are published on crates.io** (17/17,
+  2026-12-21); other registries still need Ibrahim's accounts — see
+  [packaging/PUBLISHING.md](packaging/PUBLISHING.md)
+
+Fuzzing: a deterministic mutation fuzz harness (`fuzz/`, see
+[fuzz/README.md](fuzz/README.md)) covers the SQL parser, the VZP/1
+frame parser, record/value encoding and the WAL codec, with
+round-trip/idempotence property checks and a corpus of regression
+seeds. It is mutation fuzzing, not coverage-guided fuzzing, and its
+known recursion caps are documented there.
+`.github/workflows/fuzz-audit.yml` adds short fuzz + `cargo audit`
+on pull requests and a longer weekly/manual run — that workflow
+file must be uploaded to GitHub by Ibrahim himself (the GitHub
+connector refuses workflow files).
 
 ## Documentation
 
@@ -763,6 +803,8 @@ What is **not** there yet, claimed nowhere:
 | [docs/GLOSSARY.md](docs/GLOSSARY.md) | Terms in plain English + Arabic |
 | [docs/EXAMPLES.md](docs/EXAMPLES.md) | Runnable examples index (game, quickstart, SDKs, integrations) |
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Troubleshooting and FAQ |
+| [docs/LIMITS.md](docs/LIMITS.md) | Known limits, plainly: memory ceiling, multi-host proof, blobs/PITR, security defaults |
+| [docs/RELEASE_CANDIDATE.md](docs/RELEASE_CANDIDATE.md) | Release-candidate gates and status |
 
 **Guides**
 

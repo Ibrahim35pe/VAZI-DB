@@ -5,9 +5,31 @@ Vazi DB v0.1.0 is a first release; treat it as pre-production.
 ## Known security posture (honest)
 
 Phase B (2026-12-19) added TLS, Argon2id, table/column permissions
-and opt-in encryption. **Plaintext/unencrypted operation is still
-the default** — every protection is opt-in, and misconfiguration
-fails closed rather than silently downgrading.
+and opt-in encryption. Hardening Phase 1 (2026-12-21) changed the
+defaults on the wire: **plaintext is loopback-only by default**
+(below). **Encryption at rest is still opt-in — plaintext at rest
+remains the default** until you enable it. Misconfiguration fails
+closed rather than silently downgrading. The full honest list is
+`docs/LIMITS.md`.
+
+- **Secure defaults (Phase 1)**: binding a non-loopback host
+  without TLS **refuses to start** — client listeners (VZP/HTTP/
+  WebSocket/PG-wire), replication to a non-loopback primary without
+  replication TLS, and consensus on a non-loopback address without
+  a consensus secret or mTLS identity are all refused. Hostnames
+  are never trusted to resolve to loopback. The only escape is the
+  explicit, loudly-logged override
+  `allow_insecure_plaintext_remote = true` (config),
+  `VAZI_ALLOW_INSECURE_PLAINTEXT_REMOTE=1` (env) or
+  `--allow-insecure-plaintext-remote` (CLI) — trusted private
+  network or TLS-terminating proxy only; with it on, passwords and
+  data cross the network unencrypted and the server logs a
+  SECURITY WARNING at startup. On loopback, plaintext operation is
+  still possible (local cleartext). The crash-test `fault_point`
+  hook is behind the off-by-default `fault-injection` Cargo
+  feature; production builds compile it to a no-op. Pre-auth
+  Argon2 work is concurrency/rate limited so unauthenticated
+  clients cannot exhaust CPU/memory through login attempts.
 
 - **TLS** (rustls, ring provider, TLS 1.2+1.3) for VZP/1, HTTP REST,
   WebSocket and PG-wire (SSLRequest upgrade): bring your own
@@ -19,8 +41,9 @@ fails closed rather than silently downgrading.
   --tls-ca`) always verify the server against a CA bundle; for the
   self-signed dev certificate, pass its exact `cert.pem` as the CA
   (pinning). **There is no insecure/skip-verify mode.** Without TLS
-  configured, passwords and tokens cross the wire in cleartext —
-  loopback or trusted network only. Optional mTLS client
+  configured the server only binds loopback by default (above);
+  with the explicit plaintext-remote override, passwords and tokens
+  cross the wire in cleartext — trusted network only. Optional mTLS client
   certificates (`tls_client_ca`, `VAZI_TLS_CLIENT_CA`;
   `tls_require_client_cert` to require them) are verified with
   rustls `WebPkiClientVerifier` on every TLS listener and recorded
@@ -85,6 +108,22 @@ deps in `SBOM.spdx.json`):
 
 Hand-rolling any of the above was explicitly rejected: vetted,
 audited implementations only.
+
+## Fuzzing and dependency audit
+
+A deterministic mutation fuzz harness (`fuzz/`, see
+`fuzz/README.md`) covers the SQL parser, the VZP/1 frame parser,
+record/value encoding (`vazi-types` decode) and the WAL codec
+(compress/decompress, frame scanners, replay). It is mutation
+fuzzing, not coverage-guided fuzzing; known recursion limits of the
+parser/decoder are documented in `fuzz/README.md` and
+`docs/LIMITS.md`. `.github/workflows/fuzz-audit.yml` runs a short
+fuzz pass + `cargo audit` on pull requests and a longer pass
+weekly/manually — **once Ibrahim uploads that workflow file to
+GitHub himself** (the GitHub connector refuses workflow files).
+Locally on 2026-12-21 `cargo audit --deny warnings` was clean for
+both `Cargo.lock` (78 dependencies) and `fuzz/Cargo.lock` (38).
+No external security audit has been performed.
 
 ## Reporting
 

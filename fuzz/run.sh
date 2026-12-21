@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Deterministic fuzz runs: fixed seeds, both parser targets.
+# Deterministic fuzz runs: fixed seeds, all four targets
+# (sql, evp/VZP, record/value encoding, WAL codec).
 # Override iterations with VAZI_FUZZ_ITERATIONS.
 set -euo pipefail
 cd "$(dirname "$0")/.."

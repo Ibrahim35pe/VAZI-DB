@@ -28,9 +28,18 @@
 //!   stream client-side, one chunk at a time.
 //!
 //! Honest limits of this first version:
-//! - Blob files are NOT in the WAL, NOT replicated by consensus, and
-//!   NOT included in hot backups (which copy the database files);
-//!   back up `<data_dir>/blobs/` alongside the database.
+//! - Blob files are NOT in the WAL and NOT replicated by consensus.
+//!   They ARE included in full backups (`vazi backup create`) and
+//!   hot backups (committed `*.blob` + `*.meta.json` pairs under
+//!   `blobs/` in the backup, checksummed and sealed with the rest;
+//!   incomplete uploads under `blobs/uploads/` are never backed
+//!   up). Incremental backups and WAL archives do not carry blobs:
+//!   a PITR/incremental restore gets the blobs as of the full base
+//!   backup, filtered by each blob's stamped `commit_lsn` when a
+//!   `--target-lsn` is given (see `commit_upload_at`). Blobs
+//!   committed after the base backup are missing from such a
+//!   restore, and blobs deleted after the base backup reappear —
+//!   there is no deferred-deletion log.
 //! - Blob files are plaintext on disk. When encryption at rest is
 //!   enabled for the database, the blob endpoints refuse (501)
 //!   rather than silently storing media unencrypted next to an
@@ -148,11 +157,19 @@ pub struct BlobMeta {
     pub crc32: u32,
     pub chunk_crc32: Vec<u32>,
     pub created_at_micros: i64,
+    /// Engine LSN current when the blob was committed (stamped by
+    /// the HTTP commit path). Lets PITR restore exclude blobs that
+    /// did not exist yet at `--target-lsn`. `None` for blobs
+    /// committed before this field existed (or via the unstamped
+    /// `commit_upload`): their position on the LSN timeline is
+    /// unknown, so PITR keeps them and warns. Serialized only when
+    /// present, so older readers see the exact old format.
+    pub commit_lsn: Option<u64>,
 }
 
 impl BlobMeta {
     pub fn to_json(&self) -> Json {
-        Json::obj(vec![
+        let mut fields = vec![
             ("id", Json::str(self.id.clone())),
             ("owner", Json::str(self.owner.clone())),
             (
@@ -180,7 +197,11 @@ impl BlobMeta {
                 ),
             ),
             ("created_at_micros", Json::i64(self.created_at_micros)),
-        ])
+        ];
+        if let Some(commit_lsn) = self.commit_lsn {
+            fields.push(("commit_lsn", Json::u64(commit_lsn)));
+        }
+        Json::obj(fields)
     }
 
     fn from_json(json: &Json) -> Result<BlobMeta> {
@@ -225,6 +246,8 @@ impl BlobMeta {
                 .get("created_at_micros")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0),
+            // Absent in metadata written before commit_lsn existed.
+            commit_lsn: json.get("commit_lsn").and_then(|v| v.as_u64()),
         })
     }
 }
@@ -378,9 +401,13 @@ fn valid_id(id: &str, prefix: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn new_id(prefix: &str) -> String {
-    let (random, _) = crypto::random_bytes(16);
-    format!("{prefix}{}", crypto::hex(&random))
+fn new_id(prefix: &str) -> Result<String> {
+    // Unguessable id (upload/blob ids act as capabilities alongside
+    // owner checks): OS RNG only, fail closed.
+    let random = crypto::try_random_bytes(16).ok_or_else(|| {
+        VaziError::internal("OS RNG unavailable; refusing to mint a blob/upload id")
+    })?;
+    Ok(format!("{prefix}{}", crypto::hex(&random)))
 }
 
 fn sync_dir(dir: &Path) {
@@ -661,8 +688,8 @@ impl BlobStore {
         self.sweep_expired_uploads();
         let now = crate::tokens::now_micros();
         let meta = UploadMeta {
-            upload_id: new_id("upl_"),
-            blob_id: new_id("blob_"),
+            upload_id: new_id("upl_")?,
+            blob_id: new_id("blob_")?,
             owner: owner.to_string(),
             name,
             content_type,
@@ -793,6 +820,24 @@ impl BlobStore {
         is_admin: bool,
         expected_crc32: Option<u32>,
     ) -> Result<BlobMeta> {
+        self.commit_upload_at(upload_id, owner, is_admin, expected_crc32, None)
+    }
+
+    /// Like [`BlobStore::commit_upload`], stamping `commit_lsn`
+    /// (the engine LSN current at commit) into the blob metadata
+    /// for PITR filtering. The stamp is the LSN *before* any row
+    /// referencing the blob is inserted (blob first, row second),
+    /// so `commit_lsn <= target` never excludes a blob whose
+    /// referencing row is inside the target; it may keep an orphan
+    /// whose row lands after the target, which is harmless.
+    pub fn commit_upload_at(
+        &self,
+        upload_id: &str,
+        owner: &str,
+        is_admin: bool,
+        expected_crc32: Option<u32>,
+        commit_lsn: Option<u64>,
+    ) -> Result<BlobMeta> {
         let _guard = self.lock.lock().unwrap();
         let meta = self.live_upload(upload_id, owner, is_admin)?;
         if let Some(expected) = meta.expected_size {
@@ -854,6 +899,7 @@ impl BlobStore {
             crc32: whole_crc,
             chunk_crc32: meta.chunk_crc32.clone(),
             created_at_micros: crate::tokens::now_micros(),
+            commit_lsn,
         };
         std::fs::rename(
             self.upload_data_path(upload_id),
@@ -966,6 +1012,190 @@ impl BlobStore {
         sync_dir(&self.root);
         Ok(meta)
     }
+
+    /// Copy every committed blob pair into `dest_blobs_dir` (the
+    /// `blobs/` directory of a backup) under the store lock, so a
+    /// concurrent commit/delete cannot tear a pair mid-copy —
+    /// blob operations block for the duration, the same stated
+    /// trade-off as the hot-backup engine lock. Incomplete uploads
+    /// (`uploads/`) are never copied. Each copied pair is CRC-
+    /// verified against its metadata before returning.
+    pub fn snapshot_committed(&self, dest_blobs_dir: &Path) -> Result<BlobBackupSummary> {
+        let _guard = self.lock.lock().unwrap();
+        copy_committed_pairs(&self.root, dest_blobs_dir)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Backup pair copy / verification (shared by hot backup and the CLI)
+// ---------------------------------------------------------------------------
+
+/// Result of copying committed blob pairs into a backup.
+#[derive(Debug, Clone, Default)]
+pub struct BlobBackupSummary {
+    /// Number of committed blob pairs copied.
+    pub count: usize,
+    /// Total bytes of blob data (`*.blob` files; metadata excluded).
+    pub bytes: u64,
+    /// Backup-relative paths (`blobs/<id>.blob`, `blobs/<id>.meta.json`),
+    /// sorted — these go into the manifest `files=` list so they are
+    /// covered by SHA256SUMS and backup encryption.
+    pub files: Vec<String>,
+    /// Incomplete pairs in the source (data without metadata or
+    /// vice versa — a crash mid-commit, or an offline copy racing
+    /// a live server) that were excluded, never silently included.
+    pub skipped_incomplete: usize,
+}
+
+/// Scan a blobs directory: complete pairs' metadata (sorted by id)
+/// and the ids of incomplete pairs. A missing directory is empty.
+/// Files that are not blob pairs (`uploads/`, `.tmp` leftovers) are
+/// ignored; a `*.blob`/`*.meta.json` with a malformed id is
+/// corruption and fails.
+fn scan_blob_pairs(blobs_dir: &Path) -> Result<(Vec<BlobMeta>, Vec<String>)> {
+    let mut data_ids = std::collections::BTreeSet::new();
+    let mut meta_ids = std::collections::BTreeSet::new();
+    let entries = match std::fs::read_dir(blobs_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(id) = name.strip_suffix(".blob") {
+            if !valid_id(id, "blob_") {
+                return Err(corrupt(format!(
+                    "malformed blob file name {name} in {}",
+                    blobs_dir.display()
+                )));
+            }
+            data_ids.insert(id.to_string());
+        } else if let Some(id) = name.strip_suffix(".meta.json") {
+            if !valid_id(id, "blob_") {
+                return Err(corrupt(format!(
+                    "malformed blob metadata file name {name} in {}",
+                    blobs_dir.display()
+                )));
+            }
+            meta_ids.insert(id.to_string());
+        }
+    }
+    let mut metas = Vec::new();
+    let mut incomplete = Vec::new();
+    for id in data_ids.union(&meta_ids) {
+        if data_ids.contains(id) && meta_ids.contains(id) {
+            let text = std::fs::read_to_string(blobs_dir.join(format!("{id}.meta.json")))?;
+            let meta = BlobMeta::from_json(&crate::json::parse(&text)?)?;
+            if meta.id != *id {
+                return Err(corrupt(format!(
+                    "blob metadata {id}.meta.json describes a different blob {}",
+                    meta.id
+                )));
+            }
+            metas.push(meta);
+        } else {
+            incomplete.push(id.clone());
+        }
+    }
+    Ok((metas, incomplete))
+}
+
+/// Verify every committed pair in `blobs_dir`: pair completeness,
+/// metadata parses and matches the file name, data size equals
+/// `meta.size`, and the streaming whole-blob CRC-32 equals
+/// `meta.crc32`. An incomplete pair here is corruption (a backup
+/// must never contain half a blob), unlike in a live source
+/// directory. Returns the verified metadata sorted by id; a
+/// missing directory verifies as zero blobs (the caller compares
+/// against the manifest count).
+pub fn verify_blob_pairs(blobs_dir: &Path) -> Result<Vec<BlobMeta>> {
+    let (metas, incomplete) = scan_blob_pairs(blobs_dir)?;
+    if let Some(id) = incomplete.first() {
+        return Err(corrupt(format!(
+            "incomplete blob pair for {id} in {} ({} half-pair(s)); the backup is corrupt or truncated",
+            blobs_dir.display(),
+            incomplete.len()
+        )));
+    }
+    for meta in &metas {
+        if meta.chunk_crc32.len() as u64 != meta.chunk_count {
+            return Err(corrupt(format!(
+                "blob {} metadata lists {} chunk CRCs for {} chunks",
+                meta.id,
+                meta.chunk_crc32.len(),
+                meta.chunk_count
+            )));
+        }
+        let mut file = File::open(blobs_dir.join(format!("{}.blob", meta.id)))?;
+        let mut state = 0xFFFF_FFFFu32;
+        let mut total = 0u64;
+        let mut buf = vec![0u8; IO_PIECE];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            state = crc32_update(state, &buf[..n]);
+            total += n as u64;
+        }
+        let crc = state ^ 0xFFFF_FFFF;
+        if total != meta.size {
+            return Err(corrupt(format!(
+                "blob {} holds {total} bytes but metadata records {}",
+                meta.id, meta.size
+            )));
+        }
+        if crc != meta.crc32 {
+            return Err(corrupt(format!(
+                "blob {} crc32 mismatch: metadata {} but data hashes to {}",
+                meta.id,
+                crc_hex(meta.crc32),
+                crc_hex(crc)
+            )));
+        }
+    }
+    Ok(metas)
+}
+
+/// Copy committed pairs from a live/source blobs directory into
+/// `dest_blobs_dir`, excluding incomplete pairs (counted in the
+/// summary) and `uploads/`. The copies are CRC-verified before
+/// returning, so a source blob that is already corrupt fails the
+/// backup loudly instead of being archived. No destination
+/// directory is created when there is nothing to copy.
+pub fn copy_committed_pairs(
+    src_blobs_dir: &Path,
+    dest_blobs_dir: &Path,
+) -> Result<BlobBackupSummary> {
+    let (metas, incomplete) = scan_blob_pairs(src_blobs_dir)?;
+    let mut summary = BlobBackupSummary {
+        skipped_incomplete: incomplete.len(),
+        ..Default::default()
+    };
+    if metas.is_empty() {
+        return Ok(summary);
+    }
+    std::fs::create_dir_all(dest_blobs_dir)?;
+    for meta in &metas {
+        for suffix in ["blob", "meta.json"] {
+            let name = format!("{}.{suffix}", meta.id);
+            std::fs::copy(src_blobs_dir.join(&name), dest_blobs_dir.join(&name))?;
+            summary.files.push(format!("blobs/{name}"));
+        }
+        summary.count += 1;
+        summary.bytes += meta.size;
+    }
+    summary.files.sort();
+    // Verify what actually landed (catches corrupt source + torn copy).
+    let verified = verify_blob_pairs(dest_blobs_dir)?;
+    if verified.len() != summary.count {
+        return Err(corrupt(format!(
+            "blob copy verification found {} pairs, expected {}",
+            verified.len(),
+            summary.count
+        )));
+    }
+    Ok(summary)
 }
 
 // ---------------------------------------------------------------------------
@@ -1115,7 +1345,7 @@ pub(crate) fn handle(
 ) -> std::result::Result<BlobHttpResponse, HttpError> {
     // Same auth + rate-limit pipeline as the JSON routes.
     shared.rate_check(&format!("ip:{peer_ip}"))?;
-    let identity = shared.authenticate(request.header("authorization"), None)?;
+    let identity = shared.authenticate(request.header("authorization"), None, Some(peer_ip))?;
     shared.rate_check(&identity.rate_key())?;
     if shared.db().engine().is_encrypted() {
         return Err(err(
@@ -1202,11 +1432,14 @@ pub(crate) fn handle(
         ("POST", ["v1", "blobs", "uploads", upload_id, "commit"]) => {
             require_write_role(shared, &identity)?;
             let body = request.json_body()?;
-            let blob = shared.blobs.commit_upload(
+            // Stamp the engine LSN current at commit so PITR
+            // restore can exclude blobs newer than --target-lsn.
+            let blob = shared.blobs.commit_upload_at(
                 upload_id,
                 &identity.rate_key(),
                 is_admin,
                 opt_crc(&body, "expected_crc32")?,
+                Some(shared.db().engine().current_lsn()),
             )?;
             shared.audit(
                 "admin",
@@ -1653,6 +1886,102 @@ mod tests {
                 None
             )
             .is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_lsn_stamped_and_old_meta_still_parses() {
+        let (dir, store) = temp_store("commit-lsn", 10 * 1024 * 1024, 3600);
+        let data = payload(1000, 3);
+        let up = store
+            .begin_upload("user:a", None, None, Some(MIN_CHUNK_SIZE), None, None)
+            .unwrap();
+        store
+            .put_chunk(&up.upload_id, "user:a", false, 0, &data, None)
+            .unwrap();
+        let blob = store
+            .commit_upload_at(&up.upload_id, "user:a", false, None, Some(4242))
+            .unwrap();
+        assert_eq!(blob.commit_lsn, Some(4242));
+        // Persisted + reloaded, and exposed in JSON.
+        assert_eq!(store.blob_meta(&blob.id).unwrap().commit_lsn, Some(4242));
+        assert!(blob
+            .to_json()
+            .to_string_compact()
+            .contains("\"commit_lsn\":4242"));
+        // Metadata written before the field existed parses as None
+        // and re-serializes without the field (old format preserved).
+        let old = crate::json::parse(
+            &blob
+                .to_json()
+                .to_string_compact()
+                .replace(",\"commit_lsn\":4242", ""),
+        )
+        .unwrap();
+        let parsed = BlobMeta::from_json(&old).unwrap();
+        assert_eq!(parsed.commit_lsn, None);
+        assert!(!parsed.to_json().to_string_compact().contains("commit_lsn"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_committed_excludes_uploads_and_incomplete_pairs() {
+        let (dir, store) = temp_store("snapshot", 10 * 1024 * 1024, 3600);
+        let data = payload(MIN_CHUNK_SIZE + 5, 9);
+        let up = store
+            .begin_upload("user:a", None, None, Some(MIN_CHUNK_SIZE), None, None)
+            .unwrap();
+        for (i, piece) in data.chunks(MIN_CHUNK_SIZE).enumerate() {
+            store
+                .put_chunk(&up.upload_id, "user:a", false, i as u64, piece, None)
+                .unwrap();
+        }
+        let blob = store
+            .commit_upload_at(&up.upload_id, "user:a", false, None, Some(7))
+            .unwrap();
+        // An incomplete upload and an orphan half-pair must not be copied.
+        let pending = store
+            .begin_upload("user:a", None, None, Some(MIN_CHUNK_SIZE), None, None)
+            .unwrap();
+        store
+            .put_chunk(&pending.upload_id, "user:a", false, 0, b"partial", None)
+            .unwrap();
+        std::fs::write(
+            dir.join("blobs")
+                .join("blob_0123456789abcdef0123456789abcdef.blob"),
+            b"orphan",
+        )
+        .unwrap();
+
+        let dest = dir.join("backup").join("blobs");
+        let summary = store.snapshot_committed(&dest).unwrap();
+        assert_eq!(summary.count, 1);
+        assert_eq!(summary.bytes, data.len() as u64);
+        assert_eq!(summary.skipped_incomplete, 1);
+        assert_eq!(
+            summary.files,
+            vec![
+                format!("blobs/{}.blob", blob.id),
+                format!("blobs/{}.meta.json", blob.id),
+            ]
+        );
+        assert!(!dest.join("uploads").exists());
+        let verified = verify_blob_pairs(&dest).unwrap();
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0].commit_lsn, Some(7));
+        assert_eq!(
+            std::fs::read(dest.join(format!("{}.blob", blob.id))).unwrap(),
+            data
+        );
+        // Corruption and half-pairs in a backup are hard errors.
+        let data_path = dest.join(format!("{}.blob", blob.id));
+        let mut bytes = std::fs::read(&data_path).unwrap();
+        bytes[0] ^= 0xFF;
+        std::fs::write(&data_path, &bytes).unwrap();
+        assert!(verify_blob_pairs(&dest).is_err(), "crc mismatch must fail");
+        std::fs::write(&data_path, &data).unwrap();
+        std::fs::remove_file(dest.join(format!("{}.meta.json", blob.id))).unwrap();
+        assert!(verify_blob_pairs(&dest).is_err(), "half-pair must fail");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -95,12 +95,9 @@ impl TokenStore {
                 "invalid token name {name:?} (1-64 chars, no whitespace)"
             )));
         }
-        let (random, os_rng) = crypto::random_bytes(32);
-        if !os_rng {
-            return Err(VaziError::internal(
-                "OS RNG unavailable; refusing to mint an API token from a weak RNG",
-            ));
-        }
+        let random = crypto::try_random_bytes(32).ok_or_else(|| {
+            VaziError::internal("OS RNG unavailable; refusing to mint an API token from a weak RNG")
+        })?;
         let plaintext = format!("vazi_{}", crypto::hex(&random));
         let now = now_micros();
         let mut tokens = self.tokens.lock().unwrap();
@@ -124,6 +121,14 @@ impl TokenStore {
     /// Verify a presented Bearer token. Unknown and expired tokens
     /// produce the same error.
     pub fn verify(&self, presented: &str) -> Result<ApiToken> {
+        // Real tokens are 69 chars; refuse oversized input before
+        // hashing/comparison work.
+        if presented.len() > 256 {
+            return Err(VaziError::new(
+                ErrorCode::AuthenticationFailed,
+                "invalid or expired API token",
+            ));
+        }
         self.reload_if_changed();
         let hash = crypto::sha256(presented.as_bytes());
         let now = now_micros();
