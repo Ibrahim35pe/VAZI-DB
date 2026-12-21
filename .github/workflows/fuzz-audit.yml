@@ -1,0 +1,99 @@
+# Vazi DB fuzz + dependency audit.
+#
+# UPLOAD NOTE (Phase 5, 2026-12-21): this file is ready in the repo
+# tree, but Ibrahim must upload it to GitHub himself (web UI:
+# "Add file" -> ".github/workflows/fuzz-audit.yml", or git push from
+# his own machine). The GitHub connector/app Muse uses refuses to
+# create or modify workflow files, so it cannot land through Muse.
+# Until he uploads it, none of this runs in CI — fuzzing and
+# `cargo audit` are local-only. See docs/RELEASE_CANDIDATE.md.
+#
+# What runs:
+#   * pull_request: short fuzz pass (20k iterations, all targets)
+#     + cargo audit on the workspace and fuzz lockfiles.
+#   * schedule (weekly) / workflow_dispatch: longer fuzz pass
+#     (200k iterations, or the dispatch input) + cargo audit.
+# The fuzz harness is deterministic mutation fuzzing (fuzz/README.md),
+# not coverage-guided; a green run proves panic-freedom on the
+# sampled seeds, nothing more. Failures upload fuzz/fuzz-failures/
+# as an artifact with the exact reproducing input.
+
+name: Fuzz + audit
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: "Fuzz iterations per seed (all targets)"
+        required: false
+        default: "200000"
+  schedule:
+    # Mondays 04:17 UTC — off-peak, weekly.
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cargo-audit:
+    name: cargo audit (RustSec advisories)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Audit workspace lockfile
+        run: cargo audit --deny warnings
+      # fuzz/Cargo.lock is gitignored (detached harness crate), so
+      # generate it on the runner before auditing it.
+      - name: Audit fuzz harness lockfile
+        run: |
+          cargo generate-lockfile --manifest-path fuzz/Cargo.toml
+          cargo audit --deny warnings --file fuzz/Cargo.lock
+
+  fuzz:
+    name: Deterministic fuzz (sql/evp/record/wal)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: Build fuzz harness
+        run: cargo build --release --manifest-path fuzz/Cargo.toml
+      - name: Run fuzz
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ITERATIONS: ${{ inputs.iterations }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            ITERATIONS=20000
+          elif [ -n "$INPUT_ITERATIONS" ]; then
+            ITERATIONS="$INPUT_ITERATIONS"
+          else
+            ITERATIONS=200000
+          fi
+          echo "fuzz iterations per seed: $ITERATIONS"
+          for seed in 1 42 20261219; do
+            ./fuzz/target/release/vazi-fuzz \
+              --seed "$seed" --iterations "$ITERATIONS" --target all
+          done
+      - name: Upload fuzz failure inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-failures
+          path: fuzz/fuzz-failures/
+          if-no-files-found: ignore
