@@ -382,13 +382,6 @@ impl Chain {
         }
         before - self.len()
     }
-    fn from_sorted(mut vs: Vec<Version>) -> Chain {
-        if vs.len() == 1 {
-            Chain::One(vs.pop().unwrap())
-        } else {
-            Chain::Many(vs)
-        }
-    }
 }
 
 /// Bounded cache of fetched version payloads, keyed by heap record
@@ -627,7 +620,12 @@ impl MvccEngine {
 
     pub fn open_with_config(dir: &Path, config: DatabaseConfig) -> Result<Self> {
         let mut db = Database::open_with_config(dir, config)?;
-        let mut raw_chains: BTreeMap<(u64, u64), Vec<Version>> = BTreeMap::new();
+        // Chains are built inline (Chain::One for the common
+        // single-version row) instead of a Vec per row that is
+        // converted afterwards: at 10M rows the Vec-per-row form
+        // meant 10M heap allocations held simultaneously during
+        // reopen, on top of the storage index.
+        let mut raw_chains: BTreeMap<(u64, u64), Chain> = BTreeMap::new();
         let mut catalog_heap_id = None;
         let mut catalog_text = None;
         let mut blob_chunks: BTreeMap<String, Vec<(u64, RecordId)>> = BTreeMap::new();
@@ -665,16 +663,21 @@ impl MvccEngine {
                     next_txn = next_txn.max(xmin.0 + 1).max(xmax_raw + 1);
                     next_row = next_row.max(row_id + 1);
                     commit_seq = commit_seq.max(xmin_seq).max(xmax_seq_raw);
-                    raw_chains
-                        .entry((table_id, row_id))
-                        .or_default()
-                        .push(Version {
-                            heap_id,
-                            xmin,
-                            xmin_seq,
-                            xmax: (xmax_raw != 0).then_some(TxnId(xmax_raw)),
-                            xmax_seq: (xmax_seq_raw != 0).then_some(xmax_seq_raw),
-                        });
+                    let version = Version {
+                        heap_id,
+                        xmin,
+                        xmin_seq,
+                        xmax: (xmax_raw != 0).then_some(TxnId(xmax_raw)),
+                        xmax_seq: (xmax_seq_raw != 0).then_some(xmax_seq_raw),
+                    };
+                    match raw_chains.entry((table_id, row_id)) {
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            e.insert(Chain::One(version));
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut e) => {
+                            e.get_mut().push(version);
+                        }
+                    }
                 }
                 Some(Value::Int64(KIND_CATALOG)) => {
                     catalog_heap_id = Some(heap_id);
@@ -696,13 +699,15 @@ impl MvccEngine {
             }
             Ok(())
         })?;
-        let chains: BTreeMap<(u64, u64), Chain> = raw_chains
-            .into_iter()
-            .map(|(key, mut vs)| {
+        // Heap scan order is not xmin_seq order; only multi-version
+        // chains need sorting (single-version rows are already
+        // final, which is the overwhelmingly common case).
+        let mut chains = raw_chains;
+        for chain in chains.values_mut() {
+            if let Chain::Many(vs) = chain {
                 vs.sort_by_key(|v| v.xmin_seq);
-                (key, Chain::from_sorted(vs))
-            })
-            .collect();
+            }
+        }
         let mut blobs: BTreeMap<String, Vec<RecordId>> = BTreeMap::new();
         for (key, mut chunks) in blob_chunks {
             chunks.sort_by_key(|(seq, _)| *seq);
@@ -837,6 +842,47 @@ impl MvccEngine {
             .range(table_range(table_id))
             .filter(|(_, chain)| chain.last().map(|v| v.xmax_seq.is_none()).unwrap_or(false))
             .count() as u64
+    }
+    /// Rows of a table visible to `txn` (snapshot + own writes),
+    /// counted from version metadata only — no payload is fetched.
+    /// This is what makes `SELECT COUNT(*) FROM t` O(metadata)
+    /// instead of materialising every row: at 10M rows the scan
+    /// path built 10M records plus context rows on top of the
+    /// reopen metadata, which is the memory spike that killed the
+    /// 2026-12-21 GitHub verify step (run #4). Semantics match
+    /// `scan`: serializable read-set recording, doomed check, and
+    /// own insert/update/delete overlay.
+    pub fn count_visible(&self, txn: TxnId, table_id: u64) -> Result<u64> {
+        let inner = self.inner.read().unwrap();
+        let state = inner.txns.get(&txn).ok_or_else(|| txn_not_found(txn))?;
+        check_doomed(state)?;
+        if state.isolation == Isolation::Serializable {
+            state.read_tables.lock().unwrap().insert(table_id);
+        }
+        let snapshot = state.snapshot_seq;
+        let mut count: i64 = 0;
+        for ((_, row_id), chain) in inner.chains.range(table_range(table_id)) {
+            let visible = chain.iter().rev().any(|v| v.visible_at(snapshot));
+            // Own writes overlay the snapshot exactly as in scan.
+            let present = match state.writes.get(&(table_id, *row_id)) {
+                Some(WriteOp::Insert(_)) | Some(WriteOp::Update(_)) => true,
+                Some(WriteOp::Delete) => false,
+                None => visible,
+            };
+            if present {
+                count += 1;
+            }
+        }
+        // Own inserts of rows with no committed chain yet.
+        for ((t, row_id), op) in &state.writes {
+            if *t == table_id
+                && matches!(op, WriteOp::Insert(_) | WriteOp::Update(_))
+                && !inner.chains.contains_key(&(table_id, *row_id))
+            {
+                count += 1;
+            }
+        }
+        Ok(count.max(0) as u64)
     }
     /// Heap record ids backing a table's version chains.
     fn heap_ids_for_table(inner: &Inner, table_id: u64) -> Vec<vazi_core::RecordId> {

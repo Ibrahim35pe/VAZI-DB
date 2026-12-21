@@ -85,8 +85,16 @@ fn verify(dir: &Path) -> (i64, f64, f64, u64) {
     let reopen_started = Instant::now();
     let db = VaziDb::open(dir).unwrap();
     let open_secs = reopen_started.elapsed().as_secs_f64();
+    // Evidence line: separates reopen-metadata RSS from whatever
+    // the COUNT adds (run #4 died in this step with no monitor).
+    eprintln!(
+        "[probe] verify open done RSS {} kB open_secs {:.3}",
+        rss_kb(),
+        open_secs
+    );
     let mut s = db.session();
     let result = s.execute("SELECT COUNT(*) FROM items", &[]).unwrap();
+    eprintln!("[probe] verify count done RSS {} kB", rss_kb());
     let total_secs = reopen_started.elapsed().as_secs_f64();
     (count_value(&result.rows), open_secs, total_secs, rss_kb())
 }

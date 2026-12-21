@@ -6707,6 +6707,81 @@ fn execute_select_core_inner(
         plans.swap(0, 1);
     }
 
+    // COUNT(*) fast path: a bare `SELECT COUNT(*) FROM t` (optional
+    // alias) over one real table with no filter/join/group/order/
+    // limit is answered from MVCC version metadata, fetching no
+    // row payloads. The scan path materialised every record plus a
+    // context row per row; at 10M rows that spike on top of the
+    // reopen metadata killed the 2026-12-21 GitHub verify step
+    // (Bench run #4). Every condition that could change the count
+    // keeps the general path: WHERE/RLS predicates land in
+    // plan.pushed, views/CTEs/SRFs in plan.source, time travel in
+    // as_of_*, locking in select.locking. A pinned schema revision
+    // does not change how many rows exist (projection rewrites
+    // fields, not row existence), but the compat read check that
+    // scan_plan performs is replicated below. Grants were already
+    // checked at statement level.
+    let bare_count_star = select.ctes.is_empty()
+        && select.unions.is_empty()
+        && !select.distinct
+        && select.joins.is_empty()
+        && select.where_.is_none()
+        && select.group_by.is_empty()
+        && select.grouping_sets.is_none()
+        && select.having.is_none()
+        && select.order_by.is_empty()
+        && select.limit.is_none()
+        && select.offset.is_none()
+        && select.as_of_revision.is_none()
+        && select.as_of_timestamp_micros.is_none()
+        && select.locking.is_none()
+        && plans.len() == 1
+        && plans[0].source.is_none()
+        && plans[0].pushed.is_empty()
+        && matches!(
+            select.projections.as_slice(),
+            [Projection::Expr(
+                Expr::Func {
+                    name,
+                    args,
+                    star: true,
+                    distinct: false,
+                    filter: None,
+                    agg_order,
+                },
+                _
+            )] if name == "count" && args.is_empty() && agg_order.is_empty()
+        );
+    if bare_count_star {
+        let plan = &plans[0];
+        // Same compat read gate as scan_plan.
+        let compat = db.compat_snapshot();
+        let canonical = compat.effective_canonical(db.active_revision_id());
+        if let Some(rev) = pinned_revision.or(canonical) {
+            crate::compat::check_read(&compat, plan.table.id, &plan.table.name, rev)?;
+        }
+        let count = db.engine().count_visible(txn, plan.table.id)?;
+        stats.scans.push(ScanStat {
+            alias: plan.alias.clone(),
+            table: plan.table.name.clone(),
+            access: format!("Metadata Count on {}", plan.table.name),
+            examined: count as usize,
+            returned: 1,
+            pushed: Vec::new(),
+            pruned: plan.pruned.clone(),
+        });
+        stats.rows_returned = 1;
+        return Ok((
+            QueryResult {
+                columns: vec![projection_name(&select.projections[0])],
+                rows: vec![vec![Value::Int64(count as i64)]],
+                rows_affected: 1,
+                message: String::new(),
+            },
+            stats,
+        ));
+    }
+
     // Base scan + joins.
     let (base_rows, stat) = scan_plan(db, txn, &plans[0], params, pinned_revision)?;
     stats.scans.push(stat);
