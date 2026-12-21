@@ -78,6 +78,11 @@ fn main() {
                 rss,
                 started.elapsed().as_secs_f64()
             );
+            // Bound WAL/change-log disk growth on long loads: the
+            // 2026-12-21 GitHub run was SIGTERM'd by the runner after
+            // 27 min with no artifact, consistent with disk pressure
+            // from triple-write (heap+WAL+change-log) at 10M rows.
+            db.checkpoint().unwrap();
             if rss_limit_kb > 0 && rss > rss_limit_kb {
                 println!(
                     "{{\"kind\":\"aborted\",\"rows_loaded\":{},\"rss_kb\":{rss}}}",
