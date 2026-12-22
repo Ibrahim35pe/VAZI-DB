@@ -61,10 +61,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
-use vazi_core::{ErrorCode, FieldId, RecordId, Result, TxnId, VaziError};
+use vazi_core::{crc32, ErrorCode, FieldId, RecordId, Result, TxnId, VaziError};
 use vazi_storage::{BPlusTree, Database, DatabaseConfig};
 use vazi_types::{
-    decode_record_fields, encode_composite_key, encode_sortable_key, Decimal, Record, Value,
+    decode_record, decode_record_fields, encode_composite_key, encode_record, encode_sortable_key,
+    Decimal, Record, Value,
 };
 
 // System field ids inside version/catalog heap records (user FieldIds are
@@ -549,6 +550,269 @@ struct TxnState {
     doomed: Option<String>,
 }
 
+/// A durable prepared transaction (two-phase commit participant
+/// state). Persisted as a blob (`__vazi_prepared__/<gid>`, hex of
+/// the binary form below, CRC32-checked) in one WAL-committed
+/// storage transaction at prepare time; reconstructed on open with
+/// its locks re-acquired, so a participant that crashes or
+/// restarts while in-doubt still honours the coordinator's
+/// decision. Resolution replaces the prepared blob with an
+/// outcome blob (`__vazi_prepared_outcome__/<gid>`) in the SAME
+/// storage transaction that applies (commit) or discards (abort)
+/// the writes, which is what makes commit/abort idempotent and
+/// crash-safe at every point.
+struct PreparedState {
+    txn: TxnId,
+    isolation: Isolation,
+    snapshot_seq: u64,
+    writes: BTreeMap<(u64, u64), WriteOp>,
+    read_rows: HashSet<(u64, u64)>,
+    read_tables: HashSet<u64>,
+    row_locks: Vec<(u64, u64)>,
+    key_locks: Vec<(u64, u64, Vec<u8>)>,
+}
+
+/// Public view of one in-doubt prepared transaction.
+#[derive(Debug, Clone)]
+pub struct PreparedInfo {
+    pub gid: String,
+    pub txn: TxnId,
+    pub snapshot_seq: u64,
+    pub write_count: usize,
+    pub tables: Vec<u64>,
+}
+
+/// Resolution state of a global transaction id at this participant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreparedStatus {
+    Prepared,
+    Committed,
+    Aborted,
+    Unknown,
+}
+
+const PREPARED_BLOB_PREFIX: &str = "__vazi_prepared__/";
+const PREPARED_OUTCOME_PREFIX: &str = "__vazi_prepared_outcome__/";
+
+/// Global ids become blob keys: keep them to a safe, bounded set.
+pub fn validate_gid(gid: &str) -> Result<()> {
+    if gid.is_empty()
+        || gid.len() > 200
+        || !gid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(VaziError::invalid(format!(
+            "invalid global transaction id {gid:?}: expected 1..=200 chars of [A-Za-z0-9._-]"
+        )));
+    }
+    Ok(())
+}
+
+fn prepared_blob_key(gid: &str) -> String {
+    format!("{PREPARED_BLOB_PREFIX}{gid}")
+}
+fn prepared_outcome_key(gid: &str) -> String {
+    format!("{PREPARED_OUTCOME_PREFIX}{gid}")
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+fn hex_decode(text: &str) -> Result<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return Err(VaziError::corrupt("prepared blob: odd hex length"));
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let bytes = text.as_bytes();
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = (pair[0] as char).to_digit(16);
+        let lo = (pair[1] as char).to_digit(16);
+        match (hi, lo) {
+            (Some(h), Some(l)) => out.push((h * 16 + l) as u8),
+            _ => return Err(VaziError::corrupt("prepared blob: bad hex")),
+        }
+    }
+    Ok(out)
+}
+
+struct BinWriter(Vec<u8>);
+impl BinWriter {
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn bytes(&mut self, v: &[u8]) {
+        self.u32(v.len() as u32);
+        self.0.extend_from_slice(v);
+    }
+}
+struct BinReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+impl<'a> BinReader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        if self.pos + n > self.buf.len() {
+            return Err(VaziError::corrupt("prepared blob: truncated"));
+        }
+        let out = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(out)
+    }
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn bytes(&mut self) -> Result<Vec<u8>> {
+        let n = self.u32()? as usize;
+        if n > 512 * 1024 * 1024 {
+            return Err(VaziError::corrupt("prepared blob: field too large"));
+        }
+        Ok(self.take(n)?.to_vec())
+    }
+    fn count(&mut self) -> Result<usize> {
+        let n = self.u32()? as usize;
+        if n > 100_000_000 {
+            return Err(VaziError::corrupt("prepared blob: count too large"));
+        }
+        Ok(n)
+    }
+}
+
+fn encode_prepared(state: &PreparedState) -> String {
+    let mut w = BinWriter(Vec::new());
+    w.u8(1); // format version
+    w.u64(state.txn.0);
+    w.u8(match state.isolation {
+        Isolation::ReadCommitted => 0,
+        Isolation::RepeatableRead => 1,
+        Isolation::Serializable => 2,
+    });
+    w.u64(state.snapshot_seq);
+    w.u32(state.writes.len() as u32);
+    for ((table_id, row_id), op) in &state.writes {
+        w.u64(*table_id);
+        w.u64(*row_id);
+        match op {
+            WriteOp::Insert(rec) => {
+                w.u8(0);
+                w.bytes(&encode_record(rec));
+            }
+            WriteOp::Update(rec) => {
+                w.u8(1);
+                w.bytes(&encode_record(rec));
+            }
+            WriteOp::Delete => w.u8(2),
+        }
+    }
+    w.u32(state.read_rows.len() as u32);
+    for (t, r) in &state.read_rows {
+        w.u64(*t);
+        w.u64(*r);
+    }
+    w.u32(state.read_tables.len() as u32);
+    for t in &state.read_tables {
+        w.u64(*t);
+    }
+    w.u32(state.row_locks.len() as u32);
+    for (t, r) in &state.row_locks {
+        w.u64(*t);
+        w.u64(*r);
+    }
+    w.u32(state.key_locks.len() as u32);
+    for (t, idx, key) in &state.key_locks {
+        w.u64(*t);
+        w.u64(*idx);
+        w.bytes(key);
+    }
+    let crc = crc32(&w.0);
+    w.u32(crc);
+    hex_encode(&w.0)
+}
+
+fn decode_prepared(text: &str) -> Result<PreparedState> {
+    let bytes = hex_decode(text)?;
+    if bytes.len() < 5 {
+        return Err(VaziError::corrupt("prepared blob: too short"));
+    }
+    let (body, crc_bytes) = bytes.split_at(bytes.len() - 4);
+    let stored = u32::from_le_bytes(crc_bytes.try_into().unwrap());
+    if crc32(body) != stored {
+        return Err(VaziError::corrupt("prepared blob: CRC mismatch"));
+    }
+    let mut r = BinReader { buf: body, pos: 0 };
+    if r.u8()? != 1 {
+        return Err(VaziError::corrupt("prepared blob: unknown format version"));
+    }
+    let txn = TxnId(r.u64()?);
+    let isolation = match r.u8()? {
+        0 => Isolation::ReadCommitted,
+        1 => Isolation::RepeatableRead,
+        2 => Isolation::Serializable,
+        _ => return Err(VaziError::corrupt("prepared blob: bad isolation")),
+    };
+    let snapshot_seq = r.u64()?;
+    let mut writes = BTreeMap::new();
+    for _ in 0..r.count()? {
+        let table_id = r.u64()?;
+        let row_id = r.u64()?;
+        let op = match r.u8()? {
+            0 => WriteOp::Insert(decode_record(&r.bytes()?)?),
+            1 => WriteOp::Update(decode_record(&r.bytes()?)?),
+            2 => WriteOp::Delete,
+            _ => return Err(VaziError::corrupt("prepared blob: bad write op")),
+        };
+        writes.insert((table_id, row_id), op);
+    }
+    let mut read_rows = HashSet::new();
+    for _ in 0..r.count()? {
+        read_rows.insert((r.u64()?, r.u64()?));
+    }
+    let mut read_tables = HashSet::new();
+    for _ in 0..r.count()? {
+        read_tables.insert(r.u64()?);
+    }
+    let mut row_locks = Vec::new();
+    for _ in 0..r.count()? {
+        row_locks.push((r.u64()?, r.u64()?));
+    }
+    let mut key_locks = Vec::new();
+    for _ in 0..r.count()? {
+        let t = r.u64()?;
+        let idx = r.u64()?;
+        let key = r.bytes()?;
+        key_locks.push((t, idx, key));
+    }
+    if r.pos != body.len() {
+        return Err(VaziError::corrupt("prepared blob: trailing bytes"));
+    }
+    Ok(PreparedState {
+        txn,
+        isolation,
+        snapshot_seq,
+        writes,
+        read_rows,
+        read_tables,
+        row_locks,
+        key_locks,
+    })
+}
+
 struct IndexState {
     def: IndexDef,
     tree: BPlusTree<Vec<u8>, Vec<u64>>,
@@ -626,6 +890,10 @@ struct Inner {
     row_locks: HashMap<(u64, u64), TxnId>,
     key_locks: HashMap<(u64, u64, Vec<u8>), TxnId>,
     indexes: HashMap<u64, IndexState>,
+    /// Durable prepared (2PC in-doubt) transactions by global id.
+    /// Their row/key locks stay in the lock maps under the original
+    /// TxnId until commit_prepared/abort_prepared resolves them.
+    prepared: HashMap<String, PreparedState>,
     catalog_heap_id: Option<RecordId>,
     catalog_text: Option<String>,
     /// key -> chunk heap ids in seq order (text fetched lazily on
@@ -792,6 +1060,48 @@ impl MvccEngine {
             chunks.sort_by_key(|(seq, _)| *seq);
             blobs.insert(key, chunks.into_iter().map(|(_, id)| id).collect());
         }
+        // 2PC recovery: reconstruct in-doubt prepared transactions
+        // and re-acquire their locks before serving anything. A
+        // corrupt prepared blob fails the open loudly — silently
+        // dropping it would break a coordinator decision this
+        // participant already voted for.
+        let mut prepared: HashMap<String, PreparedState> = HashMap::new();
+        let mut row_locks: HashMap<(u64, u64), TxnId> = HashMap::new();
+        let mut key_locks: HashMap<(u64, u64, Vec<u8>), TxnId> = HashMap::new();
+        for (key, ids) in &blobs {
+            let Some(gid) = key.strip_prefix(PREPARED_BLOB_PREFIX) else {
+                continue;
+            };
+            let mut text = String::new();
+            for id in ids {
+                let rec = db.fetch_record(*id)?.ok_or_else(|| {
+                    VaziError::corrupt(format!(
+                        "prepared transaction {gid}: chunk record {} missing",
+                        id.0
+                    ))
+                })?;
+                match rec.get(F_BLOB_DATA) {
+                    Some(Value::Text(chunk)) => text.push_str(chunk),
+                    _ => {
+                        return Err(VaziError::corrupt(format!(
+                            "prepared transaction {gid}: chunk record {} has no payload",
+                            id.0
+                        )))
+                    }
+                }
+            }
+            let state = decode_prepared(&text).map_err(|e| {
+                VaziError::corrupt(format!("prepared transaction {gid}: {}", e.message))
+            })?;
+            next_txn = next_txn.max(state.txn.0 + 1);
+            for lock in &state.row_locks {
+                row_locks.insert(*lock, state.txn);
+            }
+            for lock in &state.key_locks {
+                key_locks.insert(lock.clone(), state.txn);
+            }
+            prepared.insert(gid.to_string(), state);
+        }
         Ok(Self {
             write_gate: Mutex::new(()),
             db: Mutex::new(db),
@@ -799,9 +1109,10 @@ impl MvccEngine {
             inner: RwLock::new(Inner {
                 chains,
                 txns: HashMap::new(),
-                row_locks: HashMap::new(),
-                key_locks: HashMap::new(),
+                row_locks,
+                key_locks,
                 indexes: HashMap::new(),
+                prepared,
                 catalog_heap_id,
                 catalog_text,
                 blobs,
@@ -1144,6 +1455,50 @@ impl MvccEngine {
     /// chunks put, atomic). Phase 4 uses this for catalog+schema-history,
     /// which outgrows a single page quickly.
     pub fn save_blob(&self, key: &str, text: &str) -> Result<()> {
+        let _gate = self.write_gate.lock().unwrap();
+        self.save_blob_locked(key, text)
+    }
+
+    /// Delete a blob durably (one WAL-committed storage
+    /// transaction). Deleting an absent key is a no-op.
+    pub fn delete_blob(&self, key: &str) -> Result<()> {
+        let _gate = self.write_gate.lock().unwrap();
+        let old_ids: Vec<RecordId> = self
+            .inner
+            .read()
+            .unwrap()
+            .blobs
+            .get(key)
+            .cloned()
+            .unwrap_or_default();
+        if old_ids.is_empty() {
+            return Ok(());
+        }
+        {
+            let mut db = self.db.lock().unwrap();
+            let txn = db.begin()?;
+            let mut result: Result<()> = Ok(());
+            for id in &old_ids {
+                if let Err(e) = db.delete(txn, *id) {
+                    result = Err(e);
+                    break;
+                }
+            }
+            match result {
+                Ok(()) => db.commit(txn)?,
+                Err(e) => {
+                    let _ = db.abort(txn);
+                    return Err(e);
+                }
+            }
+        }
+        self.inner.write().unwrap().blobs.remove(key);
+        Ok(())
+    }
+
+    /// `save_blob` with the write gate already held (prepare /
+    /// resolution paths compose blob writes with version writes).
+    fn save_blob_locked(&self, key: &str, text: &str) -> Result<()> {
         let mut chunks: Vec<String> = Vec::new();
         let mut rest = text;
         while !rest.is_empty() {
@@ -1160,7 +1515,6 @@ impl MvccEngine {
         if chunks.is_empty() {
             chunks.push(String::new());
         }
-        let _gate = self.write_gate.lock().unwrap();
         let old_ids: Vec<RecordId> = self
             .inner
             .read()
@@ -1390,18 +1744,28 @@ impl MvccEngine {
         // Same order vacuum_step already used.
         let (dead, rows_removed) = {
             let inner = self.inner.read().unwrap();
+            // Prepared (in-doubt) snapshots pin versions exactly
+            // like active transactions.
             let horizon = inner
                 .txns
                 .values()
                 .map(|t| t.snapshot_seq)
+                .chain(inner.prepared.values().map(|t| t.snapshot_seq))
                 .min()
                 .unwrap_or(inner.commit_seq);
             let mut dead: Vec<((u64, u64), RecordId)> = Vec::new();
             let mut rows_removed = 0usize;
             for (key, chain) in &inner.chains {
-                let drop_table = keep_tables
-                    .map(|keep| !keep.contains(&key.0))
-                    .unwrap_or(false);
+                // Never reclaim a table an in-doubt prepared
+                // transaction has writes for.
+                let prepared_table = inner
+                    .prepared
+                    .values()
+                    .any(|p| p.writes.keys().any(|(t, _)| *t == key.0));
+                let drop_table = !prepared_table
+                    && keep_tables
+                        .map(|keep| !keep.contains(&key.0))
+                        .unwrap_or(false);
                 let mut survivors = 0usize;
                 for v in chain.iter() {
                     let is_dead = drop_table || v.xmax_seq.map(|s| s <= horizon).unwrap_or(false);
@@ -1493,10 +1857,13 @@ impl MvccEngine {
         let _gate = self.write_gate.lock().unwrap();
         let (dead, done) = {
             let inner = self.inner.read().unwrap();
+            // Prepared (in-doubt) snapshots pin versions exactly
+            // like active transactions.
             let horizon = inner
                 .txns
                 .values()
                 .map(|t| t.snapshot_seq)
+                .chain(inner.prepared.values().map(|t| t.snapshot_seq))
                 .min()
                 .unwrap_or(inner.commit_seq);
             let mut dead: Vec<((u64, u64), RecordId)> = Vec::new();
@@ -1966,7 +2333,7 @@ impl MvccEngine {
         // Phase 2: storage apply + fsync, db lock only.
         let applied = {
             let mut db = self.db.lock().unwrap();
-            apply_commit_plan(&mut db, &mut plan)
+            apply_commit_plan(&mut db, &mut plan, &[], None)
         };
         if let Err(e) = applied {
             let mut inner = self.inner.write().unwrap();
@@ -1978,6 +2345,277 @@ impl MvccEngine {
         publish_commit(&mut inner, seq, plan);
         release_locks(&mut inner, txn);
         Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Two-phase commit (durable prepare)
+    // ------------------------------------------------------------------
+
+    /// Prepare `txn` under global id `gid`: validate exactly as
+    /// commit would (doom, serializable read-set, first-committer-
+    /// wins, unique), then persist the write set + locks durably
+    /// and detach the transaction from its session. After this
+    /// returns Ok the participant MUST honour a later
+    /// `commit_prepared(gid)` — across disconnect, crash and
+    /// restart — and its locks keep conflicting writers out until
+    /// resolution. Validation failure aborts the transaction
+    /// (locks released, nothing persisted): that is the vote-no
+    /// path. Preparing a read-only transaction is allowed and
+    /// resolves trivially.
+    pub fn prepare(&self, txn: TxnId, gid: &str) -> Result<()> {
+        validate_gid(gid)?;
+        let _gate = self.write_gate.lock().unwrap();
+        let state = {
+            let mut inner = self.inner.write().unwrap();
+            if inner.prepared.contains_key(gid) {
+                return Err(VaziError::invalid(format!(
+                    "global transaction {gid} is already prepared"
+                )));
+            }
+            if inner.blobs.contains_key(&prepared_outcome_key(gid)) {
+                return Err(VaziError::invalid(format!(
+                    "global transaction {gid} already has a recorded outcome; \
+                     global ids are never reused"
+                )));
+            }
+            let state = match inner.txns.remove(&txn) {
+                Some(s) => s,
+                None => return Err(txn_not_found(txn)),
+            };
+            if let Err(e) = validate_commit(&inner, txn, &state, &|id| self.fetch_version(id)) {
+                release_locks(&mut inner, txn);
+                return Err(e);
+            }
+            PreparedState {
+                txn,
+                isolation: state.isolation,
+                snapshot_seq: state.snapshot_seq,
+                writes: state.writes,
+                read_rows: state.read_rows.into_inner().unwrap(),
+                read_tables: state.read_tables.into_inner().unwrap(),
+                row_locks: inner
+                    .row_locks
+                    .iter()
+                    .filter(|(_, owner)| **owner == txn)
+                    .map(|(k, _)| *k)
+                    .collect(),
+                key_locks: inner
+                    .key_locks
+                    .iter()
+                    .filter(|(_, owner)| **owner == txn)
+                    .map(|(k, _)| k.clone())
+                    .collect(),
+            }
+        };
+        let text = encode_prepared(&state);
+        if let Err(e) = self.save_blob_locked(&prepared_blob_key(gid), &text) {
+            // Nothing durable: the transaction is aborted rather
+            // than left half-prepared (vote-no semantics).
+            let mut inner = self.inner.write().unwrap();
+            release_locks(&mut inner, txn);
+            return Err(e);
+        }
+        self.inner
+            .write()
+            .unwrap()
+            .prepared
+            .insert(gid.to_string(), state);
+        Ok(())
+    }
+
+    /// Commit a prepared transaction. Idempotent: a second call
+    /// after a recorded commit is Ok; after a recorded abort it
+    /// errors; an unknown gid errors (a commit decision for a
+    /// transaction this participant never prepared cannot be
+    /// honoured and must surface, never fake success). Applying
+    /// the writes and recording the outcome are one storage
+    /// transaction, so crash at any point resolves cleanly.
+    pub fn commit_prepared(&self, gid: &str) -> Result<()> {
+        validate_gid(gid)?;
+        let _gate = self.write_gate.lock().unwrap();
+        let removed = {
+            let mut inner = self.inner.write().unwrap();
+            inner.prepared.remove(gid).map(|state| {
+                let ids = inner
+                    .blobs
+                    .get(&prepared_blob_key(gid))
+                    .cloned()
+                    .unwrap_or_default();
+                (state, ids)
+            })
+        };
+        let (state, prepared_chunk_ids) = match removed {
+            Some(pair) => pair,
+            None => {
+                return match self.prepared_outcome_locked(gid) {
+                    Some(true) => Ok(()),
+                    Some(false) => Err(VaziError::new(
+                        ErrorCode::SerializationFailure,
+                        format!(
+                            "global transaction {gid} was aborted; \
+                                 it cannot be committed"
+                        ),
+                    )),
+                    None => Err(VaziError::new(
+                        ErrorCode::TxnNotFound,
+                        format!(
+                            "global transaction {gid} is not prepared here \
+                                 and has no recorded outcome"
+                        ),
+                    )),
+                }
+            }
+        };
+        let txn = state.txn;
+        let (seq, mut plan) = {
+            let inner = self.inner.read().unwrap();
+            let seq = inner.commit_seq + 1;
+            let plan = build_commit_plan(&inner, txn, seq, state.writes.clone());
+            (seq, plan)
+        };
+        let applied = {
+            let mut db = self.db.lock().unwrap();
+            apply_commit_plan(
+                &mut db,
+                &mut plan,
+                &prepared_chunk_ids,
+                Some((&prepared_outcome_key(gid), "committed")),
+            )
+        };
+        let outcome_ids = match applied {
+            Ok(ids) => ids,
+            Err(e) => {
+                // Still in-doubt: restore and let the coordinator
+                // retry; locks were never released.
+                self.inner
+                    .write()
+                    .unwrap()
+                    .prepared
+                    .insert(gid.to_string(), state);
+                return Err(e);
+            }
+        };
+        let mut inner = self.inner.write().unwrap();
+        inner.blobs.remove(&prepared_blob_key(gid));
+        inner.blobs.insert(prepared_outcome_key(gid), outcome_ids);
+        publish_commit(&mut inner, seq, plan);
+        release_locks(&mut inner, txn);
+        Ok(())
+    }
+
+    /// Abort a prepared transaction. Idempotent, and an unknown
+    /// gid records an aborted outcome (presumed-abort): a prepare
+    /// that arrives later under the same gid is then refused, so
+    /// an abort decision can never be overtaken. Aborting after a
+    /// recorded commit errors.
+    pub fn abort_prepared(&self, gid: &str) -> Result<()> {
+        validate_gid(gid)?;
+        let _gate = self.write_gate.lock().unwrap();
+        let removed = {
+            let mut inner = self.inner.write().unwrap();
+            inner.prepared.remove(gid).map(|state| {
+                let ids = inner
+                    .blobs
+                    .get(&prepared_blob_key(gid))
+                    .cloned()
+                    .unwrap_or_default();
+                (state, ids)
+            })
+        };
+        match removed {
+            Some((state, prepared_chunk_ids)) => {
+                let txn = state.txn;
+                let applied = {
+                    let mut db = self.db.lock().unwrap();
+                    apply_commit_plan(
+                        &mut db,
+                        &mut [],
+                        &prepared_chunk_ids,
+                        Some((&prepared_outcome_key(gid), "aborted")),
+                    )
+                };
+                let outcome_ids = match applied {
+                    Ok(ids) => ids,
+                    Err(e) => {
+                        self.inner
+                            .write()
+                            .unwrap()
+                            .prepared
+                            .insert(gid.to_string(), state);
+                        return Err(e);
+                    }
+                };
+                let mut inner = self.inner.write().unwrap();
+                inner.blobs.remove(&prepared_blob_key(gid));
+                inner.blobs.insert(prepared_outcome_key(gid), outcome_ids);
+                release_locks(&mut inner, txn);
+                Ok(())
+            }
+            None => match self.prepared_outcome_locked(gid) {
+                Some(false) => Ok(()),
+                Some(true) => Err(VaziError::new(
+                    ErrorCode::SerializationFailure,
+                    format!(
+                        "global transaction {gid} was committed; \
+                         it cannot be aborted"
+                    ),
+                )),
+                None => {
+                    self.save_blob_locked(&prepared_outcome_key(gid), "aborted")?;
+                    Ok(())
+                }
+            },
+        }
+    }
+
+    /// Recorded outcome: Some(true)=committed, Some(false)=aborted.
+    /// Caller holds the write gate (or accepts a racy read).
+    fn prepared_outcome_locked(&self, gid: &str) -> Option<bool> {
+        let text = self.try_load_blob(&prepared_outcome_key(gid)).ok()??;
+        match text.trim() {
+            "committed" => Some(true),
+            "aborted" => Some(false),
+            _ => None,
+        }
+    }
+
+    pub fn prepared_status(&self, gid: &str) -> PreparedStatus {
+        if self.inner.read().unwrap().prepared.contains_key(gid) {
+            return PreparedStatus::Prepared;
+        }
+        match self.prepared_outcome_locked(gid) {
+            Some(true) => PreparedStatus::Committed,
+            Some(false) => PreparedStatus::Aborted,
+            None => PreparedStatus::Unknown,
+        }
+    }
+
+    /// All in-doubt prepared transactions (coordinator recovery /
+    /// operator inspection).
+    pub fn list_prepared(&self) -> Vec<PreparedInfo> {
+        let inner = self.inner.read().unwrap();
+        let mut out: Vec<PreparedInfo> = inner
+            .prepared
+            .iter()
+            .map(|(gid, state)| {
+                let mut tables: Vec<u64> = state.writes.keys().map(|(t, _)| *t).collect();
+                tables.sort_unstable();
+                tables.dedup();
+                PreparedInfo {
+                    gid: gid.clone(),
+                    txn: state.txn,
+                    snapshot_seq: state.snapshot_seq,
+                    write_count: state.writes.len(),
+                    tables,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.gid.cmp(&b.gid));
+        out
+    }
+
+    pub fn has_prepared(&self) -> bool {
+        !self.inner.read().unwrap().prepared.is_empty()
     }
 
     // ------------------------------------------------------------------
@@ -2955,9 +3593,53 @@ fn build_commit_plan(
 /// before the commit frame is durable => WAL replay discards
 /// everything (atomicity). Any error aborts the storage
 /// transaction; the caller publishes nothing and releases locks.
-fn apply_commit_plan(db: &mut Database, plan: &mut [VersionChange]) -> Result<()> {
+/// Chunk records for one blob value (same layout `save_blob`
+/// writes), for composing a blob write into a larger storage
+/// transaction.
+fn blob_chunk_records(key: &str, text: &str) -> Vec<Record> {
+    let mut chunks: Vec<&str> = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut end = BLOB_CHUNK_BYTES.min(rest.len());
+        while end > 0 && !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == 0 {
+            end = rest.len();
+        }
+        chunks.push(&rest[..end]);
+        rest = &rest[end..];
+    }
+    if chunks.is_empty() {
+        chunks.push("");
+    }
+    chunks
+        .iter()
+        .enumerate()
+        .map(|(seq, chunk)| {
+            Record::new()
+                .set(F_KIND, Value::Int64(KIND_BLOB))
+                .set(F_BLOB_KEY, Value::Text(key.to_string()))
+                .set(F_BLOB_SEQ, Value::UInt64(seq as u64))
+                .set(F_BLOB_DATA, Value::Text(chunk.to_string()))
+        })
+        .collect()
+}
+
+/// `blob_delete` / `blob_put` compose a blob replacement into the
+/// same storage transaction as the version writes (2PC resolution:
+/// applying the writes and recording the outcome are atomic, so a
+/// crash can never leave applied-but-unrecorded or
+/// recorded-but-unapplied state). Returns the new blob chunk ids.
+fn apply_commit_plan(
+    db: &mut Database,
+    plan: &mut [VersionChange],
+    blob_delete: &[RecordId],
+    blob_put: Option<(&str, &str)>,
+) -> Result<Vec<RecordId>> {
     let stxn = db.begin()?;
-    let mut apply = |db: &mut Database| -> Result<()> {
+    let mut new_blob_ids: Vec<RecordId> = Vec::new();
+    let mut apply = |db: &mut Database, new_blob_ids: &mut Vec<RecordId>| -> Result<()> {
         for change in plan.iter_mut() {
             let (table_id, row_id) = change.key;
             if change.old.is_none() && change.old_required {
@@ -2982,13 +3664,21 @@ fn apply_commit_plan(db: &mut Database, plan: &mut [VersionChange]) -> Result<()
                 v.heap_id = db.put(stxn, v.encode(table_id, row_id, data))?;
             }
         }
+        for id in blob_delete {
+            db.delete(stxn, *id)?;
+        }
+        if let Some((key, text)) = blob_put {
+            for rec in blob_chunk_records(key, text) {
+                new_blob_ids.push(db.put(stxn, rec)?);
+            }
+        }
         db.commit(stxn)
     };
-    if let Err(e) = apply(db) {
+    if let Err(e) = apply(db, &mut new_blob_ids) {
         let _ = db.abort(stxn);
         return Err(e);
     }
-    Ok(())
+    Ok(new_blob_ids)
 }
 
 /// Commit phase 3 (under `inner.write()`, gate held): WAL commit is
@@ -3994,5 +4684,121 @@ mod tests {
         let t = engine.begin(Isolation::ReadCommitted);
         assert_eq!(val(&engine.get(t, 1, row2).unwrap().unwrap()), 8);
         engine.commit(t).unwrap();
+    }
+
+    #[test]
+    fn prepared_survives_crash_and_commits_idempotently() {
+        let dir = temp_dir("prepared-commit");
+        let row;
+        let new_row;
+        {
+            let engine = MvccEngine::open(&dir).unwrap();
+            row = seed(&engine, 10);
+            let t = engine.begin(Isolation::ReadCommitted);
+            engine.update(t, 1, row, rec(99)).unwrap();
+            new_row = engine.insert(t, 1, rec(7)).unwrap();
+            engine.prepare(t, "gid-commit-1").unwrap();
+            assert_eq!(
+                engine.prepared_status("gid-commit-1"),
+                PreparedStatus::Prepared
+            );
+            // Not visible before the decision.
+            let r = engine.begin(Isolation::ReadCommitted);
+            assert_eq!(val(&engine.get(r, 1, row).unwrap().unwrap()), 10);
+            assert!(engine.get(r, 1, new_row).unwrap().is_none());
+            engine.commit(r).unwrap();
+            // Locks held while in-doubt.
+            let w = engine.begin(Isolation::ReadCommitted);
+            assert!(engine.update(w, 1, row, rec(1)).is_err());
+            engine.rollback(w).unwrap();
+            engine.simulate_crash();
+        }
+        // Recovery: in-doubt reconstructed, locks re-acquired.
+        let engine = MvccEngine::open(&dir).unwrap();
+        assert_eq!(engine.list_prepared().len(), 1);
+        let w = engine.begin(Isolation::ReadCommitted);
+        assert!(engine.update(w, 1, row, rec(1)).is_err());
+        engine.rollback(w).unwrap();
+        engine.commit_prepared("gid-commit-1").unwrap();
+        // Idempotent retry + abort-after-commit refused.
+        engine.commit_prepared("gid-commit-1").unwrap();
+        assert!(engine.abort_prepared("gid-commit-1").is_err());
+        assert_eq!(
+            engine.prepared_status("gid-commit-1"),
+            PreparedStatus::Committed
+        );
+        let r = engine.begin(Isolation::ReadCommitted);
+        assert_eq!(val(&engine.get(r, 1, row).unwrap().unwrap()), 99);
+        assert_eq!(val(&engine.get(r, 1, new_row).unwrap().unwrap()), 7);
+        engine.commit(r).unwrap();
+        // Outcome survives another crash; gid cannot be reused.
+        engine.simulate_crash();
+        let engine = MvccEngine::open(&dir).unwrap();
+        assert_eq!(
+            engine.prepared_status("gid-commit-1"),
+            PreparedStatus::Committed
+        );
+        engine.commit_prepared("gid-commit-1").unwrap();
+        let t = engine.begin(Isolation::ReadCommitted);
+        engine.insert(t, 1, rec(1)).unwrap();
+        assert!(engine.prepare(t, "gid-commit-1").is_err());
+    }
+
+    #[test]
+    fn prepared_abort_and_presumed_abort() {
+        let dir = temp_dir("prepared-abort");
+        let row;
+        {
+            let engine = MvccEngine::open(&dir).unwrap();
+            row = seed(&engine, 10);
+            let t = engine.begin(Isolation::ReadCommitted);
+            engine.update(t, 1, row, rec(99)).unwrap();
+            engine.prepare(t, "gid-abort-1").unwrap();
+            engine.simulate_crash();
+        }
+        let engine = MvccEngine::open(&dir).unwrap();
+        engine.abort_prepared("gid-abort-1").unwrap();
+        engine.abort_prepared("gid-abort-1").unwrap();
+        assert!(engine.commit_prepared("gid-abort-1").is_err());
+        let r = engine.begin(Isolation::ReadCommitted);
+        assert_eq!(val(&engine.get(r, 1, row).unwrap().unwrap()), 10);
+        engine.commit(r).unwrap();
+        // Locks released after abort.
+        let w = engine.begin(Isolation::ReadCommitted);
+        engine.update(w, 1, row, rec(11)).unwrap();
+        engine.commit(w).unwrap();
+        // Presumed abort: unknown gid records an outcome that
+        // refuses a late prepare under the same gid.
+        engine.abort_prepared("gid-never-prepared").unwrap();
+        assert_eq!(
+            engine.prepared_status("gid-never-prepared"),
+            PreparedStatus::Aborted
+        );
+        let t = engine.begin(Isolation::ReadCommitted);
+        engine.insert(t, 1, rec(1)).unwrap();
+        assert!(engine.prepare(t, "gid-never-prepared").is_err());
+        // Commit of a truly unknown gid errors, never fakes success.
+        assert!(engine.commit_prepared("gid-unknown").is_err());
+    }
+
+    #[test]
+    fn prepare_validation_failure_is_vote_no() {
+        let dir = temp_dir("prepared-voteno");
+        let engine = MvccEngine::open(&dir).unwrap();
+        let row = seed(&engine, 10);
+        // Serializable txn reads the row; a concurrent commit then
+        // changes it, so prepare-time validation must fail.
+        let t = engine.begin(Isolation::Serializable);
+        assert_eq!(val(&engine.get(t, 1, row).unwrap().unwrap()), 10);
+        let w = engine.begin(Isolation::ReadCommitted);
+        engine.update(w, 1, row, rec(20)).unwrap();
+        engine.commit(w).unwrap();
+        engine.insert(t, 1, rec(30)).unwrap();
+        assert!(engine.prepare(t, "gid-vote-no").is_err());
+        assert_eq!(
+            engine.prepared_status("gid-vote-no"),
+            PreparedStatus::Unknown
+        );
+        assert!(engine.list_prepared().is_empty());
     }
 }

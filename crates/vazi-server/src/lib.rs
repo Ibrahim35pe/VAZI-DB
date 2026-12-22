@@ -333,6 +333,13 @@ pub struct ServerConfig {
     /// a shard-node SQL endpoint under this node id. Requires
     /// `shard_node_listen`. Can coexist with coordinator routing
     /// in the same process.
+    /// Coordinator identity for cross-shard two-phase commit
+    /// global ids. Must be unique per coordinator. Default:
+    /// derived from the data directory path.
+    pub shard_coordinator_id: Option<String>,
+    /// Coordinator 2PC decision log path. Default:
+    /// `<data_dir>/shard-2pc-decisions.log`.
+    pub shard_decision_log: Option<PathBuf>,
     pub shard_node_id: Option<String>,
     /// Shard node listen address `host:port` (port 0 =
     /// ephemeral). Requires `shard_node_id`.
@@ -456,6 +463,8 @@ impl Default for ServerConfig {
             shard_rpc_timeout_ms: 5000,
             shard_max_scatter_rows: 10_000,
             shard_allow_partial_scatter: false,
+            shard_coordinator_id: None,
+            shard_decision_log: None,
             shard_node_id: None,
             shard_node_listen: None,
         }
@@ -715,6 +724,12 @@ impl ServerConfig {
                 self.shard_allow_partial_scatter =
                     parse_bool(value).ok_or_else(|| bad("shard_allow_partial_scatter"))?
             }
+            "shard_coordinator_id" => {
+                self.shard_coordinator_id = Some(value.to_string())
+            }
+            "shard_decision_log" => {
+                self.shard_decision_log = Some(PathBuf::from(value))
+            }
             "shard_node_id" => self.shard_node_id = Some(value.to_string()),
             "shard_node_listen" => self.shard_node_listen = Some(value.to_string()),
             "admin_username" => self.admin_username = value.to_string(),
@@ -838,6 +853,8 @@ impl ServerConfig {
                 "VAZI_SHARD_ALLOW_PARTIAL_SCATTER",
                 "shard_allow_partial_scatter",
             ),
+            ("VAZI_SHARD_COORDINATOR_ID", "shard_coordinator_id"),
+            ("VAZI_SHARD_DECISION_LOG", "shard_decision_log"),
             ("VAZI_SHARD_NODE_ID", "shard_node_id"),
             ("VAZI_SHARD_NODE_LISTEN", "shard_node_listen"),
         ];
@@ -2196,6 +2213,52 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
                 ),
             );
         }
+    }
+    // 2PC recovery: re-drive in-doubt coordinator decisions from
+    // a previous run (presumed-abort for intent-only gids) until
+    // every participant acks. Runs in the background so a down
+    // shard node does not block startup; unresolved gids stay
+    // in-doubt and are retried with backoff.
+    if let Some(router) = &shard_router {
+        let router = Arc::clone(router);
+        let local = Arc::clone(&db);
+        std::thread::spawn(move || {
+            let mut delay = std::time::Duration::from_secs(1);
+            loop {
+                match router.recover_in_doubt(Some(&local)) {
+                    Ok(report) => {
+                        for gid in &report.resolved {
+                            log(
+                                "info",
+                                "shard_2pc_recovered",
+                                &format!(
+                                    "gid={gid} msg=\"in-doubt decision re-driven and closed\""
+                                ),
+                            );
+                        }
+                        if report.unresolved.is_empty() {
+                            return;
+                        }
+                        for (gid, why) in &report.unresolved {
+                            log(
+                                "warn",
+                                "shard_2pc_in_doubt",
+                                &format!("gid={gid} error={why} msg=\"still in-doubt; retrying\""),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        log(
+                            "warn",
+                            "shard_2pc_recovery_failed",
+                            &format!("error={} msg=\"retrying\"", e.message),
+                        );
+                    }
+                }
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(std::time::Duration::from_secs(60));
+            }
+        });
     }
     let shard_node_server = match (&config.shard_node_id, &config.shard_node_listen) {
         (Some(node_id), Some(listen)) => {

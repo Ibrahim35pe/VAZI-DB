@@ -48,16 +48,15 @@
 //!   reachable owner fails the statement naming the shard and its
 //!   owners (scatter may opt into partial results with
 //!   `allow_partial_scatter`, which reports `missing_shards`).
-//! * **Single-shard transactions**: [`ShardRouterSession`] pins to
-//!   the shard of the first keyed statement inside `BEGIN`, runs
-//!   `BEGIN`/statements/`COMMIT` on persistent connections to that
-//!   shard's owners, and rejects any statement that would touch a
-//!   different shard before sending it. There is no 2PC: the
-//!   engine has no durable prepare (an open transaction lives in
-//!   one session and rolls back on disconnect/crash), so a
-//!   coordinator decision could not be honoured by a participant
-//!   that restarted — see `docs/CROSS_SHARD_TXN_2026-12-22.md` for
-//!   the evidence and what a real implementation requires.
+//! * **Transactions**: [`ShardRouterSession`] pins each keyed
+//!   statement's shard inside `BEGIN` (persistent connections to
+//!   that shard's owners). Writes on one shard commit directly
+//!   (legacy path, degradation reported); writes spanning shards
+//!   commit through two-phase commit — durable prepare in the
+//!   engine (`vazi-txn`), coordinator decision log, idempotent
+//!   resolution, recovery re-drive — see
+//!   `docs/CROSS_SHARD_2PC_2026-12-22.md`. Pinning an additional
+//!   shard requires every owner reachable (no degraded 2PC).
 //! * **DDL broadcast**: `CREATE TABLE` for a sharded table (via
 //!   [`ShardRouter::create_sharded_table`], which records the shard
 //!   key in the router's registry — the admin-side registry the
@@ -179,6 +178,14 @@ const WIRE_VERSION: u8 = 1;
 const TAG_SQL_HELLO: u8 = 16;
 const TAG_SQL_FENCE: u8 = 17;
 const TAG_SQL_EXEC: u8 = 18;
+/// 2PC participant RPCs (epoch-fenced like exec): prepare the
+/// connection session's open transaction under a global id,
+/// commit/abort a prepared transaction by global id (idempotent,
+/// session-independent), and query its status.
+const TAG_SQL_PREPARE: u8 = 19;
+const TAG_SQL_COMMIT_PREPARED: u8 = 20;
+const TAG_SQL_ABORT_PREPARED: u8 = 21;
+const TAG_SQL_PREPARED_STATUS: u8 = 22;
 const TAG_OK: u8 = 0;
 const TAG_ERROR: u8 = 255;
 
@@ -441,6 +448,14 @@ pub struct ShardRouterOptions {
     /// reachable shards' rows plus `missing_shards` instead of an
     /// error. Default false: partial results are never silent.
     pub allow_partial_scatter: bool,
+    /// Coordinator decision log for cross-shard two-phase commit.
+    /// `None` = cross-shard transactions refuse to commit (single-
+    /// shard transactions keep the legacy path); the server wiring
+    /// always sets it under the coordinator's data directory.
+    pub decision_log_path: Option<PathBuf>,
+    /// Coordinator identity embedded in global transaction ids;
+    /// must be unique per coordinator sharing a cluster.
+    pub coordinator_id: String,
 }
 
 impl Default for ShardRouterOptions {
@@ -451,6 +466,8 @@ impl Default for ShardRouterOptions {
             rpc_timeout: Duration::from_secs(5),
             max_scatter_rows: 10_000,
             allow_partial_scatter: false,
+            decision_log_path: None,
+            coordinator_id: "coordinator".to_string(),
         }
     }
 }
@@ -1509,6 +1526,39 @@ impl ShardSqlNode {
                     }
                 }))
             }
+            TAG_SQL_PREPARE => {
+                let epoch = r.u64()?;
+                let gid = r.string()?;
+                r.done()?;
+                self.check_epoch(epoch)?;
+                session.prepare_transaction(&gid)?;
+                Ok(ok_payload(|w| w.string(&gid)))
+            }
+            TAG_SQL_COMMIT_PREPARED | TAG_SQL_ABORT_PREPARED => {
+                let epoch = r.u64()?;
+                let gid = r.string()?;
+                r.done()?;
+                self.check_epoch(epoch)?;
+                if tag == TAG_SQL_COMMIT_PREPARED {
+                    self.db.commit_prepared(&gid)?;
+                } else {
+                    self.db.abort_prepared(&gid)?;
+                }
+                Ok(ok_payload(|w| w.string(&gid)))
+            }
+            TAG_SQL_PREPARED_STATUS => {
+                let epoch = r.u64()?;
+                let gid = r.string()?;
+                r.done()?;
+                self.check_epoch(epoch)?;
+                let code = match self.db.prepared_status(&gid) {
+                    vazi_sql::PreparedStatus::Prepared => 0u8,
+                    vazi_sql::PreparedStatus::Committed => 1,
+                    vazi_sql::PreparedStatus::Aborted => 2,
+                    vazi_sql::PreparedStatus::Unknown => 3,
+                };
+                Ok(ok_payload(|w| w.u8(code)))
+            }
             other => Err(protocol(&format!("unknown SQL RPC tag {other}"))),
         }
     }
@@ -1912,6 +1962,28 @@ impl NodeConn {
             },
             truncated,
         })
+    }
+}
+
+impl NodeConn {
+    fn prepare(&mut self, epoch: u64, gid: &str) -> Result<()> {
+        self.rpc(TAG_SQL_PREPARE, |w| {
+            w.u64(epoch);
+            w.string(gid);
+        })?;
+        Ok(())
+    }
+    fn resolve_prepared(&mut self, epoch: u64, gid: &str, commit: bool) -> Result<()> {
+        let tag = if commit {
+            TAG_SQL_COMMIT_PREPARED
+        } else {
+            TAG_SQL_ABORT_PREPARED
+        };
+        self.rpc(tag, |w| {
+            w.u64(epoch);
+            w.string(gid);
+        })?;
+        Ok(())
     }
 }
 
@@ -2444,10 +2516,10 @@ fn analyze_insert(
             Some(s) if s != row_shard => {
                 return Err(unsupported(format!(
                     "multi-row INSERT INTO {:?} spans shards {s} and {row_shard}; \
-                     cross-shard writes are not atomic (no two-phase commit: \
-                     shard nodes have no durable prepare), so the statement \
-                     was refused before anything was written — \
-                     insert per shard (one statement per shard key)",
+                     one statement is not split across shards, so it was \
+                     refused before anything was written — use one INSERT \
+                     per shard inside BEGIN ... COMMIT for an atomic \
+                     cross-shard transaction (two-phase commit)",
                     table.name
                 )))
             }
@@ -2480,17 +2552,16 @@ fn analyze_keyed_write(
         }),
         Some(KeyRoute::InList(_)) => Err(unsupported(format!(
             "{verb} on {:?} with a shard-key IN list may span shards; \
-             cross-shard writes are not atomic (no two-phase commit: \
-             shard nodes have no durable prepare), so the statement \
-             was refused before anything was written — \
-             use one {verb} per shard key value",
+             one statement is not split across shards, so it was \
+             refused before anything was written — use one {verb} per \
+             shard key value inside BEGIN ... COMMIT for an atomic \
+             cross-shard transaction (two-phase commit)",
             table.name
         ))),
         None => Err(unsupported(format!(
             "{verb} on sharded table {:?} without a shard-key equality \
-             (WHERE {} = <value>) cannot be routed: unkeyed cross-shard \
-             writes are not atomic (no two-phase commit: shard nodes \
-             have no durable prepare); nothing was written",
+             (WHERE {} = <value>) cannot be routed: the router cannot \
+             tell which shard(s) it touches; nothing was written",
             table.name, table.shard_key
         ))),
     }
@@ -2655,8 +2726,7 @@ fn analyze(inner: &RouterInner, stmt: &Statement, params: &[Value]) -> Result<Pl
         | Statement::ReleaseSavepoint(_)
         | Statement::RollbackToSavepoint(_) => Err(unsupported(
             "transaction control needs a shard router session \
-             (ShardRouter::session); cross-shard transactions are not \
-             supported in this phase",
+             (ShardRouter::session)",
         )),
         other => Err(unsupported(format!(
             "{} cannot be shard-routed in this phase",
@@ -2726,6 +2796,290 @@ fn parse_one(sql: &str) -> Result<Statement> {
     Ok(statements.remove(0))
 }
 
+// ---- coordinator decision log (2PC) ---------------------------------------
+//
+// Append-only, fsynced before the record is acted on:
+//   intent    gid + participants, written BEFORE any prepare is
+//             sent, so a coordinator crash mid-prepare recovers by
+//             presumed-abort (participants that prepared are
+//             aborted; presumed-abort outcomes recorded at
+//             participants that never saw the gid refuse a late
+//             prepare).
+//   decision  commit/abort, written after all votes and BEFORE
+//             the decision is sent to any participant.
+//   done      every participant acked the decision; the gid is
+//             closed and recovery skips it.
+// Each line carries a CRC32; a torn final line (crash mid-append)
+// is ignored on recovery — the record it belonged to was never
+// acted on, because acting happens only after fsync returns.
+
+/// One 2PC participant as recorded in the decision log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ParticipantRef {
+    /// The coordinator's local database.
+    Local,
+    /// One shard: every owner is a participant (prepare/commit on
+    /// all owners; no degraded ack in 2PC).
+    Shard { shard: u32, owners: Vec<NodeId> },
+}
+
+impl ParticipantRef {
+    fn encode(&self) -> String {
+        match self {
+            ParticipantRef::Local => "local".to_string(),
+            ParticipantRef::Shard { shard, owners } => {
+                format!("shard{shard}:{}", owners.join(","))
+            }
+        }
+    }
+    fn decode(text: &str) -> Result<ParticipantRef> {
+        if text == "local" {
+            return Ok(ParticipantRef::Local);
+        }
+        let rest = text
+            .strip_prefix("shard")
+            .ok_or_else(|| protocol("decision log: bad participant"))?;
+        let (shard, owners) = rest
+            .split_once(':')
+            .ok_or_else(|| protocol("decision log: bad participant"))?;
+        Ok(ParticipantRef::Shard {
+            shard: shard
+                .parse()
+                .map_err(|_| protocol("decision log: bad shard"))?,
+            owners: owners.split(',').map(|o| o.to_string()).collect(),
+        })
+    }
+}
+
+/// Per-node global id: one node may own several shards in the
+/// same transaction, and each of its engine transactions prepares
+/// separately, so the coordinator gid is specialised per node
+/// (deterministically, so recovery derives the same id). The
+/// local database participant uses the coordinator gid as-is.
+pub fn participant_gid(gid: &str, node_id: &str, shard: u32) -> String {
+    format!("{gid}-s{shard}-{:016x}", hash64(node_id.as_bytes()))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct InDoubt {
+    pub gid: String,
+    pub participants: Vec<ParticipantRef>,
+    /// None = intent only (presumed abort on recovery).
+    pub decision: Option<bool>,
+}
+
+pub(crate) struct DecisionLog {
+    path: PathBuf,
+    coordinator_id: String,
+    seq: AtomicU64,
+    append_lock: Mutex<()>,
+}
+
+impl DecisionLog {
+    fn open(path: PathBuf, coordinator_id: String) -> Result<DecisionLog> {
+        if coordinator_id.is_empty()
+            || coordinator_id.len() > 64
+            || !coordinator_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(VaziError::invalid(format!(
+                "invalid shard coordinator id {coordinator_id:?}: \
+                 expected 1..=64 chars of [A-Za-z0-9._-]"
+            )));
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let log = DecisionLog {
+            path,
+            coordinator_id,
+            seq: AtomicU64::new(0),
+            append_lock: Mutex::new(()),
+        };
+        // Resume the gid sequence past anything already logged.
+        let mut max_seq = 0u64;
+        for gid in log.all_gids()? {
+            if let Some(rest) = gid.strip_prefix(&format!("{}-", log.coordinator_id)) {
+                if let Some((seq, _)) = rest.split_once('-') {
+                    if let Ok(seq) = seq.parse::<u64>() {
+                        max_seq = max_seq.max(seq);
+                    }
+                }
+            }
+        }
+        log.seq.store(max_seq, Ordering::SeqCst);
+        Ok(log)
+    }
+
+    fn append(&self, kind: &str, gid: &str, payload: &str) -> Result<()> {
+        let _guard = self.append_lock.lock().unwrap();
+        let body = format!("v1|{kind}|{gid}|{payload}");
+        let line = format!("{body}|{:08x}\n", vazi_core::crc32(body.as_bytes()));
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        file.write_all(line.as_bytes())?;
+        file.sync_all()?;
+        // Fsync the directory so the file's existence is durable.
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn records(&self) -> Result<Vec<(String, String, String)>> {
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let Some((body, crc)) = line.rsplit_once('|') else {
+                continue; // torn tail
+            };
+            let Ok(crc) = u32::from_str_radix(crc, 16) else {
+                continue;
+            };
+            if vazi_core::crc32(body.as_bytes()) != crc {
+                continue; // torn/corrupt line: never acted on
+            }
+            let parts: Vec<&str> = body.splitn(4, '|').collect();
+            if parts.len() == 4 && parts[0] == "v1" {
+                out.push((
+                    parts[1].to_string(),
+                    parts[2].to_string(),
+                    parts[3].to_string(),
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    fn all_gids(&self) -> Result<Vec<String>> {
+        Ok(self.records()?.into_iter().map(|(_, gid, _)| gid).collect())
+    }
+
+    /// Write the intent record and return the new global id.
+    pub(crate) fn begin(&self, participants: &[ParticipantRef]) -> Result<String> {
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let rand = {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            hash64(&nanos.to_le_bytes()) ^ (std::process::id() as u64) << 32
+        };
+        let gid = format!("{}-{seq}-{rand:016x}", self.coordinator_id);
+        let payload = participants
+            .iter()
+            .map(|p| p.encode())
+            .collect::<Vec<_>>()
+            .join(";");
+        self.append("intent", &gid, &payload)?;
+        Ok(gid)
+    }
+
+    pub(crate) fn decide(&self, gid: &str, commit: bool) -> Result<()> {
+        self.append("decision", gid, if commit { "commit" } else { "abort" })
+    }
+
+    pub(crate) fn done(&self, gid: &str) -> Result<()> {
+        self.append("done", gid, "")
+    }
+
+    /// Gids with intent but no done, with their decision if any.
+    fn in_doubt(&self) -> Result<Vec<InDoubt>> {
+        let mut order: Vec<String> = Vec::new();
+        let mut map: HashMap<String, InDoubt> = HashMap::new();
+        for (kind, gid, payload) in self.records()? {
+            match kind.as_str() {
+                "intent" => {
+                    let participants = payload
+                        .split(';')
+                        .filter(|p| !p.is_empty())
+                        .map(ParticipantRef::decode)
+                        .collect::<Result<Vec<_>>>()?;
+                    if !map.contains_key(&gid) {
+                        order.push(gid.clone());
+                    }
+                    map.insert(
+                        gid.clone(),
+                        InDoubt {
+                            gid,
+                            participants,
+                            decision: None,
+                        },
+                    );
+                }
+                "decision" => {
+                    if let Some(entry) = map.get_mut(&gid) {
+                        entry.decision = Some(payload == "commit");
+                    }
+                }
+                "done" => {
+                    map.remove(&gid);
+                }
+                _ => {}
+            }
+        }
+        Ok(order
+            .into_iter()
+            .filter_map(|gid| map.remove(&gid))
+            .collect())
+    }
+
+    /// Rewrite the log keeping only in-doubt gids (atomic rename).
+    fn compact(&self) -> Result<()> {
+        let _guard = self.append_lock.lock().unwrap();
+        let doubt = self.in_doubt()?;
+        let tmp = self.path.with_extension("log.tmp");
+        {
+            let mut file = std::fs::File::create(&tmp)?;
+            for entry in &doubt {
+                let payload = entry
+                    .participants
+                    .iter()
+                    .map(|p| p.encode())
+                    .collect::<Vec<_>>()
+                    .join(";");
+                let body = format!("v1|intent|{}|{payload}", entry.gid);
+                file.write_all(
+                    format!("{body}|{:08x}\n", vazi_core::crc32(body.as_bytes())).as_bytes(),
+                )?;
+                if let Some(commit) = entry.decision {
+                    let body = format!(
+                        "v1|decision|{}|{}",
+                        entry.gid,
+                        if commit { "commit" } else { "abort" }
+                    );
+                    file.write_all(
+                        format!("{body}|{:08x}\n", vazi_core::crc32(body.as_bytes())).as_bytes(),
+                    )?;
+                }
+            }
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+}
+
+/// Outcome of one coordinator recovery pass.
+#[derive(Debug, Default)]
+pub struct RecoveryReport {
+    pub resolved: Vec<String>,
+    pub unresolved: Vec<(String, String)>,
+}
+
 // ---- router ---------------------------------------------------------------
 
 /// SQL router over the network shard map. Thread-safe; share one
@@ -2734,6 +3088,7 @@ fn parse_one(sql: &str) -> Result<Statement> {
 pub struct ShardRouter {
     inner: RwLock<RouterInner>,
     options: ShardRouterOptions,
+    decision_log: Option<DecisionLog>,
     /// Highest epoch each node has been hello-verified and fenced
     /// to by this router instance (WP-6 `fence_confirmed`).
     fence_confirmed: Mutex<HashMap<NodeId, u64>>,
@@ -2775,6 +3130,13 @@ impl ShardRouter {
             validate_sharded_table(&table)?;
             table_map.insert(table.name.to_ascii_lowercase(), table);
         }
+        let decision_log = match &options.decision_log_path {
+            Some(path) => Some(DecisionLog::open(
+                path.clone(),
+                options.coordinator_id.clone(),
+            )?),
+            None => None,
+        };
         Ok(ShardRouter {
             inner: RwLock::new(RouterInner {
                 map,
@@ -2782,6 +3144,7 @@ impl ShardRouter {
                 tables: table_map,
             }),
             options,
+            decision_log,
             fence_confirmed: Mutex::new(HashMap::new()),
         })
     }
@@ -3102,9 +3465,8 @@ impl ShardRouter {
     /// request before executing any of it, so a request whose
     /// writes span shards (or a shard and the local database) is
     /// refused whole instead of committing its first write and
-    /// failing on a later one — there is no two-phase commit to
-    /// make such a request atomic (shard nodes have no durable
-    /// prepare; see `docs/CROSS_SHARD_TXN_2026-12-22.md`). A
+    /// failing on a later one — autocommit statements are not
+    /// atomic across shards (wrap in BEGIN/COMMIT for 2PC). A
     /// statement the router would refuse errors here exactly as
     /// it would at execution.
     pub(crate) fn planned_write(
@@ -3129,6 +3491,120 @@ impl ShardRouter {
             router: self.clone(),
             state: SessionState::Idle,
         }
+    }
+
+    // -- 2PC coordinator ------------------------------------------------
+
+    pub(crate) fn decision_log(&self) -> Result<&DecisionLog> {
+        self.decision_log.as_ref().ok_or_else(|| {
+            unsupported(
+                "cross-shard transactions need a coordinator decision log \
+                 (shard_decision_log); refusing to commit without one — \
+                 ROLLBACK is still available",
+            )
+        })
+    }
+
+    pub fn two_phase_enabled(&self) -> bool {
+        self.decision_log.is_some()
+    }
+
+    /// Resolve one recorded participant by fresh connections
+    /// (recovery path; idempotent at every owner).
+    fn resolve_participant(
+        &self,
+        participant: &ParticipantRef,
+        gid: &str,
+        commit: bool,
+        local: Option<&Arc<VaziDb>>,
+    ) -> Result<()> {
+        match participant {
+            ParticipantRef::Local => {
+                let db = local.ok_or_else(|| {
+                    VaziError::internal(
+                        "decision log names the local database but recovery \
+                         was called without it",
+                    )
+                })?;
+                if commit {
+                    db.commit_prepared(gid)
+                } else {
+                    db.abort_prepared(gid)
+                }
+            }
+            ParticipantRef::Shard { shard, owners } => {
+                let epoch = self.epoch();
+                let mut failures = Vec::new();
+                for owner in owners {
+                    let member = {
+                        let inner = self.inner.read().unwrap();
+                        inner.member(owner).cloned()
+                    };
+                    let Some(member) = member else {
+                        failures.push(format!("owner {owner} has no member address"));
+                        continue;
+                    };
+                    let result = (|| -> Result<()> {
+                        self.ensure_contact(&member, epoch)?;
+                        let mut conn = NodeConn::connect(
+                            &member,
+                            self.options.secret.as_deref(),
+                            self.options.tls.as_deref(),
+                            self.options.rpc_timeout,
+                        )?;
+                        conn.resolve_prepared(
+                            epoch,
+                            &participant_gid(gid, &member.id, *shard),
+                            commit,
+                        )
+                    })();
+                    if let Err(e) = result {
+                        failures.push(format!("{owner}: {}", e.message));
+                    }
+                }
+                if failures.is_empty() {
+                    Ok(())
+                } else {
+                    Err(VaziError::new(
+                        ErrorCode::Io,
+                        format!("resolving {gid} failed on [{}]", failures.join("; ")),
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Re-drive every in-doubt gid in the decision log: intent
+    /// without decision aborts (presumed abort), a recorded
+    /// decision is re-sent to every participant (idempotent).
+    /// Gids whose participants all ack are closed (done +
+    /// compaction). Safe to call repeatedly and concurrently with
+    /// new transactions (gids are unique; resolution is
+    /// idempotent).
+    pub fn recover_in_doubt(&self, local: Option<&Arc<VaziDb>>) -> Result<RecoveryReport> {
+        let Some(log) = &self.decision_log else {
+            return Ok(RecoveryReport::default());
+        };
+        let mut report = RecoveryReport::default();
+        for entry in log.in_doubt()? {
+            let commit = entry.decision.unwrap_or(false);
+            let mut failures = Vec::new();
+            for participant in &entry.participants {
+                if let Err(e) = self.resolve_participant(participant, &entry.gid, commit, local) {
+                    failures.push(e.message);
+                }
+            }
+            if failures.is_empty() {
+                log.done(&entry.gid)?;
+                report.resolved.push(entry.gid);
+            } else {
+                report.unresolved.push((entry.gid, failures.join("; ")));
+            }
+        }
+        if !report.resolved.is_empty() {
+            let _ = log.compact();
+        }
+        Ok(report)
     }
 
     // -- contact / fencing ------------------------------------------
@@ -3640,31 +4116,48 @@ fn validate_sharded_table(table: &ShardedTable) -> Result<()> {
     Ok(())
 }
 
-// ---- single-shard transaction session --------------------------------------
+// ---- transaction session (single- and cross-shard) ------------------------
 //
-// `BEGIN` is deferred until the first keyed statement names the
+// `BEGIN` is deferred until the first keyed statement names a
 // shard; then persistent connections to that shard's owners carry
 // BEGIN / statements / COMMIT, so each owner's engine transaction
-// sees the same statement stream. A statement for another shard, a
-// scatter, or DDL inside the transaction is refused before anything
-// is sent — there is no cross-shard atomicity to offer in this
-// phase, and pretending otherwise would be the wrong result.
+// sees the same statement stream. A statement for another shard
+// pins that shard too (all owners must be reachable to pin a
+// second shard — cross-shard atomicity has no degraded mode).
+//
+// COMMIT with writes on one shard keeps the legacy path (owners
+// commit directly; degradation reported). COMMIT with writes on
+// several shards runs two-phase commit: intent record in the
+// coordinator decision log, PREPARE on every owner of every
+// written shard (durable prepare in the engine), decision record
+// fsynced, then COMMIT PREPARED everywhere (idempotent). Any vote
+// no aborts everywhere. A failure after the decision is recorded
+// leaves the gid in-doubt for `recover_in_doubt` — it is reported
+// as in-doubt, never as rolled back.
+
+struct Participant {
+    epoch: u64,
+    conns: Vec<NodeConn>,
+    degraded: Vec<String>,
+    wrote: bool,
+    /// An owner connection was lost mid-transaction: this
+    /// participant can no longer prepare, so COMMIT must abort.
+    broken: Option<String>,
+}
 
 enum SessionState {
     Idle,
-    /// BEGIN seen, shard not yet pinned by a keyed statement.
-    Begun,
-    InTxn {
-        shard: u32,
-        epoch: u64,
-        conns: Vec<NodeConn>,
-        degraded: Vec<String>,
+    /// BEGIN seen; participants pin lazily per shard.
+    Begun {
+        participants: std::collections::BTreeMap<u32, Participant>,
+        /// (name, shards pinned when the savepoint was created)
+        savepoints: Vec<(String, Vec<u32>)>,
     },
 }
 
 /// A client session over a [`ShardRouter`]: autocommit statements
 /// route exactly like [`ShardRouter::execute`]; explicit
-/// transactions pin to one shard.
+/// transactions may span shards (2PC at COMMIT).
 pub struct ShardRouterSession {
     router: Arc<ShardRouter>,
     state: SessionState,
@@ -3675,11 +4168,48 @@ impl ShardRouterSession {
         !matches!(self.state, SessionState::Idle)
     }
 
-    /// The shard the open transaction is pinned to, once known.
+    /// The shard the open transaction is pinned to, when exactly
+    /// one shard is pinned.
     pub fn pinned_shard(&self) -> Option<u32> {
         match &self.state {
-            SessionState::InTxn { shard, .. } => Some(*shard),
+            SessionState::Begun { participants, .. } if participants.len() == 1 => {
+                participants.keys().next().copied()
+            }
             _ => None,
+        }
+    }
+
+    /// Shards pinned by the open transaction.
+    pub fn touched_shards(&self) -> Vec<u32> {
+        match &self.state {
+            SessionState::Begun { participants, .. } => participants.keys().copied().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Shards the open transaction has written to.
+    pub fn wrote_shards(&self) -> Vec<u32> {
+        match &self.state {
+            SessionState::Begun { participants, .. } => participants
+                .iter()
+                .filter(|(_, p)| p.wrote)
+                .map(|(shard, _)| *shard)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn participant_refs(&self) -> Vec<ParticipantRef> {
+        match &self.state {
+            SessionState::Begun { participants, .. } => participants
+                .iter()
+                .filter(|(_, p)| p.wrote)
+                .map(|(shard, p)| ParticipantRef::Shard {
+                    shard: *shard,
+                    owners: p.conns.iter().map(|c| c.member.id.clone()).collect(),
+                })
+                .collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -3692,33 +4222,28 @@ impl ShardRouterSession {
                         "BEGIN inside an open shard-router transaction",
                     ));
                 }
-                self.state = SessionState::Begun;
+                self.state = SessionState::Begun {
+                    participants: Default::default(),
+                    savepoints: Vec::new(),
+                };
                 return Ok(RoutedOutcome {
                     epoch: self.router.epoch(),
-                    message: "BEGIN (shard pinned by first keyed statement)".to_string(),
+                    message: "BEGIN (shards pinned by keyed statements)".to_string(),
                     ..Default::default()
                 });
             }
             Statement::Commit => return self.finish_txn(true),
             Statement::Rollback => return self.finish_txn(false),
-            Statement::Savepoint(_)
-            | Statement::ReleaseSavepoint(_)
-            | Statement::RollbackToSavepoint(_) => {
-                if !matches!(self.state, SessionState::InTxn { .. }) {
-                    return Err(unsupported(
-                        "savepoints need an open transaction pinned to a shard; \
-                         issue BEGIN and a keyed statement first",
-                    ));
-                }
-                return self.exec_in_txn(sql, params, true);
+            Statement::Savepoint(name) => return self.savepoint(name, SavepointOp::Create),
+            Statement::ReleaseSavepoint(name) => return self.savepoint(name, SavepointOp::Release),
+            Statement::RollbackToSavepoint(name) => {
+                return self.savepoint(name, SavepointOp::RollbackTo)
             }
             _ => {}
         }
         if matches!(self.state, SessionState::Idle) {
             return self.router.execute(sql, params);
         }
-        // Inside a transaction: only single-shard statements on the
-        // pinned shard may proceed.
         let plan = {
             let inner = self.router.inner.read().unwrap();
             analyze(&inner, &stmt, params)?
@@ -3734,37 +4259,43 @@ impl ShardRouterSession {
             None => {
                 return Err(unsupported(
                     "statement without a shard-key equality inside a \
-                     transaction would scatter across shards; cross-shard \
-                     transactions are not supported (no two-phase commit: \
-                     shard nodes have no durable prepare). The statement \
-                     was not executed; the transaction is unchanged",
+                     transaction would scatter across shards and could not \
+                     see this transaction's own writes; add a shard-key \
+                     condition. The statement was not executed; the \
+                     transaction is unchanged",
                 ))
             }
         };
-        if matches!(self.state, SessionState::Begun) {
-            self.pin(shard)?;
+        let already = match &self.state {
+            SessionState::Begun { participants, .. } => participants.contains_key(&shard),
+            _ => false,
+        };
+        if !already {
+            // Pinning a second shard is the cross-shard path: all
+            // owners must be reachable, no degraded pin.
+            let strict = !self.touched_shards().is_empty();
+            self.pin(shard, strict)?;
         }
-        if let SessionState::InTxn { shard: pinned, .. } = &self.state {
-            if *pinned != shard {
-                return Err(unsupported(format!(
-                    "statement routes to shard {shard} but the open transaction \
-                     is pinned to shard {pinned}; cross-shard transactions are \
-                     not supported (no two-phase commit: shard nodes have no \
-                     durable prepare). The statement was not executed and \
-                     nothing was written on shard {shard}; COMMIT or ROLLBACK \
-                     the pinned transaction first, then run it in its own \
-                     transaction"
-                )));
-            }
-        }
-        self.exec_in_txn(sql, params, plan.kind == PlanKind::Write)
+        self.exec_in_txn(shard, sql, params, plan.kind == PlanKind::Write)
     }
 
-    /// Open connections to the shard's owners and BEGIN on each
-    /// reachable one. Unavailable owners are recorded as degraded;
-    /// a hard refusal rolls the others back and fails the pin.
-    fn pin(&mut self, shard: u32) -> Result<()> {
+    /// Open connections to the shard's owners and BEGIN on each.
+    /// In strict mode (pinning an additional shard) every owner
+    /// must answer; otherwise unavailable owners are degraded
+    /// (legacy single-shard behaviour). A hard refusal rolls the
+    /// opened connections back and fails the pin; the statement
+    /// that triggered the pin was not executed.
+    fn pin(&mut self, shard: u32, strict: bool) -> Result<()> {
         let (epoch, owners, missing) = self.router.owners_of(shard);
+        if strict && !missing.is_empty() {
+            return Err(VaziError::new(
+                ErrorCode::Io,
+                format!(
+                    "shard {shard} cannot join a cross-shard transaction: {}",
+                    missing.join("; ")
+                ),
+            ));
+        }
         let mut conns: Vec<NodeConn> = Vec::new();
         let mut degraded: Vec<String> = missing;
         for member in &owners {
@@ -3781,7 +4312,7 @@ impl ShardRouterSession {
             })();
             match opened {
                 Ok(conn) => conns.push(conn),
-                Err(e) if is_unavailable(&e) => {
+                Err(e) if is_unavailable(&e) && !strict => {
                     degraded.push(format!(
                         "owner {} unavailable at BEGIN: {}",
                         member.id, e.message
@@ -3791,12 +4322,12 @@ impl ShardRouterSession {
                     for conn in &mut conns {
                         let _ = conn.exec(epoch, "ROLLBACK", &[], None, None);
                     }
-                    self.state = SessionState::Idle;
                     return Err(VaziError::new(
                         e.code,
                         format!(
-                            "BEGIN on shard {shard} refused by owner {}: {}; \
-                             transaction rolled back on the other owners",
+                            "BEGIN on shard {shard} refused/unavailable at owner {}: {}; \
+                             transaction rolled back on the other owners of that shard, \
+                             statement not executed",
                             member.id, e.message
                         ),
                     ));
@@ -3804,48 +4335,56 @@ impl ShardRouterSession {
             }
         }
         if conns.is_empty() {
-            self.state = SessionState::Idle;
             return Err(VaziError::new(
                 ErrorCode::Io,
                 format!(
                     "shard {shard} unavailable: no owner reachable for BEGIN ({}); \
-                     transaction not started",
+                     transaction not started on that shard",
                     degraded.join("; ")
                 ),
             ));
         }
-        self.state = SessionState::InTxn {
-            shard,
-            epoch,
-            conns,
-            degraded,
-        };
+        if let SessionState::Begun { participants, .. } = &mut self.state {
+            participants.insert(
+                shard,
+                Participant {
+                    epoch,
+                    conns,
+                    degraded,
+                    wrote: false,
+                    broken: None,
+                },
+            );
+        }
         Ok(())
     }
 
-    /// Run a statement on the pinned connections: writes (and
-    /// savepoint control) go to every owner connection, reads to
-    /// the first that answers.
-    fn exec_in_txn(&mut self, sql: &str, params: &[Value], write: bool) -> Result<RoutedOutcome> {
-        let (shard, epoch, conns, degraded) = match &mut self.state {
-            SessionState::InTxn {
-                shard,
-                epoch,
-                conns,
-                degraded,
-            } => (*shard, *epoch, conns, degraded),
+    /// Run a statement on one participant's connections: writes go
+    /// to every owner connection, reads to the first that answers.
+    fn exec_in_txn(
+        &mut self,
+        shard: u32,
+        sql: &str,
+        params: &[Value],
+        write: bool,
+    ) -> Result<RoutedOutcome> {
+        let participant = match &mut self.state {
+            SessionState::Begun { participants, .. } => participants
+                .get_mut(&shard)
+                .ok_or_else(|| VaziError::internal("exec_in_txn on unpinned shard"))?,
             _ => return Err(VaziError::internal("exec_in_txn outside a transaction")),
         };
+        let epoch = participant.epoch;
         if !write {
             let mut reasons = Vec::new();
-            for conn in conns.iter_mut() {
+            for conn in participant.conns.iter_mut() {
                 match conn.exec(epoch, sql, params, None, None) {
                     Ok(r) => {
                         let mut outcome = RoutedOutcome::from_result(r.result, epoch);
                         outcome.shard = Some(shard);
                         outcome.shards_contacted = vec![shard];
                         outcome.acked_nodes = vec![conn.member.id.clone()];
-                        outcome.degraded = degraded.clone();
+                        outcome.degraded = participant.degraded.clone();
                         return Ok(outcome);
                     }
                     Err(e) if is_unavailable(&e) => {
@@ -3865,19 +4404,21 @@ impl ShardRouterSession {
         let mut acked: Vec<(NodeId, NodeExecResult)> = Vec::new();
         let mut hard_err: Option<VaziError> = None;
         let mut i = 0;
-        while i < conns.len() {
-            match conns[i].exec(epoch, sql, params, None, None) {
+        while i < participant.conns.len() {
+            match participant.conns[i].exec(epoch, sql, params, None, None) {
                 Ok(r) => {
-                    acked.push((conns[i].member.id.clone(), r));
+                    acked.push((participant.conns[i].member.id.clone(), r));
                     i += 1;
                 }
                 Err(e) if is_unavailable(&e) => {
-                    let lost = conns.remove(i);
-                    degraded.push(format!(
+                    let lost = participant.conns.remove(i);
+                    let note = format!(
                         "owner {} lost mid-transaction: {}; its transaction \
-                         rolls back on disconnect and it will need repair",
+                         rolls back on disconnect",
                         lost.member.id, e.message
-                    ));
+                    );
+                    participant.degraded.push(note.clone());
+                    participant.broken = Some(note);
                 }
                 Err(e) => {
                     if hard_err.is_none() {
@@ -3887,13 +4428,16 @@ impl ShardRouterSession {
                 }
             }
         }
+        if !acked.is_empty() {
+            participant.wrote = true;
+        }
         if let Some(err) = hard_err {
             return Err(VaziError::new(
                 err.code,
                 format!(
                     "{} (statement inside transaction on shard {shard} was \
                      applied on owner(s) [{}]; ROLLBACK to abandon the \
-                     transaction on all owners)",
+                     transaction on all shards)",
                     err.message,
                     acked
                         .iter()
@@ -3920,76 +4464,303 @@ impl ShardRouterSession {
         outcome.shard = Some(shard);
         outcome.shards_contacted = vec![shard];
         outcome.acked_nodes = acked_nodes;
-        outcome.degraded = degraded.clone();
+        outcome.degraded = participant.degraded.clone();
         Ok(outcome)
+    }
+
+    fn savepoint(&mut self, name: &str, op: SavepointOp) -> Result<RoutedOutcome> {
+        let (participants, savepoints) = match &mut self.state {
+            SessionState::Begun {
+                participants,
+                savepoints,
+            } => (participants, savepoints),
+            _ => {
+                return Err(unsupported(
+                    "savepoints need an open shard-router transaction; \
+                     issue BEGIN first",
+                ))
+            }
+        };
+        let verb = match op {
+            SavepointOp::Create => format!("SAVEPOINT {name}"),
+            SavepointOp::Release => format!("RELEASE SAVEPOINT {name}"),
+            SavepointOp::RollbackTo => format!("ROLLBACK TO SAVEPOINT {name}"),
+        };
+        match op {
+            SavepointOp::Create => {
+                for participant in participants.values_mut() {
+                    for conn in participant.conns.iter_mut() {
+                        conn.exec(participant.epoch, &verb, &[], None, None)?;
+                    }
+                }
+                let shards: Vec<u32> = participants.keys().copied().collect();
+                savepoints.push((name.to_string(), shards));
+            }
+            SavepointOp::Release | SavepointOp::RollbackTo => {
+                let pos = savepoints
+                    .iter()
+                    .rposition(|(n, _)| n.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| {
+                        VaziError::invalid(format!("savepoint {name:?} does not exist"))
+                    })?;
+                let at_savepoint = savepoints[pos].1.clone();
+                // Participants pinned after the savepoint: rolling
+                // back to it undoes their whole transaction.
+                let late: Vec<u32> = participants
+                    .keys()
+                    .copied()
+                    .filter(|shard| !at_savepoint.contains(shard))
+                    .collect();
+                for shard in &at_savepoint {
+                    if let Some(participant) = participants.get_mut(shard) {
+                        for conn in participant.conns.iter_mut() {
+                            conn.exec(participant.epoch, &verb, &[], None, None)?;
+                        }
+                    }
+                }
+                if matches!(op, SavepointOp::RollbackTo) {
+                    for shard in late {
+                        if let Some(mut participant) = participants.remove(&shard) {
+                            for conn in participant.conns.iter_mut() {
+                                let _ = conn.exec(participant.epoch, "ROLLBACK", &[], None, None);
+                            }
+                        }
+                    }
+                    savepoints.truncate(pos + 1);
+                } else {
+                    savepoints.truncate(pos);
+                }
+            }
+        }
+        Ok(RoutedOutcome {
+            epoch: self.router.epoch(),
+            message: verb,
+            ..Default::default()
+        })
+    }
+
+    /// PREPARE every written participant under `gid` (vote phase).
+    /// Read-only participants are rolled back (nothing to prepare).
+    /// On any vote no, already-prepared participants stay prepared
+    /// for the caller's abort decision.
+    pub(crate) fn prepare_all(&mut self, gid: &str) -> Result<()> {
+        let participants = match &mut self.state {
+            SessionState::Begun { participants, .. } => participants,
+            _ => return Err(VaziError::internal("prepare_all outside a transaction")),
+        };
+        for (shard, participant) in participants.iter_mut() {
+            if !participant.wrote {
+                for conn in participant.conns.iter_mut() {
+                    let _ = conn.exec(participant.epoch, "ROLLBACK", &[], None, None);
+                }
+                continue;
+            }
+            if let Some(broken) = &participant.broken {
+                return Err(VaziError::new(
+                    ErrorCode::Io,
+                    format!("shard {shard} cannot prepare (vote no): {broken}"),
+                ));
+            }
+            for conn in participant.conns.iter_mut() {
+                conn.prepare(
+                    participant.epoch,
+                    &participant_gid(gid, &conn.member.id, *shard),
+                )
+                .map_err(|e| {
+                    VaziError::new(
+                        e.code,
+                        format!(
+                            "prepare vote no from shard {shard} owner {}: {}",
+                            conn.member.id, e.message
+                        ),
+                    )
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Send the recorded decision to every written participant
+    /// over the pinned connections, falling back to fresh
+    /// connections per owner (idempotent either way).
+    pub(crate) fn resolve_all(&mut self, gid: &str, commit: bool) -> Result<()> {
+        let refs = self.participant_refs();
+        // Fast path on pinned connections; collect failures and
+        // retry those owners fresh (a pinned connection may have
+        // died after prepare — the prepared state is durable).
+        let mut failures: Vec<String> = Vec::new();
+        if let SessionState::Begun { participants, .. } = &mut self.state {
+            for (shard, participant) in participants.iter_mut() {
+                if !participant.wrote {
+                    continue;
+                }
+                for conn in participant.conns.iter_mut() {
+                    if let Err(e) = conn.resolve_prepared(
+                        participant.epoch,
+                        &participant_gid(gid, &conn.member.id, *shard),
+                        commit,
+                    ) {
+                        failures.push(format!(
+                            "shard {shard} owner {}: {}",
+                            conn.member.id, e.message
+                        ));
+                    }
+                }
+            }
+        }
+        if failures.is_empty() {
+            return Ok(());
+        }
+        // Fresh-connection retry for every participant (idempotent
+        // at owners that already resolved).
+        let mut retry_failures = Vec::new();
+        for participant in &refs {
+            if let Err(e) = self
+                .router
+                .resolve_participant(participant, gid, commit, None)
+            {
+                retry_failures.push(e.message);
+            }
+        }
+        if retry_failures.is_empty() {
+            Ok(())
+        } else {
+            Err(VaziError::new(
+                ErrorCode::Io,
+                format!(
+                    "decision for {gid} not confirmed on [{}]; the \
+                     transaction is in-doubt and recovery will re-drive it",
+                    retry_failures.join("; ")
+                ),
+            ))
+        }
+    }
+
+    /// Abandon the open transaction without a decision (rollback
+    /// before prepare): ROLLBACK on every pinned connection.
+    pub(crate) fn rollback_all(&mut self) {
+        if let SessionState::Begun { participants, .. } =
+            std::mem::replace(&mut self.state, SessionState::Idle)
+        {
+            for (_, mut participant) in participants {
+                for conn in participant.conns.iter_mut() {
+                    let _ = conn.exec(participant.epoch, "ROLLBACK", &[], None, None);
+                }
+            }
+        }
     }
 
     fn finish_txn(&mut self, commit: bool) -> Result<RoutedOutcome> {
         let verb = if commit { "COMMIT" } else { "ROLLBACK" };
-        match std::mem::replace(&mut self.state, SessionState::Idle) {
-            SessionState::Idle => Err(VaziError::invalid(format!(
+        if matches!(self.state, SessionState::Idle) {
+            return Err(VaziError::invalid(format!(
                 "{verb} without an open shard-router transaction"
-            ))),
-            SessionState::Begun => Ok(RoutedOutcome {
-                epoch: self.router.epoch(),
-                message: format!("{verb} (no shard was pinned; nothing to do)"),
-                ..Default::default()
-            }),
-            SessionState::InTxn {
-                shard,
-                epoch,
-                mut conns,
-                mut degraded,
-            } => {
-                let mut acked_nodes = Vec::new();
-                let mut failures: Vec<String> = Vec::new();
-                for conn in &mut conns {
-                    match conn.exec(epoch, verb, &[], None, None) {
+            )));
+        }
+        let wrote = self.wrote_shards();
+        if !commit || wrote.len() <= 1 {
+            // Legacy path: rollback always; commit on at most one
+            // written shard commits directly on its owners.
+            let participants = match std::mem::replace(&mut self.state, SessionState::Idle) {
+                SessionState::Begun { participants, .. } => participants,
+                _ => Default::default(),
+            };
+            let mut acked_nodes = Vec::new();
+            let mut failures: Vec<String> = Vec::new();
+            let mut degraded: Vec<String> = Vec::new();
+            let mut epoch = self.router.epoch();
+            for (shard, mut participant) in participants {
+                epoch = participant.epoch;
+                degraded.extend(participant.degraded.clone());
+                for conn in participant.conns.iter_mut() {
+                    match conn.exec(participant.epoch, verb, &[], None, None) {
                         Ok(_) => acked_nodes.push(conn.member.id.clone()),
-                        Err(e) => failures.push(format!("{}: {}", conn.member.id, e.message)),
+                        Err(e) => failures.push(format!(
+                            "shard {shard} owner {}: {}",
+                            conn.member.id, e.message
+                        )),
                     }
                 }
-                if !failures.is_empty() && commit {
-                    // Some owners may have committed while others did
-                    // not confirm: say exactly that.
-                    return Err(VaziError::new(
-                        ErrorCode::Io,
-                        format!(
-                            "COMMIT on shard {shard} confirmed by [{}] but failed \
-                             on [{}]; the transaction may be committed on the \
-                             confirmed owners only and replicas need repair",
-                            acked_nodes.join(", "),
-                            failures.join("; ")
-                        ),
-                    ));
-                }
-                degraded.extend(
-                    failures
-                        .iter()
-                        .map(|f| format!("{verb} not confirmed: {f}")),
-                );
+            }
+            if !failures.is_empty() && commit {
+                return Err(VaziError::new(
+                    ErrorCode::Io,
+                    format!(
+                        "COMMIT confirmed by [{}] but failed on [{}]; the \
+                         transaction may be committed on the confirmed owners \
+                         only and replicas need repair",
+                        acked_nodes.join(", "),
+                        failures.join("; ")
+                    ),
+                ));
+            }
+            degraded.extend(
+                failures
+                    .iter()
+                    .map(|f| format!("{verb} not confirmed: {f}")),
+            );
+            return Ok(RoutedOutcome {
+                epoch,
+                shard: wrote.first().copied(),
+                shards_contacted: wrote,
+                acked_nodes,
+                degraded,
+                message: verb.to_string(),
+                ..Default::default()
+            });
+        }
+        // Cross-shard commit: two-phase commit via the decision log.
+        let refs = self.participant_refs();
+        let router = Arc::clone(&self.router);
+        let log = router.decision_log()?;
+        let gid = log.begin(&refs)?;
+        if let Err(vote_no) = self.prepare_all(&gid) {
+            log.decide(&gid, false)?;
+            let abort = self.resolve_all(&gid, false);
+            self.state = SessionState::Idle;
+            if abort.is_ok() {
+                let _ = log.done(&gid);
+            }
+            return Err(VaziError::new(
+                vote_no.code,
+                format!(
+                    "cross-shard transaction aborted ({}); nothing was \
+                     committed on any shard",
+                    vote_no.message
+                ),
+            ));
+        }
+        log.decide(&gid, true)?;
+        let resolved = self.resolve_all(&gid, true);
+        self.state = SessionState::Idle;
+        match resolved {
+            Ok(()) => {
+                log.done(&gid)?;
                 Ok(RoutedOutcome {
-                    epoch,
-                    shard: Some(shard),
-                    shards_contacted: vec![shard],
-                    acked_nodes,
-                    degraded,
-                    message: verb.to_string(),
+                    epoch: self.router.epoch(),
+                    shards_contacted: wrote,
+                    message: format!("COMMIT (two-phase, gid {gid})"),
                     ..Default::default()
                 })
             }
+            Err(e) => Err(e),
         }
     }
 }
 
+#[derive(Clone, Copy)]
+enum SavepointOp {
+    Create,
+    Release,
+    RollbackTo,
+}
+
 impl Drop for ShardRouterSession {
     fn drop(&mut self) {
-        // Closing the connections rolls back engine-side; send an
-        // explicit ROLLBACK first so owners release locks promptly.
-        if let SessionState::InTxn { epoch, conns, .. } = &mut self.state {
-            for conn in conns.iter_mut() {
-                let _ = conn.exec(*epoch, "ROLLBACK", &[], None, None);
-            }
-        }
+        // Closing the connections rolls back engine-side for
+        // unprepared transactions; prepared state is durable and
+        // unaffected. Send explicit ROLLBACK so owners release
+        // locks promptly.
+        self.rollback_all();
     }
 }

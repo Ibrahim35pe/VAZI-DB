@@ -307,3 +307,67 @@ fn failed_single_shard_transaction_leaves_nothing_visible() {
 
     cluster.shutdown();
 }
+
+#[test]
+fn cross_shard_and_local_commit_atomically_via_two_phase() {
+    let cluster = Cluster::start("two-phase");
+    let addr = cluster.http_addr();
+    query_ok(
+        addr,
+        "CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT)",
+    );
+    query_ok(
+        addr,
+        "CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT)",
+    );
+    let (first, other, _same) = cluster.ids_on_two_shards();
+
+    // One BEGIN..COMMIT batch writing the local database and two
+    // shards: atomic via two-phase commit.
+    query_ok(
+        addr,
+        &format!(
+            "BEGIN; INSERT INTO notes VALUES (1, 'local'); \
+             INSERT INTO users VALUES ({first}, 'a'); \
+             INSERT INTO users VALUES ({other}, 'b'); COMMIT"
+        ),
+    );
+    assert!(user_exists(addr, first));
+    assert!(user_exists(addr, other));
+    let json = query_ok(addr, "SELECT body FROM notes WHERE id = 1");
+    assert_eq!(
+        json.get("rows").map(|r| format!("{r:?}")),
+        Some("Array([Array([String(\"local\")])])".to_string()),
+        "{json:?}"
+    );
+
+    // Rollback of the same shape leaves nothing anywhere.
+    let (third, fourth) = {
+        let router = cluster
+            .coordinator
+            .as_ref()
+            .unwrap()
+            .shard_router()
+            .unwrap();
+        let shard = |id: i64| router.route_key(&Value::Int64(id)).unwrap().0;
+        let third = 50_000i64;
+        let fourth = (50_001..60_000)
+            .find(|id| shard(*id) != shard(third))
+            .unwrap();
+        (third, fourth)
+    };
+    query_ok(
+        addr,
+        &format!(
+            "BEGIN; INSERT INTO notes VALUES (2, 'gone'); \
+             INSERT INTO users VALUES ({third}, 'a'); \
+             INSERT INTO users VALUES ({fourth}, 'b'); ROLLBACK"
+        ),
+    );
+    assert!(!user_exists(addr, third));
+    assert!(!user_exists(addr, fourth));
+    let json = query_ok(addr, "SELECT body FROM notes WHERE id = 2");
+    assert_eq!(json.get("rows"), Some(&Json::Array(Vec::new())), "{json:?}");
+
+    cluster.shutdown();
+}

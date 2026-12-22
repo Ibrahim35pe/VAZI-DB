@@ -1,5 +1,11 @@
 # Cross-shard transactions / 2PC — honest assessment (2026-12-22)
 
+> **Superseded later the same day:** the three durable pieces
+> below were implemented and cross-shard transactions now commit
+> via two-phase commit — see `CROSS_SHARD_2PC_2026-12-22.md`.
+> This page remains as the record of the assessment that
+> preceded the implementation.
+
 **Conclusion: real two-phase commit cannot be implemented honestly
 on the current architecture, and was not faked.** Cross-shard and
 local+shard transactions remain refused — before anything is

@@ -31,26 +31,21 @@
 //!   tables, …) are refused with a specific error instead of
 //!   silently running against the coordinator's local database.
 //! * Transactions. `BEGIN` opens a managed transaction: a local
-//!   engine transaction plus a shard-router session (pinned to
-//!   one shard by its first keyed statement). Reads may touch
-//!   both sides; writes may touch only one side — the first write
-//!   to the second side is refused, because there is no 2PC
-//!   between the local database and a shard (nor across shards:
-//!   the router session itself refuses a second shard). Any
-//!   statement error aborts the managed transaction (PostgreSQL
-//!   semantics): only COMMIT (as rollback) / ROLLBACK proceed.
-//!   The PG extended-protocol implicit batch uses the same
-//!   managed transaction, so a failed batch rolls its shard
-//!   writes back too. A multi-statement request is pre-validated
-//!   whole before any statement executes: writes spanning shards,
-//!   or a shard and the local database, or a statement the router
-//!   refuses anywhere in the request, refuse the request with
-//!   nothing written — sequential autocommit would otherwise
-//!   commit the first cross-shard write before failing on the
-//!   next. Same-target batches still autocommit statement by
-//!   statement, as in the local engine; they are not atomic
-//!   unless wrapped in `BEGIN`/`COMMIT` on one shard. Why no
-//!   real 2PC: `docs/CROSS_SHARD_TXN_2026-12-22.md`.
+//!   engine transaction plus a shard-router session. Writes may
+//!   span shards and the local database; COMMIT then runs
+//!   two-phase commit (durable prepare at every participant,
+//!   coordinator decision log under the data directory,
+//!   idempotent resolution, startup recovery re-drive —
+//!   `docs/CROSS_SHARD_2PC_2026-12-22.md`). Any statement error
+//!   aborts the managed transaction (PostgreSQL semantics): only
+//!   COMMIT (as rollback) / ROLLBACK proceed. The PG
+//!   extended-protocol implicit batch uses the same managed
+//!   transaction. A multi-statement request is pre-validated
+//!   whole before any statement executes: autocommit writes
+//!   spanning shards (or shard + local), or a refused statement
+//!   anywhere, refuse the request with nothing written; the same
+//!   writes wrapped in `BEGIN`/`COMMIT` are one atomic
+//!   cross-shard transaction.
 //! * Auth. Authentication, per-database access and role checks
 //!   (read-only / read-write / admin) run at the coordinator
 //!   exactly as for local statements, before routing. Table/column
@@ -81,8 +76,8 @@ use vazi_types::Value;
 
 use crate::consensus::{split_statements, RouterState};
 use crate::shard_router::{
-    PlannedWrite, RoutedOutcome, RouterShardMap, ShardMember, ShardRouter, ShardRouterOptions,
-    ShardRouterSession, ShardedTable,
+    ParticipantRef, PlannedWrite, RoutedOutcome, RouterShardMap, ShardMember, ShardRouter,
+    ShardRouterOptions, ShardRouterSession, ShardedTable,
 };
 use crate::{check_role, log, ServerConfig, Shared};
 
@@ -229,6 +224,20 @@ pub fn build_router(config: &ServerConfig) -> Result<Option<Arc<ShardRouter>>> {
         rpc_timeout: Duration::from_millis(config.shard_rpc_timeout_ms),
         max_scatter_rows: config.shard_max_scatter_rows,
         allow_partial_scatter: config.shard_allow_partial_scatter,
+        decision_log_path: Some(
+            config
+                .shard_decision_log
+                .clone()
+                .unwrap_or_else(|| config.data_dir.join("shard-2pc-decisions.log")),
+        ),
+        coordinator_id: config.shard_coordinator_id.clone().unwrap_or_else(|| {
+            // Stable per data directory; operators running several
+            // coordinators over one cluster set distinct ids.
+            format!(
+                "coord-{:016x}",
+                crate::shard_router::hash64(config.data_dir.to_string_lossy().as_bytes())
+            )
+        }),
     };
     Ok(Some(Arc::new(ShardRouter::new(
         map, members, tables, options,
@@ -393,6 +402,20 @@ impl Shared {
                 }
             }
         }
+        // A batch wrapped in BEGIN..COMMIT is one managed
+        // transaction: cross-shard / local+shard writes inside it
+        // commit through two-phase commit, so they are allowed.
+        // DDL broadcast mixed with writes stays refused (DDL cannot
+        // join the transaction).
+        let wrapped_txn = {
+            let first = parse_all(&statements[0]).ok();
+            let last = parse_all(statements.last().unwrap()).ok();
+            matches!(first.as_deref(), Some([Statement::Begin { .. }]))
+                && matches!(
+                    last.as_deref(),
+                    Some([Statement::Commit]) | Some([Statement::Rollback])
+                )
+        };
         let mut target: Option<WriteTarget> = None;
         for statement_sql in statements {
             check_role(router.role(), statement_sql)?;
@@ -420,17 +443,25 @@ impl Shared {
                     None => target = Some(write_target),
                     Some(existing) if *existing == write_target => {}
                     Some(existing) => {
+                        if wrapped_txn
+                            && !matches!(existing, WriteTarget::Broadcast)
+                            && !matches!(write_target, WriteTarget::Broadcast)
+                        {
+                            // One managed transaction: 2PC at COMMIT.
+                            continue;
+                        }
                         return Err(VaziError::new(
                             ErrorCode::NotImplemented,
                             format!(
-                                "multi-statement request writes to both {} and {}; \
-                                 cross-shard / local+shard writes are not atomic \
-                                 (no two-phase commit: shard nodes have no durable \
-                                 prepare), so the whole request was refused before \
-                                 any statement executed and nothing was written. \
-                                 Send the writes as separate requests if \
-                                 non-atomic sequencing is intended, or keep one \
-                                 transaction on a single shard",
+                                "multi-statement request writes to both {} and {} \
+                                 outside a transaction; autocommit statements are \
+                                 not atomic across shards, so the whole request \
+                                 was refused before any statement executed and \
+                                 nothing was written. Wrap the writes in \
+                                 BEGIN ... COMMIT for an atomic cross-shard \
+                                 transaction (two-phase commit), or send them \
+                                 as separate requests if non-atomic sequencing \
+                                 is intended",
                                 existing.label(),
                                 write_target.label()
                             ),
@@ -501,9 +532,6 @@ impl Shared {
         match classify(stmt, shard_router) {
             Target::Reject(message) => Err(VaziError::new(ErrorCode::NotImplemented, message)),
             Target::Routed => {
-                if router.shard.in_txn && router.shard.local_wrote && write {
-                    return Err(mixing_error("local database", "sharded table"));
-                }
                 if router.shard.in_txn && is_ddl(stmt) {
                     return Err(VaziError::new(
                         ErrorCode::NotImplemented,
@@ -518,9 +546,6 @@ impl Shared {
                 Ok(self.outcome_result(router, outcome))
             }
             Target::Local => {
-                if router.shard.in_txn && router.shard.shard_wrote && write {
-                    return Err(mixing_error("sharded table", "local database"));
-                }
                 let result = session.execute(sql, params)?;
                 router.note_local_statement(stmt);
                 if router.shard.in_txn && write {
@@ -722,14 +747,22 @@ impl Shared {
                 ..Default::default()
             });
         }
-        let state = std::mem::take(&mut router.shard);
+        let mut state = std::mem::take(&mut router.shard);
         let do_commit = commit && !state.failed;
+        let mut shard_session = state.session.take();
+        let wrote_shards = shard_session
+            .as_ref()
+            .map(|s| s.wrote_shards())
+            .unwrap_or_default();
+        // Two-phase commit when writes span shards, or shard(s)
+        // plus the local database. Everything else keeps the
+        // legacy single-side finish.
+        let cross = do_commit
+            && (wrote_shards.len() > 1 || (state.local_wrote && !wrote_shards.is_empty()));
+        if cross {
+            return self.shard_finish_two_phase(session, state, shard_session);
+        }
         let verb = if do_commit { "COMMIT" } else { "ROLLBACK" };
-        // Commit the side that wrote first; the other side is
-        // read-only in this transaction (mixing writes is refused)
-        // so its commit cannot lose data, and if it still fails
-        // the error says which side already committed.
-        let mut shard_session = state.session;
         let finish_shard = |shard_session: &mut Option<ShardRouterSession>| match shard_session {
             Some(shard_session) => shard_session
                 .execute(verb, &[])
@@ -777,6 +810,120 @@ impl Shared {
         }
     }
 
+    /// Cross-shard / local+shard COMMIT via two-phase commit:
+    /// intent in the decision log, prepare everywhere (local
+    /// session + every owner of every written shard), decision
+    /// fsynced, then commit-prepared everywhere. Vote no aborts
+    /// everywhere and reports the abort; failure after the
+    /// decision reports in-doubt with the gid (recovery re-drives
+    /// it), never a fake rollback.
+    fn shard_finish_two_phase(
+        &self,
+        session: &mut Session,
+        state: ShardSessionState,
+        mut shard_session: Option<ShardRouterSession>,
+    ) -> Result<QueryResult> {
+        let shard_router = self
+            .shard_router
+            .clone()
+            .expect("two-phase finish without a router");
+        let log = shard_router.decision_log()?;
+        let mut participants: Vec<ParticipantRef> = Vec::new();
+        if state.local_wrote {
+            participants.push(ParticipantRef::Local);
+        }
+        if let Some(shard_session) = &shard_session {
+            participants.extend(shard_session.participant_refs());
+        }
+        let gid = log.begin(&participants)?;
+        // Vote phase.
+        let mut vote: Result<()> = Ok(());
+        if state.local_wrote {
+            vote = session.prepare_transaction(&gid);
+        }
+        if vote.is_ok() {
+            if let Some(shard_session) = &mut shard_session {
+                vote = shard_session.prepare_all(&gid);
+            }
+        }
+        if let Err(vote_no) = vote {
+            log.decide(&gid, false)?;
+            let mut abort_failures = Vec::new();
+            if state.local_wrote {
+                if let Err(e) = self.db().abort_prepared(&gid) {
+                    abort_failures.push(format!("local: {}", e.message));
+                }
+            } else {
+                let _ = session.execute("ROLLBACK", &[]);
+            }
+            if let Some(shard_session) = &mut shard_session {
+                if let Err(e) = shard_session.resolve_all(&gid, false) {
+                    abort_failures.push(e.message);
+                }
+            }
+            drop(shard_session);
+            if abort_failures.is_empty() {
+                let _ = log.done(&gid);
+                return Err(VaziError::new(
+                    vote_no.code,
+                    format!(
+                        "cross-shard transaction aborted ({}); nothing was \
+                         committed on any shard or the local database",
+                        vote_no.message
+                    ),
+                ));
+            }
+            return Err(VaziError::new(
+                ErrorCode::Io,
+                format!(
+                    "cross-shard transaction aborted ({}) but the abort is \
+                     not confirmed on [{}]; gid {gid} is in-doubt and \
+                     recovery will re-drive the abort",
+                    vote_no.message,
+                    abort_failures.join("; ")
+                ),
+            ));
+        }
+        // Decision, durable before it is sent anywhere.
+        log.decide(&gid, true)?;
+        let mut failures = Vec::new();
+        if state.local_wrote {
+            if let Err(e) = self.db().commit_prepared(&gid) {
+                failures.push(format!("local: {}", e.message));
+            }
+        }
+        if let Some(shard_session) = &mut shard_session {
+            if let Err(e) = shard_session.resolve_all(&gid, true) {
+                failures.push(e.message);
+            }
+        }
+        drop(shard_session);
+        if !state.local_wrote {
+            // Local side was read-only in this transaction.
+            if let Err(e) = session.execute("COMMIT", &[]) {
+                failures.push(format!("local read-only transaction: {}", e.message));
+            }
+        }
+        if failures.is_empty() {
+            log.done(&gid)?;
+            Ok(QueryResult {
+                message: format!("COMMIT (two-phase, gid {gid})"),
+                ..Default::default()
+            })
+        } else {
+            Err(VaziError::new(
+                ErrorCode::Io,
+                format!(
+                    "cross-shard COMMIT decision is recorded (gid {gid}) but \
+                     not confirmed on [{}]; the transaction is in-doubt, \
+                     recovery will re-drive the commit — do not retry the \
+                     writes as a new transaction",
+                    failures.join("; ")
+                ),
+            ))
+        }
+    }
+
     fn shard_savepoint(
         &self,
         session: &mut Session,
@@ -786,8 +933,6 @@ impl Shared {
         op: SavepointOp,
     ) -> Result<QueryResult> {
         if !router.shard.in_txn {
-            // Outside a managed transaction the engine gives the
-            // usual error for a stray savepoint.
             return session.execute(sql, &[]);
         }
         if router.shard.failed && !matches!(op, SavepointOp::RollbackTo) {
@@ -796,29 +941,18 @@ impl Shared {
                 "current transaction is aborted, commands ignored until end of transaction block",
             ));
         }
+        // Savepoints exist on both sides: local session and every
+        // pinned shard participant (participants pinned later roll
+        // back whole on ROLLBACK TO, handled by the router session).
         match op {
             SavepointOp::Create => {
-                let on_shard = router.shard.shard_wrote
-                    || router
-                        .shard
-                        .session
-                        .as_ref()
-                        .map(|s| s.pinned_shard().is_some())
-                        .unwrap_or(false);
-                let result = if on_shard {
-                    let outcome = router
-                        .shard
-                        .session
-                        .as_mut()
-                        .expect("shard session in managed txn")
-                        .execute(sql, &[])?;
-                    self.outcome_result(router, outcome)
-                } else {
-                    session.execute(sql, &[])?
-                };
+                let result = session.execute(sql, &[])?;
+                if let Some(shard_session) = &mut router.shard.session {
+                    shard_session.execute(sql, &[])?;
+                }
                 router.shard.savepoints.push((
                     name.to_string(),
-                    on_shard,
+                    true,
                     router.shard.local_wrote,
                     router.shard.shard_wrote,
                 ));
@@ -835,50 +969,15 @@ impl Shared {
                         "savepoint {name:?} does not exist"
                     )));
                 };
-                let (_, on_shard, local_at, shard_at) = router.shard.savepoints[pos].clone();
-                if matches!(op, SavepointOp::RollbackTo) {
-                    // Rolling back to a savepoint taken before the
-                    // other side wrote would not undo those writes.
-                    if !on_shard && router.shard.shard_wrote && !shard_at {
-                        return Err(VaziError::new(
-                            ErrorCode::NotImplemented,
-                            format!(
-                                "ROLLBACK TO SAVEPOINT {name:?} cannot undo sharded \
-                                 writes made after the savepoint; roll back the whole \
-                                 transaction instead"
-                            ),
-                        ));
-                    }
-                    if on_shard && router.shard.local_wrote && !local_at {
-                        return Err(VaziError::new(
-                            ErrorCode::NotImplemented,
-                            format!(
-                                "ROLLBACK TO SAVEPOINT {name:?} cannot undo local \
-                                 writes made after the savepoint; roll back the whole \
-                                 transaction instead"
-                            ),
-                        ));
-                    }
+                let result = session.execute(sql, &[])?;
+                if let Some(shard_session) = &mut router.shard.session {
+                    shard_session.execute(sql, &[])?;
                 }
-                let result = if on_shard {
-                    let outcome = router
-                        .shard
-                        .session
-                        .as_mut()
-                        .expect("shard session in managed txn")
-                        .execute(sql, &[])?;
-                    self.outcome_result(router, outcome)
-                } else {
-                    session.execute(sql, &[])?
-                };
                 match op {
                     SavepointOp::Release => router.shard.savepoints.truncate(pos),
                     SavepointOp::RollbackTo => {
                         router.shard.savepoints.truncate(pos + 1);
                         router.shard.failed = false;
-                        // The write flags stay set: writes before
-                        // the savepoint still count for the
-                        // one-writing-side rule.
                     }
                     SavepointOp::Create => unreachable!(),
                 }
@@ -887,8 +986,6 @@ impl Shared {
         }
     }
 
-    /// PG extended-protocol implicit batch in shard mode: begin
-    /// the managed transaction (committed/rolled back at Sync).
     pub(crate) fn shard_begin_implicit(
         &self,
         session: &mut Session,
@@ -924,21 +1021,6 @@ enum SavepointOp {
     Create,
     Release,
     RollbackTo,
-}
-
-fn mixing_error(first: &str, second: &str) -> VaziError {
-    VaziError::new(
-        ErrorCode::NotImplemented,
-        format!(
-            "this transaction already wrote to the {first}; writing to the {second} \
-             in the same transaction would need two-phase commit, which shard \
-             routing does not provide (shard nodes have no durable prepare; \
-             no cross-shard / local+shard transactions). The refused write was \
-             not executed and nothing was written on the {second} side; the \
-             transaction is aborted — COMMIT (as rollback) or ROLLBACK first, \
-             then run the other write in its own transaction"
-        ),
-    )
 }
 
 fn is_ddl(stmt: &Statement) -> bool {

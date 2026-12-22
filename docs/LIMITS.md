@@ -82,8 +82,13 @@ distributed database, and not an analytical engine.
 - Sharding: since 2026-12-22 the SQL router is wired into the
   server client path (HTTP/VZP/PG via `shard_wiring.rs`, opt-in
   `shard_members`/`shard_tables`; tests 6/6 on loopback).
-  Cross-shard transactions are refused (no 2PC), cross-shard
-  JOINs/subqueries/aggregates are refused or bounded
+  Cross-shard / local+shard write transactions commit atomically
+  via two-phase commit since 2026-12-22 (durable prepare,
+  coordinator decision log, recovery re-drive;
+  docs/CROSS_SHARD_2PC_2026-12-22.md; loopback proof only, every
+  owner a participant so a down owner aborts, in-doubt prepared
+  transactions block conflicting writers/DDL until resolved).
+  Cross-shard JOINs/subqueries/aggregates are refused or bounded
   scatter-gather with an explicit row cap; there is no Raft group
   per shard. Routing covers the primary database only, is refused
   in combination with consensus/replication modes, table/column
@@ -91,8 +96,8 @@ distributed database, and not an analytical engine.
   supports mTLS since 2026-12-22 (`shard_tls_ca/cert/key`, see
   docs/SHARD_MTLS_2026-12-22.md); without it the channel is
   plaintext TCP with an optional shared secret (trusted network
-  only), and the WP-6 KV channel in vazi-cluster is still
-  plaintext. This is not a Spanner/CockroachDB-class
+  only); the WP-6 KV channel in vazi-cluster supports mTLS the
+  same way (docs/CLUSTER_MTLS_2026-12-22.md). This is not a Spanner/CockroachDB-class
   distributed SQL claim.
 - Users, tokens, audit log and streaming blobs are **node-local**
   (not replicated by consensus). Multi-database mode is refused in

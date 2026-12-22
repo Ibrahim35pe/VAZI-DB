@@ -78,6 +78,7 @@ pub use vazi_storage::EncryptionKey;
 pub use vazi_storage::WalStats;
 pub use vazi_storage::{Tier, TierPolicy, TierStats};
 pub use vazi_transform as transform;
+pub use vazi_txn::{PreparedInfo, PreparedStatus};
 
 use parser::{AlterAction, ColumnSpec, Expr, SelectStmt};
 use query::{
@@ -330,6 +331,226 @@ impl Drop for AutocommitDdlGuard {
     }
 }
 
+// ------------------------------------------------------------------
+// Two-phase commit sidecar: what the engine prepare does not carry
+// (pending change-feed events, FOR UPDATE/SHARE row locks, pinned
+// schema revision) is persisted in a blob next to the engine's
+// prepared blob, written BEFORE engine prepare so a crash can
+// leave at worst an orphan sidecar for a gid that never prepared
+// (ignored on recovery). Resolution flushes/discards it; a retry
+// of commit_prepared after a crash between engine commit and
+// change-log flush still flushes, because the sidecar survives
+// until the flush succeeds.
+// ------------------------------------------------------------------
+
+const PREPARED_SQL_PREFIX: &str = "__vazi_prepared_sql__/";
+
+fn prepared_sql_key(gid: &str) -> String {
+    format!("{PREPARED_SQL_PREFIX}{gid}")
+}
+
+struct PreparedSidecar {
+    revision: Option<u64>,
+    pending: Vec<changes::PendingChange>,
+    row_locks: Vec<(u64, u64, parser::LockMode)>,
+    shared_holders: Vec<(u64, u64)>,
+}
+
+fn sidecar_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn sidecar_unhex(text: &str) -> Result<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return Err(VaziError::corrupt("prepared sidecar: odd hex"));
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    for pair in text.as_bytes().as_chunks::<2>().0 {
+        let hi = (pair[0] as char).to_digit(16);
+        let lo = (pair[1] as char).to_digit(16);
+        match (hi, lo) {
+            (Some(h), Some(l)) => out.push((h * 16 + l) as u8),
+            _ => return Err(VaziError::corrupt("prepared sidecar: bad hex")),
+        }
+    }
+    Ok(out)
+}
+
+fn encode_sidecar(sidecar: &PreparedSidecar) -> String {
+    let mut w: Vec<u8> = Vec::new();
+    let u32w = |w: &mut Vec<u8>, v: u32| w.extend_from_slice(&v.to_le_bytes());
+    let u64w = |w: &mut Vec<u8>, v: u64| w.extend_from_slice(&v.to_le_bytes());
+    let bytesw = |w: &mut Vec<u8>, v: &[u8]| {
+        w.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        w.extend_from_slice(v);
+    };
+    w.push(1);
+    match sidecar.revision {
+        Some(rev) => {
+            w.push(1);
+            u64w(&mut w, rev);
+        }
+        None => w.push(0),
+    }
+    u32w(&mut w, sidecar.pending.len() as u32);
+    for change in &sidecar.pending {
+        bytesw(&mut w, change.table.as_bytes());
+        u64w(&mut w, change.table_id);
+        w.push(match change.op {
+            changes::ChangeOp::Insert => 0,
+            changes::ChangeOp::Update => 1,
+            changes::ChangeOp::Delete => 2,
+        });
+        u64w(&mut w, change.row_id);
+        match &change.pk {
+            Some((name, value)) => {
+                w.push(1);
+                bytesw(&mut w, name.as_bytes());
+                bytesw(&mut w, &vazi_types::encode_value(value));
+            }
+            None => w.push(0),
+        }
+        u32w(&mut w, change.row.len() as u32);
+        for (name, value) in &change.row {
+            bytesw(&mut w, name.as_bytes());
+            bytesw(&mut w, &vazi_types::encode_value(value));
+        }
+    }
+    u32w(&mut w, sidecar.row_locks.len() as u32);
+    for (table_id, row_id, mode) in &sidecar.row_locks {
+        u64w(&mut w, *table_id);
+        u64w(&mut w, *row_id);
+        w.push(match mode {
+            parser::LockMode::Update => 0,
+            parser::LockMode::Share => 1,
+        });
+    }
+    u32w(&mut w, sidecar.shared_holders.len() as u32);
+    for (table_id, row_id) in &sidecar.shared_holders {
+        u64w(&mut w, *table_id);
+        u64w(&mut w, *row_id);
+    }
+    let crc = vazi_core::crc32(&w);
+    w.extend_from_slice(&crc.to_le_bytes());
+    sidecar_hex(&w)
+}
+
+fn decode_sidecar(text: &str) -> Result<PreparedSidecar> {
+    let bytes = sidecar_unhex(text)?;
+    if bytes.len() < 5 {
+        return Err(VaziError::corrupt("prepared sidecar: too short"));
+    }
+    let (body, crc_bytes) = bytes.split_at(bytes.len() - 4);
+    if vazi_core::crc32(body) != u32::from_le_bytes(crc_bytes.try_into().unwrap()) {
+        return Err(VaziError::corrupt("prepared sidecar: CRC mismatch"));
+    }
+    struct R<'a> {
+        buf: &'a [u8],
+        pos: usize,
+    }
+    impl<'a> R<'a> {
+        fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+            if self.pos + n > self.buf.len() {
+                return Err(VaziError::corrupt("prepared sidecar: truncated"));
+            }
+            let out = &self.buf[self.pos..self.pos + n];
+            self.pos += n;
+            Ok(out)
+        }
+        fn u8(&mut self) -> Result<u8> {
+            Ok(self.take(1)?[0])
+        }
+        fn u32(&mut self) -> Result<u32> {
+            Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        }
+        fn u64(&mut self) -> Result<u64> {
+            Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        }
+        fn bytes(&mut self) -> Result<Vec<u8>> {
+            let n = self.u32()? as usize;
+            if n > 512 * 1024 * 1024 {
+                return Err(VaziError::corrupt("prepared sidecar: field too large"));
+            }
+            Ok(self.take(n)?.to_vec())
+        }
+        fn string(&mut self) -> Result<String> {
+            String::from_utf8(self.bytes()?)
+                .map_err(|_| VaziError::corrupt("prepared sidecar: bad utf8"))
+        }
+        fn count(&mut self) -> Result<usize> {
+            let n = self.u32()? as usize;
+            if n > 100_000_000 {
+                return Err(VaziError::corrupt("prepared sidecar: count too large"));
+            }
+            Ok(n)
+        }
+    }
+    let mut r = R { buf: body, pos: 0 };
+    if r.u8()? != 1 {
+        return Err(VaziError::corrupt("prepared sidecar: unknown version"));
+    }
+    let revision = match r.u8()? {
+        0 => None,
+        1 => Some(r.u64()?),
+        _ => return Err(VaziError::corrupt("prepared sidecar: bad revision tag")),
+    };
+    let mut pending = Vec::new();
+    for _ in 0..r.count()? {
+        let table = r.string()?;
+        let table_id = r.u64()?;
+        let op = match r.u8()? {
+            0 => changes::ChangeOp::Insert,
+            1 => changes::ChangeOp::Update,
+            2 => changes::ChangeOp::Delete,
+            _ => return Err(VaziError::corrupt("prepared sidecar: bad change op")),
+        };
+        let row_id = r.u64()?;
+        let pk = match r.u8()? {
+            0 => None,
+            1 => {
+                let name = r.string()?;
+                let value = vazi_types::decode_value(&r.bytes()?)?;
+                Some((name, value))
+            }
+            _ => return Err(VaziError::corrupt("prepared sidecar: bad pk tag")),
+        };
+        let mut row = Vec::new();
+        for _ in 0..r.count()? {
+            let name = r.string()?;
+            let value = vazi_types::decode_value(&r.bytes()?)?;
+            row.push((name, value));
+        }
+        pending.push(changes::PendingChange {
+            table,
+            table_id,
+            op,
+            row_id,
+            pk,
+            row,
+        });
+    }
+    let mut row_locks = Vec::new();
+    for _ in 0..r.count()? {
+        let table_id = r.u64()?;
+        let row_id = r.u64()?;
+        let mode = match r.u8()? {
+            0 => parser::LockMode::Update,
+            1 => parser::LockMode::Share,
+            _ => return Err(VaziError::corrupt("prepared sidecar: bad lock mode")),
+        };
+        row_locks.push((table_id, row_id, mode));
+    }
+    let mut shared_holders = Vec::new();
+    for _ in 0..r.count()? {
+        shared_holders.push((r.u64()?, r.u64()?));
+    }
+    Ok(PreparedSidecar {
+        revision,
+        pending,
+        row_locks,
+        shared_holders,
+    })
+}
+
 pub struct VaziDb {
     pub(crate) engine: Arc<MvccEngine>,
     pub(crate) meta: Mutex<Meta>,
@@ -543,6 +764,26 @@ impl VaziDb {
             adaptive: Mutex::new(adaptive::AdaptiveState::default()),
             tier_access: Mutex::new(vazi_storage::AccessTracker::default()),
         });
+        // 2PC recovery: re-acquire FOR UPDATE/SHARE locks held by
+        // in-doubt prepared transactions (engine locks were
+        // restored by the engine itself).
+        for info in db.engine.list_prepared() {
+            if let Some(text) = db.engine.try_load_blob(&prepared_sql_key(&info.gid))? {
+                let sidecar = decode_sidecar(&text)?;
+                let mut locks = db.row_locks.lock().unwrap();
+                for (table_id, row_id, mode) in sidecar.row_locks {
+                    locks.insert((table_id, row_id), (info.txn, mode));
+                }
+                drop(locks);
+                let mut holders = db.row_lock_holders.lock().unwrap();
+                for key in sidecar.shared_holders {
+                    let entry = holders.entry(key).or_default();
+                    if !entry.contains(&info.txn) {
+                        entry.push(info.txn);
+                    }
+                }
+            }
+        }
         db.sync_indexes();
         Ok(db)
     }
@@ -1045,6 +1286,67 @@ impl VaziDb {
             revision.map(|r| r.0),
             |key, text| self.engine.save_blob(key, text),
         )
+    }
+
+    // ---- two-phase commit resolution ------------------------------
+
+    fn load_sidecar(&self, gid: &str) -> Result<Option<PreparedSidecar>> {
+        match self.engine.try_load_blob(&prepared_sql_key(gid))? {
+            Some(text) => Ok(Some(decode_sidecar(&text)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Commit a prepared transaction by global id (coordinator
+    /// decision / recovery re-drive). Idempotent. Change-feed
+    /// events captured before prepare are flushed here; if a
+    /// previous attempt crashed after the engine commit but
+    /// before the flush, this retry still flushes them (the
+    /// sidecar is only deleted after a successful flush).
+    pub fn commit_prepared(&self, gid: &str) -> Result<()> {
+        let txn = self
+            .engine
+            .list_prepared()
+            .into_iter()
+            .find(|info| info.gid == gid)
+            .map(|info| info.txn);
+        self.engine.commit_prepared(gid)?;
+        if let Some(txn) = txn {
+            self.release_txn_locks(txn);
+        }
+        if let Some(sidecar) = self.load_sidecar(gid)? {
+            if !sidecar.pending.is_empty() {
+                self.append_changes(sidecar.pending, sidecar.revision.map(vazi_core::RevisionId))?;
+            }
+            self.engine.delete_blob(&prepared_sql_key(gid))?;
+        }
+        Ok(())
+    }
+
+    /// Abort a prepared transaction by global id. Idempotent;
+    /// unknown gids record a presumed-abort outcome.
+    pub fn abort_prepared(&self, gid: &str) -> Result<()> {
+        let txn = self
+            .engine
+            .list_prepared()
+            .into_iter()
+            .find(|info| info.gid == gid)
+            .map(|info| info.txn);
+        self.engine.abort_prepared(gid)?;
+        if let Some(txn) = txn {
+            self.release_txn_locks(txn);
+        }
+        self.engine.delete_blob(&prepared_sql_key(gid))?;
+        Ok(())
+    }
+
+    pub fn prepared_status(&self, gid: &str) -> PreparedStatus {
+        self.engine.prepared_status(gid)
+    }
+
+    /// In-doubt prepared transactions on this database.
+    pub fn list_prepared(&self) -> Vec<PreparedInfo> {
+        self.engine.list_prepared()
     }
 
     /// Catalog as seen by a session pinned to `revision`: the live
@@ -1629,6 +1931,90 @@ impl Session {
     }
     pub fn in_transaction(&self) -> bool {
         self.txn.is_some()
+    }
+
+    /// Prepare the open transaction under global id `gid`
+    /// (two-phase commit participant vote). On Ok the transaction
+    /// is detached from this session and durable: it survives
+    /// disconnect/crash/restart with its locks held, and only
+    /// `VaziDb::commit_prepared` / `abort_prepared` resolve it.
+    /// On validation failure the transaction is aborted (vote
+    /// no) and this session has no open transaction.
+    pub fn prepare_transaction(&mut self, gid: &str) -> Result<()> {
+        vazi_txn::validate_gid(gid)?;
+        let txn = self
+            .txn
+            .ok_or_else(|| VaziError::invalid("PREPARE TRANSACTION with no open transaction"))?;
+        if self.doomed {
+            self.txn = None;
+            self.doomed = false;
+            self.pending_changes.clear();
+            let _ = self.db.engine.rollback(txn);
+            self.db.release_txn_locks(txn);
+            self.rollback_ddl_snapshot();
+            return Err(VaziError::new(
+                ErrorCode::SerializationFailure,
+                "current transaction is aborted; it cannot prepare (vote no)",
+            ));
+        }
+        if self.ddl_snapshot.is_some() {
+            return Err(VaziError::new(
+                ErrorCode::NotImplemented,
+                "a transaction containing DDL cannot prepare for two-phase \
+                 commit; run DDL outside the cross-shard transaction",
+            ));
+        }
+        if !self.temp_tables.is_empty() {
+            return Err(VaziError::new(
+                ErrorCode::NotImplemented,
+                "a transaction using TEMP tables cannot prepare for \
+                 two-phase commit (temp tables are session-local)",
+            ));
+        }
+        // Sidecar first (orphan-safe), then engine prepare.
+        let sidecar = PreparedSidecar {
+            revision: self.pinned_revision.map(|r| r.0),
+            pending: self.pending_changes.clone(),
+            row_locks: self
+                .db
+                .row_locks
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, (owner, _))| *owner == txn)
+                .map(|((t, r), (_, mode))| (*t, *r, *mode))
+                .collect(),
+            shared_holders: self
+                .db
+                .row_lock_holders
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, txns)| txns.contains(&txn))
+                .map(|(key, _)| *key)
+                .collect(),
+        };
+        self.db
+            .engine
+            .save_blob(&prepared_sql_key(gid), &encode_sidecar(&sidecar))?;
+        match self.db.engine.prepare(txn, gid) {
+            Ok(()) => {
+                self.txn = None;
+                self.pending_changes.clear();
+                self.savepoints.clear();
+                self.cursors.clear();
+                Ok(())
+            }
+            Err(e) => {
+                // Vote no: engine aborted the transaction.
+                self.txn = None;
+                self.pending_changes.clear();
+                self.savepoints.clear();
+                self.db.release_txn_locks(txn);
+                let _ = self.db.engine.delete_blob(&prepared_sql_key(gid));
+                Err(e)
+            }
+        }
     }
     /// Schema revision this session is pinned to (Phase 6).
     pub fn schema_revision(&self) -> Option<vazi_core::RevisionId> {
@@ -2272,6 +2658,20 @@ impl Session {
         params: &[Value],
         is_ddl: bool,
     ) -> Result<QueryResult> {
+        if is_ddl && self.db.engine.has_prepared() {
+            // Schema must not move under an in-doubt prepared
+            // transaction (classic 2PC blocking, stated plainly).
+            return Err(VaziError::new(
+                ErrorCode::SchemaConflict,
+                "DDL is blocked while a prepared (two-phase commit)                  transaction is in-doubt on this database; resolve it                  first (commit_prepared / abort_prepared)",
+            ));
+        }
+        if matches!(stmt, Statement::Truncate { .. }) && self.db.engine.has_prepared() {
+            return Err(VaziError::new(
+                ErrorCode::SchemaConflict,
+                "TRUNCATE is blocked while a prepared (two-phase commit)                  transaction is in-doubt on this database",
+            ));
+        }
         if is_ddl {
             if let Some(reason) = migration::ddl_frozen(&self.db.meta.lock().unwrap().compat) {
                 return Err(VaziError::new(ErrorCode::SchemaConflict, reason));

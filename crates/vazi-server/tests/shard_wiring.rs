@@ -5,7 +5,7 @@
 //! statements on the declared sharded table route through it on
 //! the HTTP, VZP and PostgreSQL-wire paths — while undeclared
 //! tables stay local, roles are enforced at the coordinator, and
-//! cross-shard / local+shard transactions are refused clearly.
+//! cross-shard / local+shard transactions commit atomically via two-phase commit.
 //!
 //! Proof level: loopback, one host. Not multi-host/WAN.
 
@@ -393,7 +393,7 @@ fn http_routing_end_to_end() {
 }
 
 #[test]
-fn http_transactions_single_shard_and_mixing_refusal() {
+fn http_transactions_cross_shard_and_local_two_phase() {
     let cluster = Cluster::start("http-txn", 1);
     let addr = cluster.http_addr();
     let admin = admin();
@@ -441,68 +441,57 @@ fn http_transactions_single_shard_and_mixing_refusal() {
     assert_eq!(status, 200, "{json:?}");
     let (status, json) = txn_query(&txn, &format!("INSERT INTO users VALUES ({same}, 'txn-b')"));
     assert_eq!(status, 200, "{json:?}");
-    // Cross-shard write inside the same transaction: refused.
+    // Cross-shard write inside the same transaction: pins the
+    // second shard; COMMIT runs two-phase commit.
     let (status, json) = txn_query(
         &txn,
         &format!("INSERT INTO users VALUES ({other}, 'txn-cross')"),
     );
-    assert_ne!(status, 200, "{json:?}");
-    assert!(
-        format!("{json:?}").contains("cross-shard"),
-        "cross-shard refusal must be explicit: {json:?}"
-    );
-    // Error aborted the transaction: COMMIT reports rollback.
-    let json = finish(&txn, "commit");
-    assert_eq!(json.get("state").unwrap().as_str(), Some("rolled_back"));
-    let json = query_ok(
-        addr,
-        &admin,
-        &format!("SELECT name FROM users WHERE id = {first}"),
-    );
-    assert!(rows(&json).is_empty(), "aborted txn row must not exist");
-
-    // Clean single-shard transaction.
-    let txn = begin(addr);
-    txn_query(&txn, &format!("INSERT INTO users VALUES ({first}, 'kept')"));
+    assert_eq!(status, 200, "{json:?}");
     let json = finish(&txn, "commit");
     assert_eq!(json.get("state").unwrap().as_str(), Some("committed"));
-    let json = query_ok(
-        addr,
-        &admin,
-        &format!("SELECT name FROM users WHERE id = {first}"),
-    );
-    assert_eq!(rows(&json)[0][0].as_str(), Some("kept"));
+    for id in [first, same, other] {
+        let json = query_ok(
+            addr,
+            &admin,
+            &format!("SELECT name FROM users WHERE id = {id}"),
+        );
+        assert_eq!(rows(&json).len(), 1, "cross-shard committed id {id}");
+    }
 
-    // Local + shard writes in one transaction: refused both ways.
+    // Local + shard writes in one transaction commit atomically
+    // (two-phase), in either order.
+    let mixed1 = first + 100_000;
     let txn = begin(addr);
     let (status, _) = txn_query(&txn, "INSERT INTO notes VALUES (1, 'local')");
     assert_eq!(status, 200);
     let (status, json) = txn_query(
         &txn,
-        &format!("INSERT INTO users VALUES ({other}, 'mixed')"),
+        &format!("INSERT INTO users VALUES ({mixed1}, 'mixed')"),
     );
-    assert_ne!(status, 200, "{json:?}");
-    assert!(format!("{json:?}").contains("two-phase commit"), "{json:?}");
-    finish(&txn, "rollback");
+    assert_eq!(status, 200, "{json:?}");
+    let json = finish(&txn, "commit");
+    assert_eq!(json.get("state").unwrap().as_str(), Some("committed"));
     let json = query_ok(addr, &admin, "SELECT body FROM notes WHERE id = 1");
-    assert!(rows(&json).is_empty());
+    assert_eq!(rows(&json).len(), 1);
 
+    let mixed2 = other + 100_000;
     let txn = begin(addr);
     let (status, _) = txn_query(
         &txn,
-        &format!("INSERT INTO users VALUES ({other}, 'shard-first')"),
+        &format!("INSERT INTO users VALUES ({mixed2}, 'shard-first')"),
     );
     assert_eq!(status, 200);
     let (status, json) = txn_query(&txn, "INSERT INTO notes VALUES (2, 'mixed')");
-    assert_ne!(status, 200, "{json:?}");
-    assert!(format!("{json:?}").contains("two-phase commit"), "{json:?}");
-    finish(&txn, "rollback");
+    assert_eq!(status, 200, "{json:?}");
+    let json = finish(&txn, "commit");
+    assert_eq!(json.get("state").unwrap().as_str(), Some("committed"));
     let json = query_ok(
         addr,
         &admin,
-        &format!("SELECT name FROM users WHERE id = {other}"),
+        &format!("SELECT name FROM users WHERE id = {mixed2}"),
     );
-    assert!(rows(&json).is_empty());
+    assert_eq!(rows(&json).len(), 1);
 
     cluster.shutdown();
 }
@@ -645,7 +634,7 @@ fn vzp_routing_prepared_and_transactions() {
     assert_eq!(rows, vec![vec![Value::Text("vzp-six".to_string())]]);
 
     // Explicit transaction via protocol messages: cross-shard
-    // second write refused, rollback leaves nothing behind.
+    // writes commit atomically (two-phase).
     let (first, other, same) = cluster.ids_on_two_shards();
     assert!(vzp.txn_message(msg::BEGIN).unwrap());
     vzp.query(
@@ -653,36 +642,31 @@ fn vzp_routing_prepared_and_transactions() {
         &[],
     )
     .unwrap();
-    let err = vzp
-        .query(
-            &format!("INSERT INTO users VALUES ({other}, 'vzp-cross')"),
-            &[],
-        )
-        .unwrap_err();
-    assert!(err.contains("cross-shard"), "{err}");
-    assert!(!vzp.txn_message(msg::ROLLBACK).unwrap());
-    let rows = vzp
-        .query(&format!("SELECT name FROM users WHERE id = {first}"), &[])
-        .unwrap();
-    assert!(rows.is_empty());
-
-    // Single-shard transaction commits.
-    assert!(vzp.txn_message(msg::BEGIN).unwrap());
     vzp.query(
-        &format!("INSERT INTO users VALUES ({first}, 'vzp-kept')"),
-        &[],
-    )
-    .unwrap();
-    vzp.query(
-        &format!("INSERT INTO users VALUES ({same}, 'vzp-kept-2')"),
+        &format!("INSERT INTO users VALUES ({other}, 'vzp-cross')"),
         &[],
     )
     .unwrap();
     assert!(!vzp.txn_message(msg::COMMIT).unwrap());
+    for id in [first, other] {
+        let rows = vzp
+            .query(&format!("SELECT name FROM users WHERE id = {id}"), &[])
+            .unwrap();
+        assert_eq!(rows.len(), 1, "cross-shard committed id {id}");
+    }
+
+    // Rollback leaves nothing behind.
+    assert!(vzp.txn_message(msg::BEGIN).unwrap());
+    vzp.query(
+        &format!("INSERT INTO users VALUES ({same}, 'vzp-gone')"),
+        &[],
+    )
+    .unwrap();
+    assert!(!vzp.txn_message(msg::ROLLBACK).unwrap());
     let rows = vzp
-        .query(&format!("SELECT name FROM users WHERE id = {first}"), &[])
+        .query(&format!("SELECT name FROM users WHERE id = {same}"), &[])
         .unwrap();
-    assert_eq!(rows.len(), 1);
+    assert!(rows.is_empty());
 
     cluster.shutdown();
 }
@@ -867,29 +851,31 @@ fn pg_routing_simple_extended_and_transactions() {
     let messages = pg.query("SELECT id FROM users ORDER BY id");
     assert_eq!(pg_rows(&messages).len(), 2);
 
-    // Explicit transaction: cross-shard write refused, rollback
-    // leaves nothing.
+    // Explicit transaction: cross-shard writes commit atomically
+    // (two-phase).
     let (first, other, _same) = cluster.ids_on_two_shards();
     let messages = pg.query("BEGIN");
     assert!(pg_error(&messages).is_none(), "{messages:?}");
     let messages = pg.query(&format!("INSERT INTO users VALUES ({first}, 'pg-txn')"));
     assert!(pg_error(&messages).is_none(), "{messages:?}");
     let messages = pg.query(&format!("INSERT INTO users VALUES ({other}, 'pg-cross')"));
-    let error = pg_error(&messages).expect("cross-shard insert must error");
-    assert!(error.contains("cross-shard"), "{error}");
-    let messages = pg.query("ROLLBACK");
     assert!(pg_error(&messages).is_none(), "{messages:?}");
-    let messages = pg.query(&format!("SELECT name FROM users WHERE id = {first}"));
-    assert!(pg_rows(&messages).is_empty());
+    let messages = pg.query("COMMIT");
+    assert!(pg_error(&messages).is_none(), "{messages:?}");
+    for id in [first, other] {
+        let messages = pg.query(&format!("SELECT name FROM users WHERE id = {id}"));
+        assert_eq!(pg_rows(&messages).len(), 1, "cross-shard committed id {id}");
+    }
 
     // Extended-protocol implicit batch: a failing second
     // statement rolls the batch's shard write back at Sync.
+    let batch_id = first + 400_000;
     let messages = pg.parse_bind_describe_execute_sync(
         "INSERT INTO users (id, name) VALUES ($1, $2)",
-        &[Some(&first.to_string()), Some("pg-batch")],
+        &[Some(&batch_id.to_string()), Some("pg-batch")],
     );
     assert!(pg_error(&messages).is_none(), "{messages:?}");
-    let messages = pg.query(&format!("SELECT name FROM users WHERE id = {first}"));
+    let messages = pg.query(&format!("SELECT name FROM users WHERE id = {batch_id}"));
     assert_eq!(pg_rows(&messages).len(), 1, "committed batch row exists");
 
     cluster.shutdown();

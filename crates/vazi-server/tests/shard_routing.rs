@@ -623,20 +623,45 @@ fn single_shard_transaction_commits_and_rolls_back() {
             &[],
         )
         .unwrap();
-    // A statement for another shard is refused, transaction intact.
-    let err = session
+    // Scatter inside the transaction is refused (it could not see
+    // this transaction's own writes).
+    let err = session.execute("SELECT id FROM users", &[]).unwrap_err();
+    assert!(err.message.contains("scatter"), "{}", err.message);
+    let outcome = session.execute("COMMIT", &[]).unwrap();
+    assert_eq!(outcome.acked_nodes.len(), 2);
+    assert!(!session.in_transaction());
+
+    // A statement for another shard now pins that shard too
+    // (cross-shard transaction), but this cluster has no
+    // coordinator decision log, so COMMIT refuses rather than
+    // committing non-atomically; ROLLBACK still works and
+    // nothing becomes visible.
+    let same_shard2 = (2000..4000i64)
+        .find(|id| cluster.router.route_key(&Value::Int64(*id)).unwrap().0 == shard_a)
+        .unwrap();
+    session.execute("BEGIN", &[]).unwrap();
+    session
+        .execute(
+            &format!("INSERT INTO users (id, name, score) VALUES ({same_shard2}, 'x', 3)"),
+            &[],
+        )
+        .unwrap();
+    session
         .execute(
             &format!("INSERT INTO users (id, name, score) VALUES ({other_shard}, 'x', 3)"),
             &[],
         )
-        .unwrap_err();
-    assert!(err.message.contains("cross-shard"), "{}", err.message);
-    // Scatter inside the transaction is refused too.
-    let err = session.execute("SELECT id FROM users", &[]).unwrap_err();
-    assert!(err.message.contains("cross-shard"), "{}", err.message);
-    let outcome = session.execute("COMMIT", &[]).unwrap();
-    assert_eq!(outcome.acked_nodes.len(), 2);
-    assert!(!session.in_transaction());
+        .unwrap();
+    let err = session.execute("COMMIT", &[]).unwrap_err();
+    assert!(err.message.contains("decision log"), "{}", err.message);
+    session.execute("ROLLBACK", &[]).unwrap();
+    for id in [same_shard2, other_shard] {
+        let outcome = cluster
+            .router
+            .execute("SELECT id FROM users WHERE id = $1", &[Value::Int64(id)])
+            .unwrap();
+        assert!(outcome.rows.is_empty(), "rolled-back id {id} leaked");
+    }
 
     for id in [500, same_shard] {
         let outcome = cluster
