@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify every Vazi DB manifest carries the same version.
 
-Usage: python3 scripts/check-versions.py [--expect 0.1.0]
+Usage: python3 scripts/check-versions.py [--expect 3.0.0]
 
 Without --expect, the expected version is read from the root
 Cargo.toml [workspace.package] version. Exit code 1 (with a list of

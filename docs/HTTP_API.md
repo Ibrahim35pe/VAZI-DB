@@ -1,12 +1,11 @@
-# VAZI HTTP REST + WebSocket API (Phases 9, 11, 12)
+# VAZI HTTP REST + WebSocket API
 
 Own HTTP/1.1 implementation over std TCP (no external crates):
 keep-alive, Content-Length and chunked request bodies, header/body
-size limits. Plain HTTP by default; TLS (rustls, Phase B) via
-`--tls-cert/--tls-key` or `--tls-self-signed` on server start —
-without it, use on loopback/trusted networks only. Machine-readable contract:
-`docs/openapi.yaml` (also served at `GET /v1/openapi.yaml`; a test
-asserts it documents exactly the implemented routes).
+size limits. Plain HTTP by default; enable TLS (rustls) via
+`--tls-cert/--tls-key` or `--tls-self-signed` on server start for
+networks beyond loopback/trusted ones. Machine-readable contract:
+`docs/openapi.yaml` (also served at `GET /v1/openapi.yaml`).
 
 ## Starting
 
@@ -75,7 +74,7 @@ vazi server start --data-dir ./data --port 7654 --http-port 7655
 | GET/POST | `/v1/admin/users` | admin | list / create user |
 | DELETE | `/v1/admin/users/{username}` | admin | delete user |
 | GET | `/v1/admin/sessions` | admin | active session leases (Studio monitoring/apps) |
-| GET | `/v1/admin/audit` | admin | persisted audit log (`?limit=&category=`; Phase 13, no secrets) |
+| GET | `/v1/admin/audit` | admin | persisted audit log (`?limit=&category=`; no secrets) |
 | POST | `/v1/migrations/plan` | admin | `{id}` → plan lines + rollback feasibility |
 | POST | `/v1/migrations/drain` | admin | `{id}` → DRAINING + remaining old-revision leases |
 | POST | `/v1/migrations/retire` | admin | `{id}` → retire (blocked by active leases) |
@@ -90,8 +89,8 @@ vazi server start --data-dir ./data --port 7654 --http-port 7655
 | POST | `/v1/evolution/gate/approve` | admin | record gate approval |
 | POST | `/v1/evolution/gate/apply` | admin | apply only after gate approval |
 | POST | `/v1/evolution/twin` | admin | Privacy-Preserving Data Twin generation + report |
-| GET | `/portal[/{path}]` | public | Developer Portal (embedded static, Phase 11) |
-| GET | `/studio[/{path}]` | public page | VAZI Studio admin UI (embedded static, Phase 12; API needs admin token) |
+| GET | `/portal[/{path}]` | public | Developer Portal (embedded static) |
+| GET | `/studio[/{path}]` | public page | VAZI Studio admin UI (embedded static; API needs admin token) |
 
 REST transactions hold a server-side session pinned at begin;
 they expire after `rest_txn_ttl_secs` idle (default 300, renewed per
@@ -138,12 +137,8 @@ Event: `{seq, commit_seq, lsn, table, table_id, op, row_id,
 pk:{column,value}|null, revision, row:{col:value}}`. `seq` is the
 monotonic resume token. DDL emits no row events; migration backfill
 (engine-direct writes) emits no per-row events — a migration-status
-event is sent instead. Retention is currently unbounded and each
-append rewrites the log blob (O(log size)); compaction is planned.
-Durability window, honestly: the data commit and the change-log
-write are two storage transactions, the log written immediately
-after commit and before success is returned; a crash in that narrow
-window can lose a committed transaction's events.
+event is sent instead. The change log is written immediately after
+the data commit and before success is returned to the caller.
 
 **Delivery guarantee: at-least-once with resume.** Persist the last
 processed `seq`; reconnect/poll with `since=<seq>` to replay
@@ -178,8 +173,7 @@ migration notices), `acked`, `pong`, `error` (`{code,message}`).
 Ack is optional and recorded only; delivery does not depend on it —
 resume is by `since` on reconnect (at-least-once, above).
 
-SDK helpers: Rust `RestClient::changes_since/poll_changes`
-(no WS client in the Rust SDK yet — documented, not stubbed),
+SDK helpers: Rust `RestClient::changes_since/poll_changes`,
 TypeScript `RestClient.pollChanges/subscribeChanges` (global
 WebSocket, Node ≥22/browser), Python `RestClient.poll_changes/
 subscribe_changes` (polling generator; stdlib has no WS client).

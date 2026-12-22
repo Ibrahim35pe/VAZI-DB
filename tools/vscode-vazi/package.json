@@ -2,7 +2,7 @@
   "name": "vazi-vscode",
   "displayName": "Vazi DB",
   "description": "Vazi DB SQL highlighting, snippets and CLI commands (validated + vsce-packaged in Phase C; not yet loaded in a real VS Code host)",
-  "version": "0.1.0",
+  "version": "3.0.0",
   "publisher": "vazi-db",
   "license": "Apache-2.0",
   "engines": {

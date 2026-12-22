@@ -62,7 +62,7 @@ type ConnectOptions struct {
 	Password       string
 	SchemaRevision *uint64 // pin; nil = active head
 	ClientName     string  // default "vazi-go"
-	ClientVersion  string  // default "0.1.0"
+	ClientVersion  string  // default "3.0.0"
 	AllowRetired   bool
 	MaxFrame       uint32        // default 160 MiB
 	Timeout        time.Duration // 0 = default 10s (dial + per-request deadline); negative = no deadline
@@ -310,7 +310,7 @@ func Connect(opts ConnectOptions) (*Client, error) {
 		opts.ClientName = "vazi-go"
 	}
 	if opts.ClientVersion == "" {
-		opts.ClientVersion = "0.1.0"
+		opts.ClientVersion = "3.0.0"
 	}
 	if opts.MaxFrame == 0 {
 		opts.MaxFrame = defaultMaxFrame

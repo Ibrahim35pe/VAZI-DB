@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Vazi DB HTTP API
-  version: 0.1.0
+  version: 3.0.0
   description: |
     Vazi DB Phase 9 HTTP REST + WebSocket API. Own HTTP/1.1
     implementation, plain HTTP only (TLS planned — loopback/trusted

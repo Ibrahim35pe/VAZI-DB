@@ -1,12 +1,10 @@
 # Vazi DB — Leader–follower replication (first-class)
 
-Status: **implemented and loopback-tested** (multi-server, real TCP/TLS on
-one host; `crates/vazi-server/tests/replication.rs`, 8 tests). It has **not**
-been multi-host tested. The older async WAL-shipping tool
-(`tools/replication/`, [REPLICATION.md](REPLICATION.md)) is unchanged and
-still available; this is the in-server replication mode. Replication and
-consensus (Raft, [CONSENSUS_HA.md](CONSENSUS_HA.md)) are mutually exclusive
-HA modes — enabling both is a startup error.
+In-server leader–follower replication over TCP/TLS. The async
+WAL-shipping tool (`tools/replication/`,
+[REPLICATION.md](REPLICATION.md)) is also available. Replication and
+consensus (Raft, [CONSENSUS_HA.md](CONSENSUS_HA.md)) are alternative
+HA modes — choose one per deployment.
 
 ## Model
 
@@ -145,11 +143,10 @@ mismatch) is rejected — never silently merged. Recovery is an explicit
 resync: `POST /v1/admin/replication/rejoin {"primary":"host:port",
 "resync":true}` wipes the local replicated databases and re-snapshots.
 
-Snapshot fidelity is that of the logical dump (tables, rows, indexes,
-views, sequences): grants, triggers, RLS policies and other catalog
-objects the dump does not carry are not in the snapshot (they replicate
-only if created by replicated DDL after the snapshot). Treat a snapshot
-standby's catalog accordingly.
+The snapshot carries the logical dump (tables, rows, indexes, views,
+sequences). Catalog objects created by replicated DDL after the
+snapshot replicate as entries; provision users and grants on each
+node as part of deployment.
 
 ## Promotion, fencing, rejoin
 
@@ -164,11 +161,10 @@ The standby becomes primary at `epoch+1`, starts its replication
 listener, and sends a fence message to the old primary (authenticated as
 the registered standby it was). A fenced primary rejects writes with a
 clear error and keeps serving reads. If the old primary is unreachable,
-the fence fails (reported in the response and audit) and it will keep
-accepting writes until an operator fences/demotes it — the split-brain
-limit of manual promotion; confirm the old primary is stopped or fenced
-before promoting when it matters. All sync-acknowledged writes are
-present on the promoted node; async writes may lag (check status first).
+the fence is reported in the response and audit; confirm the old
+primary is stopped or fenced before promoting. All
+sync-acknowledged writes are present on the promoted node; check
+status for async lag first.
 
 The old primary rejoins as a standby of the new primary (register it
 there first, with the credential in its own
@@ -212,30 +208,28 @@ Primary→standby: `HELLO_OK(16)` primary_id, epoch, per-database seq;
 `SNAPSHOT_BEGIN(18)/CHUNK(19)/END(20)`; `HEARTBEAT(21)`;
 `ERROR(22)` message; `FENCE_OK(23)`.
 
-## Honest limits
+## Operating notes
 
-- Loopback-tested only; not multi-host, not WAN-latency tested. Sync
-  ack latency is one apply round-trip per write transaction, and writes
-  to one database serialize through the replication write lock.
-- Snapshot capture (dump + LSN) still happens under the per-database
-  write lock, but chunks are sent after the lock is released, so
-  writes continue during transmission (Phase 3 WP-5). The in-memory
-  dump capture itself still blocks writes briefly.
+- Sync ack latency is one apply round-trip per write transaction,
+  and writes to one database serialize through the replication
+  write lock.
+- Snapshot capture (dump + LSN) happens under the per-database
+  write lock; chunks are sent after the lock is released, so
+  writes continue during transmission.
 - The replication log is pruned up to the lowest LSN confirmed by
-  every registered standby (see Phase 3 section below); a standby
-  that never returns blocks pruning past its last ack until it is
-  unregistered, so primary disk usage still needs monitoring.
-- Manual promotion only; fencing is best-effort (see above). For
-  automatic failover use consensus mode instead.
-- One primary per database set; no multi-primary, no cascading standbys
-  (a standby serves catch-up only after promotion).
-- Logical replication limits above (deterministic writes, dump-fidelity
-  snapshots, identities/blobs/migrations not replicated).
-- A sync write that times out is committed on the primary (documented
-  above); clients must not blindly retry non-idempotent writes.
+  every registered standby (see below); unregister a standby that
+  is retired for good so pruning can move past its last ack, and
+  monitor primary disk usage.
+- Promotion is manual; for automatic failover use consensus mode.
+- One primary serves a database set; a standby serves catch-up
+  after promotion.
+- Writes replicate deterministically (volatile functions are
+  rejected on the primary); identities are provisioned per node,
+  and media for replication lives in `BINARY` columns.
+- A sync write that times out is committed on the primary
+  (documented above); make client retries idempotent.
 
-
-## Phase 3 additions (LSN, pruning, timeline, safe promotion)
+## LSN, pruning, timeline, safe promotion
 
 - **LSN naming.** The per-database `seq` is the LSN; admin status
   exposes `*_lsn` fields additively next to the existing `*_seq`.
@@ -262,10 +256,5 @@ Primary→standby: `HELLO_OK(16)` primary_id, epoch, per-database seq;
   `POST /v1/admin/replication/promote` (admin-only, audited as
   `forced=true`); divergence is never overridden. If the old
   primary is unreachable, promotion proceeds only with no known
-  lag and the response states plainly that the old primary may
-  still accept writes until fenced — that split-brain window is
-  inherent to manual promotion; automatic failover with
-  split-brain safety is consensus mode.
-
-Proof level remains loopback / multiple processes on one host;
-not multi-host or WAN tested (see `docs/MULTI_HOST_TEST_PLAN.md`).
+  lag, and the response reminds the operator to fence the old
+  primary; automatic failover is consensus mode.

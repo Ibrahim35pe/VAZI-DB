@@ -1,6 +1,6 @@
 {
   "name": "vazi-example-typescript",
-  "version": "0.1.0",
+  "version": "3.0.0",
   "private": true,
   "description": "Vazi DB TypeScript example: pool + query builder + change feed",
   "scripts": { "start": "node main.js" },

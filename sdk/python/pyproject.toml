@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vazi-python"
-version = "0.1.0"
+version = "3.0.0"
 description = "Vazi DB Python client SDK over VZP/1 (Phase 8)"
 readme = "README.md"
 license = { text = "Apache-2.0" }

@@ -1,4 +1,4 @@
-# Vazi DB — Operations (v0.1.0)
+# Vazi DB — Operations
 
 ## Running
 - Server: `vazi server start --data-dir <dir> [--port 7654] [--http-port 8080] [--pg-port off] [--detach]`
@@ -27,7 +27,7 @@ non-Unix platforms the lock is a create-new file; after a crash an
 operator may need to delete a stale `vazi.lock` manually (the
 error message says so).
 
-## Backup / restore / PITR (Phase 13)
+## Backup / restore / PITR
 Three backup modes: **offline** `create` (stop the server first;
 creation opens the DB and checkpoints), **hot** `backup hot` against a
 running server (writers pause during the copy; needs `VAZI_TOKEN`), and
@@ -104,18 +104,20 @@ integration test (committed-prefix consistency). Checkpoint
 (`vazi checkpoint <data-dir>`) flushes pages and truncates the WAL;
 LSNs never reuse.
 
-## Known operational limits (honest)
-Plain TCP/HTTP/WS/PG is the default (loopback/trusted networks
-only); enable TLS with `--tls-cert/--tls-key` or `--tls-self-signed`
+## Security and deployment notes
+
+Plain TCP/HTTP/WS/PG is the default for loopback/trusted networks;
+enable TLS with `--tls-cert/--tls-key` or `--tls-self-signed`
 (+ `--tls-require`) and encryption at rest with
 `VAZI_ENCRYPTION_PASSPHRASE` — see [SECURITY_GUIDE.md](SECURITY_GUIDE.md).
-Thread-per-connection; replication is WAL-shipping standby + manual
-failover ([REPLICATION.md](REPLICATION.md)) plus Raft-style consensus
-for SQL writes ([CONSENSUS_HA.md](CONSENSUS_HA.md)) — neither is
-automatic HA. Continuous WAL archiving is whole-segment snapshots
-(not per-frame streaming), so PITR granularity is the archive
-interval and encrypted segments cannot chain across checkpoints
-(see above); change-log retention unbounded. Monitoring: `/v1/metrics` + `/v1/health`,
-`vazi diagnostics <dir>`, audit and slow-query logs — see
-[OBSERVABILITY.md](OBSERVABILITY.md). Full record:
-[FEATURE_STATUS.md](FEATURE_STATUS.md).
+The server runs a thread per connection. High availability comes
+in three modes: leader–follower replication with sync/async
+standbys ([DISTRIBUTED_REPLICATION.md](DISTRIBUTED_REPLICATION.md)),
+WAL-shipping standby with manual failover
+([REPLICATION.md](REPLICATION.md)), and Raft-style consensus with
+automatic leader failover ([CONSENSUS_HA.md](CONSENSUS_HA.md)).
+Continuous WAL archiving snapshots whole segments at the archive
+interval, which sets PITR granularity; after a checkpoint, pair
+archiving with a fresh base backup. Monitoring: `/v1/metrics` +
+`/v1/health`, `vazi diagnostics <dir>`, audit and slow-query logs —
+see [OBSERVABILITY.md](OBSERVABILITY.md).

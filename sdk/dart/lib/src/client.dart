@@ -55,7 +55,7 @@ class ConnectOptions {
     this.password,
     this.schemaRevision,
     this.clientName = 'vazi-dart',
-    this.clientVersion = '0.1.0',
+    this.clientVersion = '3.0.0',
     this.allowRetired = false,
     this.maxFrame = 160 * 1024 * 1024,
     this.timeout = const Duration(seconds: 10),

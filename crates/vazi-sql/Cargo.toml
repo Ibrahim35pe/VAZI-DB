@@ -16,14 +16,14 @@ default = []
 fault-injection = ["vazi-core/fault-injection", "vazi-storage/fault-injection"]
 
 [dependencies]
-vazi-core = { path = "../vazi-core", version = "0.1.0" }
-vazi-types = { path = "../vazi-types", version = "0.1.0" }
-vazi-txn = { path = "../vazi-txn", version = "0.1.0" }
-vazi-catalog = { path = "../vazi-catalog", version = "0.1.0" }
-vazi-schema = { path = "../vazi-schema", version = "0.1.0" }
-vazi-transform = { path = "../vazi-transform", version = "0.1.0" }
+vazi-core = { path = "../vazi-core", version = "3.0.0" }
+vazi-types = { path = "../vazi-types", version = "3.0.0" }
+vazi-txn = { path = "../vazi-txn", version = "3.0.0" }
+vazi-catalog = { path = "../vazi-catalog", version = "3.0.0" }
+vazi-schema = { path = "../vazi-schema", version = "3.0.0" }
+vazi-transform = { path = "../vazi-transform", version = "3.0.0" }
 
-vazi-storage = { path = "../vazi-storage", version = "0.1.0" }
+vazi-storage = { path = "../vazi-storage", version = "3.0.0" }
 
 [lints]
 workspace = true

@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- UNTESTED-NO-TOOLCHAIN: no Java/Maven on the build machine (Phase 9).
      Provided so the driver can be built where a JDK exists:
-     mvn package  ->  target/vazi-jdbc-0.1.0.jar -->
+     mvn package  ->  target/vazi-jdbc-3.0.0.jar -->
 <project xmlns="http://maven.apache.org/POM/4.0.0">
   <modelVersion>4.0.0</modelVersion>
   <groupId>com.vazi</groupId>
   <artifactId>vazi-jdbc</artifactId>
-  <version>0.1.0</version>
+  <version>3.0.0</version>
   <packaging>jar</packaging>
   <name>Vazi DB JDBC driver (UNTESTED-NO-TOOLCHAIN)</name>
   <description>Vazi DB JDBC driver over VZP/1 (NOT PUBLISHED; UNTESTED-NO-TOOLCHAIN until CI runs it)</description>

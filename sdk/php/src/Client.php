@@ -34,7 +34,7 @@ final class ConnectOptions
         public ?string $password = null,
         public ?int $schemaRevision = null,
         public string $clientName = 'vazi-php',
-        public string $clientVersion = '0.1.0',
+        public string $clientVersion = '3.0.0',
         public bool $allowRetired = false,
         public int $maxFrame = 160 * 1024 * 1024,
         public float $timeoutSeconds = 10.0,

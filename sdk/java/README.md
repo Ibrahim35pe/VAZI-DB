@@ -17,11 +17,11 @@ Maven (once published; today build from this directory):
 <dependency>
   <groupId>io.vazi</groupId>
   <artifactId>vazi-java</artifactId>
-  <version>0.1.0</version>
+  <version>3.0.0</version>
 </dependency>
 ```
 
-Gradle: `implementation("io.vazi:vazi-java:0.1.0")`.
+Gradle: `implementation("io.vazi:vazi-java:3.0.0")`.
 Zero runtime dependencies, Java 17+.
 
 ## Usage

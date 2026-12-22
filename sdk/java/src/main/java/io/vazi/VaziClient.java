@@ -48,7 +48,7 @@ public final class VaziClient implements AutoCloseable {
         public String password;
         public Long schemaRevision;      // pin; null = active head
         public String clientName = "vazi-java";
-        public String clientVersion = "0.1.0";
+        public String clientVersion = "3.0.0";
         public boolean allowRetired = false;
         public int maxFrame = DEFAULT_MAX_FRAME;
         public int timeoutMillis = 10_000;

@@ -22,19 +22,19 @@ default = []
 fault-injection = ["vazi-core/fault-injection", "vazi-wal/fault-injection", "vazi-storage/fault-injection", "vazi-sql/fault-injection"]
 
 [dependencies]
-vazi-core = { path = "../vazi-core", version = "0.1.0" }
-vazi-types = { path = "../vazi-types", version = "0.1.0" }
-vazi-storage = { path = "../vazi-storage", version = "0.1.0" }
-vazi-sql = { path = "../vazi-sql", version = "0.1.0" }
-vazi-evolution = { path = "../vazi-evolution", version = "0.1.0" }
-vazi-catalog = { path = "../vazi-catalog", version = "0.1.0" }
-vazi-schema = { path = "../vazi-schema", version = "0.1.0" }
-vazi-protocol = { path = "../vazi-protocol", version = "0.1.0" }
-vazi-server = { path = "../vazi-server", version = "0.1.0" }
-vazi-rs = { path = "../../sdk/rust", version = "0.1.0" }
+vazi-core = { path = "../vazi-core", version = "3.0.0" }
+vazi-types = { path = "../vazi-types", version = "3.0.0" }
+vazi-storage = { path = "../vazi-storage", version = "3.0.0" }
+vazi-sql = { path = "../vazi-sql", version = "3.0.0" }
+vazi-evolution = { path = "../vazi-evolution", version = "3.0.0" }
+vazi-catalog = { path = "../vazi-catalog", version = "3.0.0" }
+vazi-schema = { path = "../vazi-schema", version = "3.0.0" }
+vazi-protocol = { path = "../vazi-protocol", version = "3.0.0" }
+vazi-server = { path = "../vazi-server", version = "3.0.0" }
+vazi-rs = { path = "../../sdk/rust", version = "3.0.0" }
 
-vazi-crypto = { path = "../vazi-crypto", version = "0.1.0" }
-vazi-wal = { path = "../vazi-wal", version = "0.1.0" }
+vazi-crypto = { path = "../vazi-crypto", version = "3.0.0" }
+vazi-wal = { path = "../vazi-wal", version = "3.0.0" }
 
 [lints]
 workspace = true

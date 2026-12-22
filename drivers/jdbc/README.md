@@ -10,7 +10,7 @@ server, treat every claim here as unverified.
 ## Build (where a JDK exists)
 
 ```sh
-cd drivers/jdbc && mvn package   # target/vazi-jdbc-0.1.0.jar
+cd drivers/jdbc && mvn package   # target/vazi-jdbc-3.0.0.jar
 ```
 
 ## Use

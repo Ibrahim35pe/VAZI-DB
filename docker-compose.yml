@@ -20,7 +20,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: vazi-db:0.1.0
+    image: vazi-db:3.0.0
     environment:
       VAZI_HOST: "0.0.0.0"
       VAZI_PORT: "7654"
@@ -54,7 +54,7 @@ services:
     build:
       context: .
       dockerfile: studio/Dockerfile
-    image: vazi-studio:0.1.0
+    image: vazi-studio:3.0.0
     environment:
       VAZI_HTTP_URL: "http://vazi:7655"
     ports:
@@ -68,7 +68,7 @@ services:
     build:
       context: .
       dockerfile: examples/demo-game/Dockerfile
-    image: vazi-demo-game:0.1.0
+    image: vazi-demo-game:3.0.0
     environment:
       VAZI_HOST: "vazi"
       VAZI_PORT: "7654"

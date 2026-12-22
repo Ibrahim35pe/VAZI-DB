@@ -91,13 +91,16 @@ value, when, and under which revision.
 - `vazi backup verify <backup-dir>` checks checksums and proves the
   backup answers queries on a throwaway copy — run it on a schedule,
   not only after incidents ([OPERATIONS.md](OPERATIONS.md)).
-- WAL archiving is manual (`vazi backup archive-wal`); monitor archive
-  freshness if you rely on PITR. There is no continuous archiving
-  daemon in v0.1.0.
-- Replication is WAL-shipping standby + manual failover
-  ([REPLICATION.md](REPLICATION.md)); consensus is Raft-style for SQL
-  writes ([CONSENSUS_HA.md](CONSENSUS_HA.md)). Monitor standby lag
-  through your own checks; automatic failover is not claimed.
+- WAL archiving runs continuously server-side when
+  `wal_archive_dir` is set ([OPERATIONS.md](OPERATIONS.md)), or
+  manually with `vazi backup archive-wal`; monitor archive
+  freshness and `wal_archive_health` if you rely on PITR.
+- Replication modes: leader–follower with sync/async standbys
+  ([DISTRIBUTED_REPLICATION.md](DISTRIBUTED_REPLICATION.md)),
+  WAL-shipping standby ([REPLICATION.md](REPLICATION.md)), and
+  Raft-style consensus with automatic leader failover
+  ([CONSENSUS_HA.md](CONSENSUS_HA.md)). Standby lag is exposed in
+  the replication status endpoint.
 
 ## Suggested alert set
 
@@ -111,9 +114,8 @@ value, when, and under which revision.
 | Backup stale/unverified | your scheduler + `backup verify` | recovery readiness |
 | Slow-query rate up | slow-query log | missing index / stats drift |
 
-## Honest limits
+## Integrating with your monitoring
 
-No built-in Prometheus exporter, tracing pipeline or alerting daemon
-is claimed in v0.1.0; scrape `/v1/metrics`, tail the audit/slow-query
-logs, and schedule `diagnostics`/`backup verify` externally (cron or
-your platform's scheduler).
+Scrape `/v1/metrics` from your monitoring system, tail the
+audit/slow-query logs, and schedule `diagnostics`/`backup verify`
+with cron or your platform's scheduler.

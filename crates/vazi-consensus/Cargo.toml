@@ -19,10 +19,10 @@ default = []
 tls = ["dep:rustls", "dep:rustls-pki-types"]
 
 [dependencies]
-vazi-core = { path = "../vazi-core", version = "0.1.0" }
-vazi-crypto = { path = "../vazi-crypto", version = "0.1.0" }
-vazi-sql = { path = "../vazi-sql", version = "0.1.0" }
-vazi-types = { path = "../vazi-types", version = "0.1.0" }
+vazi-core = { path = "../vazi-core", version = "3.0.0" }
+vazi-crypto = { path = "../vazi-crypto", version = "3.0.0" }
+vazi-sql = { path = "../vazi-sql", version = "3.0.0" }
+vazi-types = { path = "../vazi-types", version = "3.0.0" }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
 rustls-pki-types = { version = "1.16", optional = true }
 

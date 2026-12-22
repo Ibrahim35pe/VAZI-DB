@@ -121,110 +121,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "vazi-catalog"
-version = "0.1.0"
-dependencies = [
- "vazi-core",
- "vazi-types",
-]
-
-[[package]]
-name = "vazi-core"
-version = "0.1.0"
-
-[[package]]
-name = "vazi-crypto"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "chacha20poly1305",
- "vazi-core",
- "zeroize",
-]
-
-[[package]]
-name = "vazi-fuzz"
-version = "0.1.0"
-dependencies = [
- "vazi-protocol",
- "vazi-sql",
- "vazi-types",
-]
-
-[[package]]
-name = "vazi-protocol"
-version = "0.1.0"
-dependencies = [
- "vazi-core",
- "vazi-types",
-]
-
-[[package]]
-name = "vazi-schema"
-version = "0.1.0"
-dependencies = [
- "vazi-catalog",
- "vazi-core",
- "vazi-types",
-]
-
-[[package]]
-name = "vazi-sql"
-version = "0.1.0"
-dependencies = [
- "vazi-catalog",
- "vazi-core",
- "vazi-schema",
- "vazi-storage",
- "vazi-transform",
- "vazi-txn",
- "vazi-types",
-]
-
-[[package]]
-name = "vazi-storage"
-version = "0.1.0"
-dependencies = [
- "vazi-core",
- "vazi-crypto",
- "vazi-types",
- "vazi-wal",
-]
-
-[[package]]
-name = "vazi-transform"
-version = "0.1.0"
-dependencies = [
- "vazi-core",
- "vazi-types",
-]
-
-[[package]]
-name = "vazi-txn"
-version = "0.1.0"
-dependencies = [
- "vazi-core",
- "vazi-storage",
- "vazi-types",
-]
-
-[[package]]
-name = "vazi-types"
-version = "0.1.0"
-dependencies = [
- "vazi-core",
-]
-
-[[package]]
-name = "vazi-wal"
-version = "0.1.0"
-dependencies = [
- "vazi-core",
- "vazi-crypto",
- "vazi-types",
-]
-
-[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -256,9 +152,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "opaque-debug"
@@ -317,6 +213,112 @@ checksum = "fc1de2c688dc15305988b563c3854064043356019f97a4b46276fe734c4f07ea"
 dependencies = [
  "crypto-common",
  "subtle",
+]
+
+[[package]]
+name = "vazi-catalog"
+version = "3.0.0"
+dependencies = [
+ "vazi-core",
+ "vazi-types",
+]
+
+[[package]]
+name = "vazi-core"
+version = "3.0.0"
+
+[[package]]
+name = "vazi-crypto"
+version = "3.0.0"
+dependencies = [
+ "argon2",
+ "chacha20poly1305",
+ "vazi-core",
+ "zeroize",
+]
+
+[[package]]
+name = "vazi-fuzz"
+version = "3.0.0"
+dependencies = [
+ "vazi-core",
+ "vazi-protocol",
+ "vazi-sql",
+ "vazi-types",
+ "vazi-wal",
+]
+
+[[package]]
+name = "vazi-protocol"
+version = "3.0.0"
+dependencies = [
+ "vazi-core",
+ "vazi-types",
+]
+
+[[package]]
+name = "vazi-schema"
+version = "3.0.0"
+dependencies = [
+ "vazi-catalog",
+ "vazi-core",
+ "vazi-types",
+]
+
+[[package]]
+name = "vazi-sql"
+version = "3.0.0"
+dependencies = [
+ "vazi-catalog",
+ "vazi-core",
+ "vazi-schema",
+ "vazi-storage",
+ "vazi-transform",
+ "vazi-txn",
+ "vazi-types",
+]
+
+[[package]]
+name = "vazi-storage"
+version = "3.0.0"
+dependencies = [
+ "vazi-core",
+ "vazi-crypto",
+ "vazi-types",
+ "vazi-wal",
+]
+
+[[package]]
+name = "vazi-transform"
+version = "3.0.0"
+dependencies = [
+ "vazi-core",
+ "vazi-types",
+]
+
+[[package]]
+name = "vazi-txn"
+version = "3.0.0"
+dependencies = [
+ "vazi-core",
+ "vazi-storage",
+ "vazi-types",
+]
+
+[[package]]
+name = "vazi-types"
+version = "3.0.0"
+dependencies = [
+ "vazi-core",
+]
+
+[[package]]
+name = "vazi-wal"
+version = "3.0.0"
+dependencies = [
+ "vazi-core",
+ "vazi-crypto",
+ "vazi-types",
 ]
 
 [[package]]

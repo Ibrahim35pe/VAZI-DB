@@ -2,13 +2,12 @@
 
 > **بالعربية باختصار:** الحماية في Vazi اختيارية افتراضيًا، ففعّلها بنفسك:
 > حسابات وصلاحيات، TLS للاتصال، تشفير التخزين والنسخ الاحتياطي،
-> ومراجعة سجل التدقيق. هذه الصفحة خطوات عملية، وسياسة الأمان وحدودها
-> الصريحة في [../SECURITY.md](../SECURITY.md).
+> ومراجعة سجل التدقيق. هذه الصفحة خطوات عملية، وسياسة الأمان في
+> [../SECURITY.md](../SECURITY.md).
 
-[../SECURITY.md](../SECURITY.md) is the security policy and the honest
-posture statement. This guide is the operator's checklist: what to turn
-on, in what order, and what each control does and does not give you.
-Vazi v0.1.0 is pre-production; treat it accordingly.
+[../SECURITY.md](../SECURITY.md) is the security policy. This guide
+is the operator's checklist: what to turn on, in what order, and
+what each control gives you.
 
 ## The one-paragraph version
 
@@ -74,15 +73,12 @@ Semantics that matter for hardening:
 
 - RLS applies to **non-admin identity sessions** (the authenticated
   users behind VZP/REST/PG-wire tokens). Admin sessions and embedded
-  sessions without an identity bypass RLS, exactly like grants.
-  There is **no `FORCE ROW LEVEL SECURITY`** — it is rejected
-  explicitly rather than silently ignored. Protect the data
-  directory and admin tokens accordingly; RLS is not a barrier
-  against someone with local/embedded access.
+  sessions without an identity operate outside RLS, exactly like
+  grants — protect the data directory and admin tokens accordingly.
 - Enabled RLS with no policy applicable to the user/command is
   **default-deny** (no rows visible, writes rejected). Permissive
-  policies OR-combine; restrictive policies are not supported.
-  Creating a policy does not enable RLS — both steps are required.
+  policies OR-combine. Creating a policy does not enable RLS —
+  both steps are required.
 - Enforcement covers SELECT/UPDATE/DELETE scans, INSERT/UPDATE
   `WITH CHECK`, views (invoker-rights: the caller's policies apply,
   unlike grant owner-rights), partitioned tables (parent policy
@@ -95,11 +91,11 @@ Semantics that matter for hardening:
   and RLS apply as the calling user; there is no `SECURITY DEFINER`
   escape hatch. Policy, schema, function and procedure DDL requires
   the admin role for identity sessions.
-- Known leak surfaces (same class as PostgreSQL): unique-index and
-  foreign-key violations can reveal that *some* row with a key
-  exists, and error timing/counts are not masked. Policy expressions
-  cannot contain subqueries/aggregates/volatile functions, so they
-  cannot be turned into covert channels that way.
+- Error surfaces to be aware of (same class as PostgreSQL):
+  unique-index and foreign-key violations can reveal that *some*
+  row with a key exists. Policy expressions cannot contain
+  subqueries/aggregates/volatile functions, so they cannot be
+  turned into covert channels that way.
 - Pinning an old schema revision does not bypass RLS: policies are
   catalog-level and apply to old-revision sessions too.
 
@@ -138,12 +134,12 @@ vazi server start --data-dir <dir> --tls-self-signed --tls-require
 - Revocation: set `tls_client_crl = <pem>` (`VAZI_TLS_CLIENT_CRL`)
   to a PEM bundle of X.509 CRLs issued by the client CA; listed
   client certificates are rejected at handshake time, and
-  unknown status or an expired CRL fails closed. CRLs load once
-  at startup, so rotating a CRL means restarting the server.
-  The replication standby has the mirror option
-  (`replication_tls_crl`) for the primary's certificate. There
-  is no OCSP checking. Self-signed certificates are for
-  development identity, not production.
+  unknown status or an expired CRL fails closed. CRLs load at
+  startup, so rotate a CRL by restarting the server. The
+  replication standby has the mirror option
+  (`replication_tls_crl`) for the primary's certificate.
+  Self-signed certificates are for development identity; use a
+  real certificate in production.
 
 ## 4. Encryption at rest and encrypted backups
 

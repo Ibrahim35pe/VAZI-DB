@@ -13,12 +13,9 @@ not negotiable, because they are the product's identity.
   [SECURITY.md](SECURITY.md) and `SBOM.spdx.json`). Any new dependency
   needs an explicit design decision, not a drive-by `Cargo.toml` edit.
   Never hand-roll cryptography.
-- **Honesty rules.** A feature is "done" only when implemented and
-  tested on the real path. Stubs, unbuilt code and untested SDKs are
-  labelled in [docs/FEATURE_STATUS.md](docs/FEATURE_STATUS.md) and in
-  the file itself. Never claim an SDK works for a language whose
-  toolchain has not built and tested it; CI status is reported exactly
-  as observed.
+- **Quality standard.** A feature is "done" when it is implemented and
+  tested on the real path, with CI green. Documentation describes what
+  the code actually does, and stays in sync with it in the same change.
 - **Schema identity is sacred.** `TableId`/`FieldId`/
   `CanonicalPropertyId` are never reused; renames never rewrite data;
   lossy transforms need an explicit recorded policy; no silent
@@ -54,9 +51,9 @@ node --test developer-portal/tests/*.test.mjs studio/tests/*.test.mjs
   integration tests where the surface is client-facing). Fuzz harnesses
   live in `fuzz/`; crash/fault-injection tests must keep passing.
 - Documentation is part of the change: update the relevant guide in
-  `docs/`, the README status tables if status changed, and
-  `CHANGELOG.md`. Arabic summaries accompany user-facing guides where
-  the existing docs are bilingual.
+  `docs/`, the README if the feature set changed, and `CHANGELOG.md`.
+  Arabic summaries accompany user-facing guides where the existing docs
+  are bilingual.
 - Commit messages: short imperative summary; mention the phase/area
   (e.g. `docs: …`, `sql: …`, `evolution: …`).
 

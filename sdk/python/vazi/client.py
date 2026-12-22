@@ -53,7 +53,7 @@ class ConnectOptions:
     password: Optional[str] = None
     schema_revision: Optional[int] = None  # pin; None = active head
     client_name: str = "vazi-python"
-    client_version: str = "0.1.0"
+    client_version: str = "3.0.0"
     allow_retired: bool = False
     max_frame: int = DEFAULT_MAX_FRAME
     timeout: Optional[float] = 10.0

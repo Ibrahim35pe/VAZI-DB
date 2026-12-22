@@ -325,7 +325,7 @@ class VaziClient {
         .string(options.database || '')
         .optU64(options.schemaRevision ?? null)
         .string(options.clientName || 'vazi-typescript')
-        .string(options.clientVersion || '0.1.0')
+        .string(options.clientVersion || '3.0.0')
         .bool(!!options.allowRetired)
         .build();
       const helloOkFrame = await client._request(MSG.HELLO, hello, [MSG.HELLO_OK]);

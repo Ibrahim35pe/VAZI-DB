@@ -14,17 +14,17 @@ description = "Vazi DB Rust client SDK over VZP/1 (Phase 8)"
 name = "vazi_rs"
 
 [dependencies]
-vazi-core = { path = "../../crates/vazi-core", version = "0.1.0" }
-vazi-types = { path = "../../crates/vazi-types", version = "0.1.0" }
-vazi-protocol = { path = "../../crates/vazi-protocol", version = "0.1.0" }
+vazi-core = { path = "../../crates/vazi-core", version = "3.0.0" }
+vazi-types = { path = "../../crates/vazi-types", version = "3.0.0" }
+vazi-protocol = { path = "../../crates/vazi-protocol", version = "3.0.0" }
 
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pki-types = "1.16"
 
 [dev-dependencies]
-vazi-server = { path = "../../crates/vazi-server", version = "0.1.0" }
-vazi-sql = { path = "../../crates/vazi-sql", version = "0.1.0" }
-vazi-crypto = { path = "../../crates/vazi-crypto", version = "0.1.0" }
+vazi-server = { path = "../../crates/vazi-server", version = "3.0.0" }
+vazi-sql = { path = "../../crates/vazi-sql", version = "3.0.0" }
+vazi-crypto = { path = "../../crates/vazi-crypto", version = "3.0.0" }
 
 [lints]
 workspace = true

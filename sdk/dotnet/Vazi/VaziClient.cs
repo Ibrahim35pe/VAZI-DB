@@ -31,7 +31,7 @@ public sealed class ConnectOptions
     public string? Password { get; init; }
     public ulong? SchemaRevision { get; init; }
     public string ClientName { get; init; } = "vazi-dotnet";
-    public string ClientVersion { get; init; } = "0.1.0";
+    public string ClientVersion { get; init; } = "3.0.0";
     public bool AllowRetired { get; init; }
     public int MaxFrame { get; init; } = 160 * 1024 * 1024;
     public TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(10);

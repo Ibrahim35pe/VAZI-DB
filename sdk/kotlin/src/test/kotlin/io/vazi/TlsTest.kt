@@ -126,7 +126,7 @@ class TlsTest {
         val buf = ByteArrayOutputStream()
         buf.write(ByteBuffer.allocate(2).putShort(1).array())
         writeString(buf, "vazi")
-        writeString(buf, "0.1.0")
+        writeString(buf, "3.0.0")
         writeString(buf, "default")
         buf.write(0) // activeRevision: none
         buf.write(0) // authRequired: false

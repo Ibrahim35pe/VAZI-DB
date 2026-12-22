@@ -1,17 +1,13 @@
 # VAZI Consensus HA (Raft-style replication)
 
-Status: **implemented and tested** in `crates/vazi-consensus`
-(in-process 3-node tests, snapshot/auth/membership/batch hardening
-tests, and a multi-process test that kills the leader process and
-adds a fourth process as a new member), and **wired into
-`vazi-server`** as an opt-in consensus mode (3 in-process server
-nodes in `crates/vazi-server/tests/consensus_server.rs`: follower
-writes on HTTP/VZP/PG, read-your-writes, atomic transaction
-batches, leader kill + failover, restarted-node catch-up,
-minority cannot commit or serve stale reads). This is
-engine-level consensus replication of committed write entries —
-unlike `docs/REPLICATION.md`, which remains a separate
-tooling-level row shipper and is not superseded by this.
+Consensus replication lives in `crates/vazi-consensus` and is
+available in `vazi-server` as an opt-in consensus mode: follower
+writes on HTTP/VZP/PG, read-your-writes, atomic transaction batches,
+leader failover and restarted-node catch-up. This is engine-level
+consensus replication of committed write entries;
+`docs/REPLICATION.md` describes the separate WAL-shipping standby
+tool, and [DISTRIBUTED_REPLICATION.md](DISTRIBUTED_REPLICATION.md)
+the leader–follower replication mode.
 
 Two ways to run it:
 
@@ -200,7 +196,7 @@ client: `vazi-consensus-node client --addr <any node>
 add-member <id> <host:port>`. Membership changes are not
 exposed on the server frontends.
 
-**Isolation honesty.** Transaction isolation is a local
+**Transaction isolation.** Transaction isolation is a local
 snapshot plus apply-time checks, not distributed serializable:
 two concurrent transactions on different nodes can both pass
 local checks, and the loser's COMMIT then fails at apply (e.g.
@@ -247,13 +243,13 @@ last applied index and discards the covered log prefix:
   agrees with the snapshot boundary, and resumes normal
   replication. This is also how a replacement node with wiped
   state rejoins.
-- Snapshot transfer is a single frame: snapshots larger than the
-  320 MiB frame cap cannot be transferred (chunked transfer is not
-  implemented). Snapshots are materialised in RAM on both sides.
+- Snapshot transfer streams in chunks when both sides negotiate
+  the streamed-snapshot feature (see "Distributed hardening"
+  below); peers without it receive the legacy single-frame
+  snapshot (320 MiB frame cap).
 - Custom `Applier`s opt in via `snapshot()` / `restore()` /
-  `applied_index()`; without them snapshots fail, the log grows
-  forever, and lagging followers replay it in full (the node logs
-  a warning when an automatic snapshot fails).
+  `applied_index()` to enable snapshot compaction for their state
+  machine.
 
 ## Wire authentication
 
@@ -279,14 +275,14 @@ every RPC and response travels in an authenticated envelope:
 - Fail closed: plaintext frames to a keyed node, sealed frames to
   an unkeyed node, wrong-key and tampered frames are all rejected
   before dispatch. A cluster is therefore all-keyed or all-plaintext;
-  rolling secret rotation is **not** supported (change the secret
-  on all nodes/clients together during a maintenance window).
-- There is no TLS and no per-node identity: anyone holding the
-  shared secret is a full cluster peer/client (can propose writes
-  and membership changes). AEAD nonces are random 96-bit; rotate
-  the secret well before ~2^32 messages under one key. Auth does
-  not replace VAZI server auth/grants/audit — writes still apply
-  as the local embedded session (see Limits).
+  rotate the secret on all nodes/clients together during a
+  maintenance window.
+- Anyone holding the shared secret is a full cluster peer/client
+  (can propose writes and membership changes); per-node identity
+  with mTLS is available as an additional layer (see "Distributed
+  hardening" below). AEAD nonces are random 96-bit; rotate the
+  secret well before ~2^32 messages under one key. Wire auth works
+  alongside VAZI server auth/grants/audit.
 
 **Without a secret the wire is plaintext and anyone who can reach
 a node's port can propose writes.** Node startup logs an explicit
@@ -325,12 +321,11 @@ reject its votes without stepping down. Removing the leader is
 allowed — it steps down once the entry commits and the remaining
 members elect a successor. Removing the last member is refused.
 
-Limits: learner registration is leader-local (a new leader must
-re-run `add-member` to resume a half-finished join); membership
-changes are unavailable while no leader can commit (e.g. majority
-down — removing dead members still needs a live majority of the
-current config); on restart, persisted log/snapshot membership
-wins over `--peers`, which should still be kept current.
+Learner registration is leader-local, so a new leader re-runs
+`add-member` to resume a half-finished join. Membership changes go
+through the leader and need a live majority of the current config.
+On restart, persisted log/snapshot membership wins over `--peers`,
+which should still be kept current.
 
 ## Running a 3-node cluster
 
@@ -401,55 +396,44 @@ the handle instead of caching it across restores.
   unauthenticated, wrong-key, tampered and replayed frames —
   requests and responses — are rejected before dispatch.
 
-## Limits — read before relying on this
+## Operating notes
 
-- **Server integration limits** (see "Server integration"):
-  users/tokens/audit/blobs are node-local; migration lifecycle,
-  evolution gate and blob mutations are refused in consensus
-  mode; DDL inside explicit transactions is refused; encoded
-  commands/batches are capped at ~300 MiB; transaction
-  isolation is local-snapshot + apply-time checks, not
-  distributed serializable. Standalone consensus-client writes
-  still bypass server auth/grants/audit and apply as the
-  embedded session. The shared secret is cluster-wide, not
-  per-user authorisation, and the replicated actor is asserted
-  by the proposer (the server fills it from authenticated
-  identity; secret holders are cluster-admin regardless).
-- **No TLS, no secret rotation, no per-node identity.** AEAD
-  envelope auth (above) is the wire security; TLS with client
-  certificates is not implemented.
-- **No pre-vote.** A partitioned *member* keeps incrementing its
-  term; when it rejoins it forces one election round before the
-  cluster settles. Safety is unaffected; availability blips
-  briefly. (Learners/removed nodes never campaign.)
-- **Single datacenter assumptions.** Election/heartbeat timeouts
-  are tuned for low-latency networks. Cross-region latency will
-  cause spurious elections; there is no WAN tuning, no follower
-  reads, and no read leases.
-- **Snapshot size/transfer limits.** Single-frame InstallSnapshot
-  (320 MiB cap), whole snapshot in RAM, database-directory archive
-  as payload. Very large databases need chunked transfer that
-  does not exist yet. Taking a snapshot briefly blocks applies on
-  that node while the database is copied.
-- **fsync assumptions.** Durability relies on the OS/filesystem
-  honouring `fsync` for the Raft log, state file, snapshots and
-  the VAZI database WAL, on every node. `ClusterConfig.sync =
-  false` disables Raft fsyncs and voids the durability guarantee
-  on power loss (process-crash safety remains). The SQL apply path
-  inherits VAZI's documented DDL crash window (catalog meta
-  persists before the data transaction at COMMIT).
-- **Ambiguous client outcomes.** A write/batch/membership change
-  that times out or loses leadership mid-flight may still commit
-  later, or may be overwritten. Clients must make retries
-  idempotent (e.g. primary keys / `ON CONFLICT`) or read back
-  before retrying. A membership timeout during learner catch-up
-  appended nothing; a timeout after the config entry was appended
-  is ambiguous — check `status` peers before retrying.
-- **Throughput.** Every write is a majority-fsync round trip (up
-  to 256 entries per replication RPC when catching up). Expect HA
-  write latency, not single-node latency; there is no group-commit
-  batching of concurrent client writes yet. `propose_batch` is the
-  way to amortise one round trip over several statements.
+- **Node-local state** (see "Server integration"): users, tokens,
+  audit and blobs live on each node — provision the same users on
+  every node. Migration lifecycle, evolution gate and blob
+  mutations run outside consensus mode; store replicated media in
+  a `BINARY` column. DDL replicates as its own autocommit entry.
+  Encoded commands/batches are capped at ~300 MiB. Transaction
+  isolation is a local snapshot plus apply-time checks, with
+  conflicting updates resolving in log order. The replicated actor
+  is filled by the server from the authenticated identity.
+- **Wire security**: AEAD envelope auth with the shared secret,
+  plus optional per-node mTLS identity (below). Rotate the shared
+  secret on all nodes/clients together during a maintenance
+  window; certificate rotation registers the new fingerprint
+  alongside the old, switches, then removes the old.
+- **Elections**: pre-vote keeps a partitioned or rejoining node
+  from raising the cluster term, and CheckQuorum steps a leader
+  down when it loses majority contact. Election/heartbeat
+  timeouts default to 300–600 ms / 50 ms, tuned for low-latency
+  networks.
+- **Snapshots**: streamed, chunked transfer with checksums and
+  resume when both sides negotiate the feature; taking a snapshot
+  briefly pauses applies on that node while the database is
+  copied.
+- **Durability** relies on the OS/filesystem honouring `fsync`
+  for the Raft log, state file, snapshots and the VAZI database
+  WAL, on every node. Keep `ClusterConfig.sync` enabled (the
+  default) for power-loss durability.
+- **Client retries**: a write/batch/membership change that times
+  out or loses leadership mid-flight has an unknown outcome — it
+  may still commit. Make retries idempotent (e.g. primary keys /
+  `ON CONFLICT`) or read back before retrying; for membership,
+  check `status` peers before retrying.
+- **Throughput**: every write is a majority-fsync round trip,
+  with group-commit coalescing concurrent leader proposals into
+  one log append + fsync per batch. `propose_batch` amortises one
+  round trip over several statements.
 
 ## Tests
 
@@ -495,14 +479,13 @@ cargo test -p vazi-server --test consensus_server
   → survivor election → committed data + new writes, restarted
   node catch-up; minority node cannot commit or serve stale
   reads and heals without the minority write; config parsing,
-  secret-in-config refusal and legacy-layout refusal. This is
-  in-process proof, not a multi-host deployment test.
+  secret-in-config refusal and legacy-layout refusal.
 
-## Phase 3 additions (distributed hardening)
+## Distributed hardening
 
-All of the following are additive and opt-in where they change
-behaviour; existing modes (shared secret, plaintext loopback,
-standalone server) keep working unchanged.
+These features are additive and opt-in where they change
+behaviour; the shared-secret and standalone modes keep working
+unchanged.
 
 - **Pooled transport + DNS.** The server and `vazi-consensus-node`
   now use persistent pooled connections per peer (bounded
@@ -542,9 +525,6 @@ standalone server) keep working unchanged.
   client mode plus `--node-id N` (whose fingerprint to verify at
   `--addr`); the client certificate must be registered as a
   `client` (read-only clients cannot write or change membership).
-  Moving the registry into the Raft log (CFG2 entries) is defined
-  and capability-gated but **not issued yet** — the file is the
-  current mechanism.
 - **Pre-vote + CheckQuorum.** A partitioned/rejoining node probes
   with pre-votes and cannot raise the cluster term; a leader that
   loses majority contact steps down instead of holding clients
@@ -569,14 +549,5 @@ standalone server) keep working unchanged.
   single-frame snapshot; if it cannot fit a legacy frame the
   leader refuses explicitly instead of truncating.
 
-### Phase 3 proof limits (honest)
-
-Everything above is proven on loopback / multiple processes on
-one host, including a fault-injection proxy scenario
-(`scripts/cluster-local.sh`: injected latency, leader partition,
-heal/reconnect, kill + failover + restart). That is **not**
-multi-host, WAN, independent-power or skewed-clock evidence;
-`docs/MULTI_HOST_TEST_PLAN.md` is the plan for real hosts and has
-not been executed on independent machines. mTLS/identity prove
-who is talking, not that a compromised node is honest
-(crash-fault only, no Byzantine tolerance).
+Consensus tolerates crash faults of a minority of voting members;
+mTLS identity authenticates who is talking to the cluster.

@@ -1,16 +1,12 @@
 # Vazi DB — Evolution Fabric Specification / مواصفة نسيج التطوّر
 
-> Source: Ibrahim's specification for the four Evolution Fabric
-> components, saved faithfully (Arabic + English headings). This is the
-> *specification*; implementation status and honest limits live in
-> [EVOLUTION_FABRIC.md](EVOLUTION_FABRIC.md). Additions only: existing
-> behaviour is preserved, nothing is mock/fake, nothing is published or
-> pushed by this work.
+> Ibrahim's specification for the four Evolution Fabric components
+> (Arabic + English headings). The implementation guide is
+> [EVOLUTION_FABRIC.md](EVOLUTION_FABRIC.md).
 >
-> المصدر: مواصفة إبراهيم لمكوّنات نسيج التطوّر الأربعة، محفوظة كما هي
-> (عناوين بالعربية والإنجليزية). هذه هي *المواصفة*؛ حالة التنفيذ
-> والحدود الصادقة في [EVOLUTION_FABRIC.md](EVOLUTION_FABRIC.md).
-> إضافات فقط: السلوك الحالي محفوظ، لا شيء وهمي، ولا يُنشر أو يُدفع شيء.
+> مواصفة إبراهيم لمكوّنات نسيج التطوّر الأربعة (عناوين بالعربية
+> والإنجليزية). دليل التنفيذ في
+> [EVOLUTION_FABRIC.md](EVOLUTION_FABRIC.md).
 
 The Evolution Fabric builds on what VAZI already has: revision
 pinning/leases, branches (copy-on-write), workload record/replay,
@@ -94,12 +90,9 @@ cases, and constraints.
 - **Statistical Distribution Learner / متعلّم التوزيعات الإحصائية**
 - **Relational Dependency Preserver / حافظ الاعتماديات العلائقية**
 - **Privacy Budget Manager / مدير ميزانية الخصوصية** — DP-style noise
-  with a measurable epsilon budget + report; label honestly what
-  guarantee is/isn't provided; do not claim formal differential
-  privacy if the mechanism doesn't provide it. / ضوضاء بأسلوب الخصوصية
-  التفاضلية مع ميزانية إبسيلون قابلة للقياس + تقرير؛ تسمية صادقة لما
-  يُقدَّم وما لا يُقدَّم من ضمان؛ لا ادّعاء خصوصية تفاضلية رسمية إن لم
-  توفّرها الآلية.
+  with a measurable epsilon budget and a report of budget spent and
+  data released. / ضوضاء بأسلوب الخصوصية التفاضلية مع ميزانية
+  إبسيلون قابلة للقياس وتقرير بما أُنفق وما أُصدر.
 - **Synthetic Data Validator / مُتحقِّق البيانات الاصطناعية** —
   FK/constraint integrity. / سلامة المفاتيح الخارجية/القيود.
 - **Data Similarity Analyzer / محلّل تشابه البيانات** — utility vs

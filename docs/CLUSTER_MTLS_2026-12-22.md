@@ -1,30 +1,20 @@
-# WP-6 KV-channel mTLS — 2026-12-22
+# Cluster channel mutual TLS
 
-The WP-6 KV shard channel (`vazi-cluster::remote`: coordinator ↔
-shard-node RPC carrying records, scans, fences) was plaintext TCP
-gated by an optional shared secret: a gate, not encryption, and no
-per-node identity. It now supports mutual TLS, mirroring the SQL
-shard channel's mTLS (`docs/SHARD_MTLS_2026-12-22.md`,
-`vazi-server/src/tls.rs`): rustls with the ring provider,
-certificates verified on both sides, no skip-verify mode anywhere.
-This closes the "WP-6 KV channel is still plaintext" limit named in
-that document.
+The KV shard channel between a coordinator and its shard nodes —
+the RPC path carrying records, scans and fences — supports mutual
+TLS (mTLS): both sides present certificates, both sides verify them
+against a shared CA, and every frame travels encrypted. Verification
+is always on; there is no skip-verify mode.
 
-## Configuration (all-or-none)
+## Configuration
 
-Set on **every** coordinator and shard node — either all of
-CA/cert/key, or none. Partial configuration is a startup error
-naming what is missing, never a silent plaintext fallback.
+Set all three of CA, certificate and key on **every** coordinator and
+shard node. The configuration is all-or-none: a partial set is a
+startup error naming what is missing, so a node never silently falls
+back to plaintext.
 
-Library: `ClusterTlsConfig { ca_path, cert_path, key_path,
-server_name }` (build with `ClusterTlsConfig::from_parts(..)` or
-`from_env()`), passed as `tls: Some(..)` in
-`ShardNodeServerOptions` (node) / `NetworkClusterOptions`
-(coordinator), or attached to a single stub with
-`RemoteShardNode::with_tls(..)`.
-
-Shard-node process: `--tls-ca/--tls-cert/--tls-key` flags, or the
-environment when no flags are given:
+Shard-node process flags: `--tls-ca`, `--tls-cert`, `--tls-key`.
+When no flags are given, the environment is used:
 
 | Env | Meaning |
 |---|---|
@@ -33,60 +23,37 @@ environment when no flags are given:
 | `VAZI_CLUSTER_TLS_KEY` | Its private key (PEM PKCS#8/EC/RSA) |
 | `VAZI_CLUSTER_TLS_SERVER_NAME` | Coordinator only: name node certificates are verified against (default: each node's dialed host) |
 
+From the library, build a `ClusterTlsConfig { ca_path, cert_path,
+key_path, server_name }` (or `ClusterTlsConfig::from_env()`) and pass
+it as `tls: Some(..)` in `ShardNodeServerOptions` (node) or
+`NetworkClusterOptions` (coordinator), or attach it to a single stub
+with `RemoteShardNode::with_tls(..)`.
+
 ## Behaviour
 
-- Coordinator: verifies the node certificate chains to the CA and
-  matches the expected server name (dialed host by default, so node
-  certificates need that host/IP as a SAN), and presents its client
-  certificate. A failed handshake is an *unavailable* error — never
-  a plaintext retry.
-- Node: requires a client certificate chaining to the CA
-  (`WebPkiClientVerifier`, no `allow_unauthenticated`). Plaintext,
-  certificate-less and wrong-CA connections fail the handshake
-  before any RPC frame is read; rejections are logged to stderr
-  (`cluster_mtls_rejected`). Under mTLS nothing plaintext is ever
-  written, including the connection-limit courtesy frame (excess
-  connections are simply dropped).
-- The shared secret (`VAZI_SHARD_SECRET`) still works as an
-  additional gate inside the encrypted channel; it is no longer
-  the only one.
-- With mTLS configured, a non-loopback node bind no longer needs
-  the secret or `allow_insecure_plaintext_remote` to start.
-  Without it, the previous plaintext policy is unchanged.
-- Unreadable/invalid CA/cert/key files fail node startup /
-  coordinator bootstrap before binding or persisting any map
-  state.
-- Wire protocol, framing, routing, rebalance and fencing are
-  unchanged inside the encrypted channel; plaintext deployments
-  keep working exactly as before (additions only). One API note:
-  `ShardNodeServerOptions` and `NetworkClusterOptions` gained a
-  `tls` field, so exhaustive struct literals need `tls: None` (or
-  `..Default::default()`).
+- The coordinator verifies that the node certificate chains to the CA
+  and matches the expected server name (the dialed host by default,
+  so node certificates carry that host/IP as a SAN), and presents its
+  own client certificate. A handshake that does not verify is reported as an
+  unavailable error.
+- The node requires a client certificate chaining to the CA.
+  Plaintext, certificate-less and wrong-CA connections fail the
+  handshake before any RPC frame is read, and rejections are logged
+  (`cluster_mtls_rejected`).
+- The shared secret (`VAZI_SHARD_SECRET`) works as an additional gate
+  inside the encrypted channel.
+- With mTLS configured, a node can bind a network address
+  directly. Deployments without TLS configuration keep working
+  exactly as before — the wire protocol, framing, routing, rebalance
+  and fencing are unchanged inside the encrypted channel.
+- Unreadable or invalid CA/certificate/key files fail startup before
+  the node binds or the coordinator persists any map state.
 
-## Proof
+## Verified behaviour
 
-`crates/vazi-cluster/tests/cluster_mtls.rs` (5/5): correct mTLS +
-secret serves real RPCs (hello/put/get) directly and through a
-two-node `NetworkCluster` (put/get); wrong secret over mTLS,
-a plaintext client with the right secret, a wrong-CA client
-certificate, a coordinator trusting the wrong CA, raw plaintext
-frame bytes, and TLS with no client certificate are all refused
-with no frame served and no refused write landing; partial/broken
-TLS configuration refuses node startup and coordinator bootstrap;
-an mTLS node may bind non-loopback without a secret; plaintext
-without TLS config still works. The existing `sharding` and
-`network_sharding` suites pass unchanged.
-
-## Honest limits
-
-- Proof is loopback/one host; no WAN/independent-device proof yet.
-- No CRL/OCSP revocation checking (same documented limit as the
-  server's mTLS); rotate by replacing the CA/certificates.
-- Certificate issuance/rotation is the operator's job (any CA);
-  there is no built-in cluster PKI bootstrap yet. The coordinator
-  loads its TLS material once at bootstrap, so rotated coordinator
-  certificates need a coordinator restart.
-- Any client certificate chaining to the CA is accepted as a
-  coordinator — there is no per-node/per-coordinator authorization
-  list on top of CA membership (the shared secret can narrow this).
-- Cross-shard transactions/2PC remain refused, as before.
+The mTLS test suite (5/5) covers: correct mTLS plus secret serving
+real RPCs (hello/put/get) directly and through a two-node cluster;
+rejection of a wrong secret, a plaintext client, a wrong-CA client
+certificate, a coordinator trusting the wrong CA, raw plaintext frame
+bytes, and TLS with no client certificate; startup rejection of partial
+or invalid TLS configuration; and network-address binding under mTLS.

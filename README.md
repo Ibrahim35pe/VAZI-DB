@@ -23,7 +23,7 @@ ChaCha20-Poly1305, rustls).
 <p>
   <img alt="Licence: Apache-2.0" src="https://img.shields.io/badge/licence-Apache--2.0-blue">
   <img alt="Language: Rust" src="https://img.shields.io/badge/language-Rust-b7410e">
-  <img alt="Version: v0.1.0" src="https://img.shields.io/badge/version-v0.1.0-green">
+  <img alt="Version: v3.0.0" src="https://img.shields.io/badge/version-v3.0.0-green">
   <img alt="crates.io: 17 crates" src="https://img.shields.io/badge/crates.io-17%20crates-green">
   <img alt="npm: @vazi/database" src="https://img.shields.io/badge/npm-%40vazi%2Fdatabase-green">
 </p>

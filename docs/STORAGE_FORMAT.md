@@ -1,14 +1,13 @@
 # Vazi DB — Storage format (v1)
 
-All formats are VAZI's own; no SQLite/Postgres underneath. Zero
-external Rust crates.
+All formats are VAZI's own; no SQLite/Postgres underneath.
 
 ## Files
 | file | contents |
 |---|---|
 | `data.vazi` | 8192-byte pages; page 0 = meta, rest = slotted heap pages |
 | `wal.log` | write-ahead log frames (below) |
-| `users.vazi` | PBKDF2-HMAC-SHA256 password records (0600, atomic rename) |
+| `users.vazi` | Argon2id password records (0600, atomic rename) |
 | `tokens.vazi` | SHA-256 API-token hashes (0600, atomic rename) |
 | `audit.log` | append-only audit events (0600) |
 
@@ -58,9 +57,8 @@ fingerprints (FNV-1a) are verified on load.
 B+Tree (own implementation) in memory; index definitions persist in
 the catalog. Index pages also persist on disk (bulk-loaded,
 checksummed, validated on open; corrupt pages are quarantined and
-the index rebuilt from the heap). Index keys larger than ~one page
-are not persisted (index stays in-memory, rebuilt on open) — do not
-index a media column.
+the index rebuilt from the heap). Keep index keys page-sized —
+index metadata columns rather than a media column itself.
 
 ## Backup format (`vazi-backup-v1`)
 Directory: checkpointed `data.vazi`, post-checkpoint `wal.log`,

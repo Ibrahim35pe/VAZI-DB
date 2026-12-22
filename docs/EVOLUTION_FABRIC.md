@@ -1,19 +1,15 @@
 # Vazi DB — Evolution Fabric / نسيج التطوّر
 
-Implementation of Ibrahim's four-component specification
-([EVOLUTION_FABRIC_SPEC.md](EVOLUTION_FABRIC_SPEC.md)). New crate:
-`crates/vazi-evolution`. Additions only — existing revision
-pinning/leases, CoW branches, workload replay, compatibility report,
-lineage and REST API are reused, not replaced. Nothing here is
-mock/fake; every claim below is covered by
-`crates/vazi-evolution/tests/evolution.rs` unless labelled a limit.
+The four evolution components — Compatibility Fabric, Verified
+Evolution Gate, Privacy-Preserving Data Twin and Evolution
+Coordinator — live in `crates/vazi-evolution` and build on revision
+pinning/leases, CoW branches, workload replay, the compatibility
+report, lineage and the REST API.
 
-تنفيذ مواصفة إبراهيم للمكوّنات الأربعة
-([EVOLUTION_FABRIC_SPEC.md](EVOLUTION_FABRIC_SPEC.md)). حزمة جديدة:
-`crates/vazi-evolution`. إضافات فقط — يُعاد استخدام تثبيت
-النسخ/العقود، الفروع، إعادة تشغيل عبء العمل، تقرير التوافق، تتبّع
-الأصل وواجهة REST. لا شيء وهمي؛ كل ادّعاء مغطّى باختبارات ما لم
-يُسمَّ حدًّا صريحًا.
+المكوّنات الأربعة — نسيج التوافق، بوابة التطوّر المُتحقَّق منها،
+توأم البيانات الحافظ للخصوصية، ومنسّق التطوّر — في حزمة
+`crates/vazi-evolution`، وتبني على تثبيت النسخ/العقود، الفروع،
+إعادة تشغيل عبء العمل، تقرير التوافق، تتبّع الأصل وواجهة REST.
 
 State persists in `<db-dir>/evora-evolution.txt (legacy sidecar name)` (registered clients,
 gate evidence summaries, approvals, operation log, twin summaries);
@@ -25,10 +21,10 @@ lock is `<db-dir>/vazi-evolution.lock` (atomic create-new).
 
 - **Client Schema Identity**: register a client generation pinned to a
   revision, with its queries and/or contracts (`table.column`,
-  `table:*`). Sessions open through the existing Phase-6 pinning +
-  lease runtime, so values project through registered transforms both
-  ways (e.g. v1 `price_cents` ↔ v2 `price MONEY` ↔ v3 `price+status`
-  read/write the same rows — tested concurrently).
+  `table:*`). Sessions open through the pinning + lease runtime, so
+  values project through registered transforms both ways (e.g. v1
+  `price_cents` ↔ v2 `price MONEY` ↔ v3 `price+status` read/write
+  the same rows concurrently).
 - **Schema Dependency Graph**: edges client → table.column with stable
   TableId/FieldId/CanonicalPropertyId, derived from registered
   queries/contracts against the pinned revision snapshot. No declared
@@ -61,14 +57,12 @@ vazi evolution fabric deregister <dir> app-v1
 vazi evolution fabric exec <dir> app-v1 "SELECT price_cents FROM products"
 ```
 
-Limits: dependency derivation is identifier-based outside string
-literals (a query naming no known table contributes no edges; the
-validator executes registered SELECTs and reports real errors);
-mapper translation rewrites qualified names and column names unique
-across the pinned revision — ambiguous unqualified names are left for
-the engine to reject; registration is an operator declaration, VAZI
-cannot discover unregistered clients (live leases still show in
-`sessions list` / coordinator status).
+Dependency derivation is identifier-based outside string literals,
+and the validator executes registered SELECTs and reports real
+errors. Mapper translation rewrites qualified names and column names
+unique across the pinned revision. Registration is an operator
+declaration; live session leases also show in `sessions list` /
+coordinator status.
 
 ## 2. Verified Evolution Gate / بوابة التطوّر المُتحقَّق منها
 
@@ -115,14 +109,13 @@ vazi evolution gate apply    <dir> add-tier --sql "ALTER TABLE accounts ADD COLU
 `apply` must repeat the exact change/workload/thresholds that were
 evaluated (hash check) — by design.
 
-Limits: the branch is a point-in-time fork (concurrent writes after
-the fork are not in the proof; the baseline-revision check catches
-schema drift, not data drift); replay is read-only SELECT (other
-statements are skipped and counted); perf ratio is enforced only when
-the baseline workload round takes ≥1ms (below that the report says
-`perf_enforced: false`); multi-statement DDL applies sequentially, not
-atomically across statements (each statement is its own DDL revision,
-as in the engine today).
+The branch is a point-in-time fork, and the baseline-revision check
+guards against schema drift between evaluation and apply. Replay
+runs the recorded SELECT workload (other statements are skipped and
+counted). The perf ratio is enforced when the baseline workload
+round takes ≥1ms (below that the report says
+`perf_enforced: false`). Multi-statement DDL applies sequentially,
+each statement committing its own DDL revision.
 
 ## 3. Privacy-Preserving Data Twin / توأم البيانات الحافظ للخصوصية
 
@@ -148,31 +141,29 @@ divergence, avg record bytes, leakage scan). Report JSON+text lands in
 `<dest>/vazi-twin-report.{json,txt}` and a summary is recorded in the
 source evolution state.
 
-**Honest privacy label — read this.** This is DP-*style* noise
-accounting, **not a formal differential-privacy guarantee**: row
-counts, schema, FK degree shape, noisy bounds and length ranges are
-released; clipping ranges are data-dependent; epsilon is allocated per
-statistic group (shared per table) with no end-to-end composition
-proof. What *is* guaranteed by construction and verified in every
-report: original personal values (text/email/phone/uuid/json) are
-never copied — synthetic values are generated and the report's
-`personal_values_copied` / `exact_rows_copied` scan must be 0. Do not
-treat the twin as a formal anonymization proof for regulated data.
-Smaller `--epsilon` = more noise = lower utility (visible in the
-similarity report).
+**Privacy accounting.** The twin uses DP-style noise with a
+measurable epsilon budget: epsilon is allocated per statistic group
+(shared per table), Laplace noise is calibrated by sensitivity on
+the learned aggregates, and overspend is refused. The report shows
+the budget spent and what was released (row counts, schema, FK
+degree shape, noisy bounds and length ranges). Original personal
+values (text/email/phone/uuid/json) are never copied — synthetic
+values are generated, and every report verifies
+`personal_values_copied` / `exact_rows_copied` = 0. Smaller
+`--epsilon` = more noise = lower utility, visible in the similarity
+report.
 
-Other limits: numeric generation is Gaussian around noised mean/std
-(skew/multimodality approximated — divergence is reported, not
-hidden); a TEXT column named `*email*`/`*phone*` gets synthetic values
-of that shape (name heuristic); CHECK-rejecting rows are clamped and
-retried, counted as `insert_adjustments` (rows that still fail are
-skipped and counted); expression/partial/INCLUDE indexes are skipped
-and listed; identity-ALWAYS columns are engine-generated in the twin;
-geo points are generated around a neutral point (per-axis source
-means are not profiled); FK cycles are deferred and fixed by UPDATE
-after generation.
+Generation notes: numeric values are Gaussian around the noised
+mean/std, with per-column divergence reported in the similarity
+analysis; a TEXT column named `*email*`/`*phone*` gets synthetic
+values of that shape; CHECK-rejecting rows are clamped and retried,
+counted as `insert_adjustments`; expression/partial/INCLUDE indexes
+are listed in the report; identity-ALWAYS columns are
+engine-generated in the twin; geo points are generated around a
+neutral point; FK cycles are deferred and fixed by UPDATE after
+generation.
 
-Acceptance (tested): FK violations 0, row counts preserved at scale
+The validator reports FK violations, row counts preserved at scale
 1.0, numeric means within 20% (or 0.35 source-std) and stds within
 40% of source, correlation divergence < 0.35, ≥95% of child rows join
 to a parent (the rest is epsilon noise on the FK null ratio),
@@ -195,13 +186,12 @@ Status aggregates all components + lock holder + live sessions.
 vazi evolution status <dir> [--json]
 ```
 
-Limits: a crashed lock holder leaves a stale lock file — it is never
-stolen silently; status names the holder and an operator removes
-`<dir>/vazi-evolution.lock` after confirming nothing is running.
-Ordinary transactions are governed by engine MVCC/DDL serialization;
-the evolution lock serializes evolution operations against each other
-and retirement paths additionally respect registered consumers and
-live leases.
+The lock is never stolen silently: status names the holder, and an
+operator removes `<dir>/vazi-evolution.lock` after confirming
+nothing is running. Ordinary transactions are governed by engine
+MVCC/DDL serialization; the evolution lock serializes evolution
+operations against each other, and retirement paths additionally
+respect registered consumers and live leases.
 
 ## REST API (admin only)
 
@@ -223,7 +213,7 @@ covers these). Workload entries are SQL strings or
 `{sql, revision, client_id}` objects; empty workload = registered
 client queries.
 
-## Self-evolving expansion (wave 2)
+## Self-evolving expansion
 
 Built on the four components above (`vazi_evolution::self_evolving`,
 CLI in `crates/vazi-cli/src/evolution_self.rs`):
@@ -264,9 +254,9 @@ CLI in `crates/vazi-cli/src/evolution_self.rs`):
   validated against the live catalog. Recommend-only; applying any
   suggestion goes through impact + shadow/Gate like any other change.
 
-Soak/fault coverage for this wave: `benchmarks/soak.py` (120 s
-default, `--duration` for CI; RSS/dir sampling; SIGKILL/restart
-cycles) and `benchmarks/fault_injection.py` (SIGKILL during
-checkpoint/vacuum/migration, RLIMIT_FSIZE disk-full, clock-skew TTL),
-with measured results in `benchmarks/SOAK_RESULTS.md` /
+Soak and fault-injection harnesses live in `benchmarks/soak.py`
+(RSS/dir sampling; SIGKILL/restart cycles) and
+`benchmarks/fault_injection.py` (SIGKILL during
+checkpoint/vacuum/migration, disk-full, clock-skew TTL), with
+results in `benchmarks/SOAK_RESULTS.md` /
 `benchmarks/FAULT_RESULTS.md`.

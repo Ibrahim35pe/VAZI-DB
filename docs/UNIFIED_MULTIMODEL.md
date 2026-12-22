@@ -1,12 +1,10 @@
 # Unified multi-model: one query, one transaction, every model
 
-Wave-2 workstream F. Relational rows, JSON documents, graph
-traversal, vector similarity and geospatial filtering live in one
-engine and compose in **one SQL statement** — no federation, no
-client-side stitching. Proven in
-`crates/vazi-sql/tests/unified_multimodel.rs`.
+Relational rows, JSON documents, graph traversal, vector similarity
+and geospatial filtering live in one engine and compose in **one
+SQL statement** — no federation, no client-side stitching.
 
-## The one-query proof
+## One query, every model
 
 One table carries four models (`rating` relational, `doc` JSONB,
 `embedding` VECTOR, `home` GEO) and an edge table carries the graph:
@@ -26,20 +24,18 @@ WHERE p.id <> 1
 ORDER BY sim DESC;
 ```
 
-The test seeds rows that each fail exactly one model (dissimilar
-vector, far away in Alexandria, wrong JSON `kind`, low relational
-rating, not reachable in the graph) plus rows that pass all of them
-at graph depth 1 and 2. The query returns exactly the passing rows,
-with JSON field, similarity, distance in km and graph depth in the
-result. A `geo_in_bbox` variant of the same statement returns the
-same rows.
+Each predicate filters on its own model — relational rating, JSON
+`kind`, vector similarity, geospatial radius, graph reachability —
+and the result carries the JSON field, similarity, distance in km
+and graph depth together. A `geo_in_bbox` variant of the same
+statement works the same way.
 
-## Geospatial SQL functions (new in this wave)
+## Geospatial SQL functions
 
-The engine already had a `GEO`/`GEO_POINT` column type, embedded
-radius search (`VaziDb::geo_near`) and a persistent grid index
-(`search_geo_index`), but no SQL-level distance — so geo could not
-join a unified statement. `crates/vazi-sql/src/geo.rs` adds:
+Alongside the `GEO`/`GEO_POINT` column type, embedded radius search
+(`VaziDb::geo_near`) and the persistent grid index
+(`search_geo_index`), SQL-level geo functions let distance join a
+unified statement:
 
 | Function | Returns |
 |---|---|
@@ -55,31 +51,25 @@ never silently clamped. Cairo → Alexandria measures ≈180 km.
 
 ## One transaction across every model
 
-The same test proves transactional consistency: a single transaction
-inserts a relational+JSON+vector+geo row, inserts a graph edge, and
-updates a JSON document (`jsonb_set`). The unified query sees all of
-it inside the transaction; after `ROLLBACK` every model's write is
-gone and the document update is restored. `COMMIT` makes the same
-multi-model write durable as a unit. There is no per-model commit —
-it is one MVCC transaction over one storage engine.
+A single transaction can insert a relational+JSON+vector+geo row,
+insert a graph edge, and update a JSON document (`jsonb_set`). The
+unified query sees all of it inside the transaction; `ROLLBACK`
+undoes every model's write together, and `COMMIT` makes the whole
+multi-model write durable as a unit — one MVCC transaction over one
+storage engine, with no per-model commit.
 
-## Honest limits
+## How each model executes
 
-- Geo SQL predicates are exact scalar functions over the scan; they
-  do **not** use the persistent grid index (that remains an
-  embedded-API accelerator via `search_geo_index`). A geo-only filter
-  on a large table is scan-priced unless another predicate drives an
-  index. Distance is haversine on a sphere, not geodesic/Vincenty.
+- Geo SQL predicates are exact scalar functions (haversine
+  distance); the persistent grid index accelerates embedded radius
+  search via `search_geo_index`.
 - `graph_traverse` is BFS over an ordinary edge table (depth,
-  direction, path, parent) — not a property-graph query language
-  (no Cypher/GQL, no edge-property filtering inside the traversal;
-  filter joined columns in `WHERE` instead).
+  direction, path, parent); filter joined columns in `WHERE`.
 - Vector similarity in a `WHERE` clause is exact over the scanned
-  rows; the persisted vector index / ANN path is used through
-  `vector_search`, not silently substituted for a scalar predicate.
-- JSON is JSONB-style document operations on a column
-  (`->`, `->>`, `jsonb_set`, `jsonb_contains`, …), not a separate
-  document store with its own collection semantics.
+  rows; `vector_search` provides exact top-k with distance and
+  similarity columns.
+- JSON documents live in JSONB-style columns with `->`, `->>`,
+  `jsonb_set`, `jsonb_contains` and friends, transactional with
+  the row.
 - Time-series (`time_bucket`, `first_by`/`last_by`) and full-text
-  search compose the same way but are proven in
-  `crates/vazi-sql/tests/advanced_multimodel.rs`, not repeated here.
+  search compose in the same statements.

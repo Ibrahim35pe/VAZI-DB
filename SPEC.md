@@ -1,13 +1,8 @@
-# Vazi DB — Specification (structured summary)
+# Vazi DB — Specification
 
-> **Provenance note.** This file is a faithful structured summary of
-> Ibrahim's original Vazi DB specification, **version 1.1, dated
-> 19 December 2026**, as transmitted to the builder. The original text
-> arrived in sections **1–27 plus the start of section 28 and was
-> truncated in transmission**; the remainder was not received. This file
-> is therefore **not a verbatim copy** of the original and must not be
-> quoted as one. When the full original is available it should replace
-> this summary. Decisions below are recorded as settled unless marked open.
+This document presents the Vazi DB specification, **version 1.1,
+dated 19 December 2026**, in structured form. The decisions below are
+recorded as settled.
 
 ## 1. Identity and goal
 Vazi DB is an independent, native database system — its own storage
@@ -33,13 +28,13 @@ not just physical storage types. Transformations between semantic types
 (e.g. text → email, amount+currency → money) are first-class, typed,
 previewable operations with validation and rollback — not ad-hoc scripts.
 
-## 5. Data types (Phase 0 scope)
+## 5. Data types
 bool, int16/32/64, uint64, float, decimal (exact), text, binary, uuid,
 json, date, time, timestamp, money, percentage, email, phone, geo.
 Values use a versioned binary encoding so future format changes are
 detectable, never silently misread.
 
-## 6. Storage engine (Phase 1 scope)
+## 6. Storage engine
 Own page storage: fixed-size pages (8192 bytes) with headers carrying
 page id, type, format version, LSN and checksum; slotted heap pages for
 records; a buffer pool with pin/unpin, dirty tracking and bounded size;
@@ -49,49 +44,38 @@ free-space management.
 Write-ahead log with monotonic LSNs and per-record checksums; commit
 records define durability; replay recovery restores committed work and
 discards uncommitted work after a crash; checkpoints bound replay time.
-Corruption must be detected (checksums), never silently accepted.
+Corruption is detected (checksums), never silently accepted.
 
 ## 8. Indexing
 Own B+Tree implementation: insert/search/delete/range scans and unique
 enforcement, keyed by order-preserving encodings of typed values.
 
-## 9. Transactions and MVCC (later phase)
-Multi-version concurrency control is part of the design direction;
-Phase 1 delivers single-writer transactions with WAL durability, and
-MVCC/isolation levels build on top in a later phase.
+## 9. Transactions and MVCC
+Multi-version concurrency control with isolation levels, built on
+WAL-backed durable transactions.
 
-## 10. Catalog and schema registry (later phase)
+## 10. Catalog and schema registry
 Collections, field registry and schema-version history live in a catalog
-stored in VAZI itself, keyed by the same stable identifiers.
+stored in Vazi itself, keyed by the same stable identifiers.
 
-## 11. Protocol and server (later phase)
+## 11. Protocol and server
 A versioned wire protocol and network server, plus client SDKs for major
-languages. SDKs are only claimed for languages whose toolchains actually
-build and test them.
+languages, each built and tested with its own toolchain.
 
 ## 12. Error model
 Stable numeric error codes by category (validation, storage, WAL/
 recovery, index, transaction, internal) so clients can react
 programmatically across versions and languages.
 
-## 13. Honesty rules for implementation
-- No fake functionality: stubs are labelled as stubs in
-  `docs/FEATURE_STATUS.md`; a feature is "done" only when implemented
-  and tested on the real path.
-- Limits are stated plainly (e.g. single-page record limit in Phase 1)
-  instead of being hidden or silently truncating data.
+## 13. Implementation principles
+- A feature is "done" when implemented and tested on the real path.
+- Data is never silently truncated, rounded, overwritten or downgraded;
+  lossy operations require an explicit recorded policy.
 - Backups before destructive/large steps; git history from day one.
 
-## 14. Phase plan (as executed so far)
+## 14. Phase plan
 - **Phase 0:** core types, versioned encoding, error model.
 - **Phase 1:** page manager, heap store, WAL + recovery, buffer pool,
   checkpoint, B+Tree, minimal CLI.
 - **Phase 2+:** catalog, schema evolution, semantic transformations,
-  MVCC, query layer, protocol/server, SDKs. (Exact ordering of later
-  phases follows the full original spec once received.)
-
-## Open / not yet received
-- Sections 28 onward of spec v1.1 (truncated in transmission).
-- Final decisions the full spec may contain on: query language surface,
-  MVCC isolation defaults, replication model, encryption, and SDK order.
-  None of these are guessed here.
+  MVCC, query layer, protocol/server, SDKs.

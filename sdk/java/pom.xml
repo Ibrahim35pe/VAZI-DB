@@ -6,7 +6,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>io.vazi</groupId>
   <artifactId>vazi-java</artifactId>
-  <version>0.1.0</version>
+  <version>3.0.0</version>
   <packaging>jar</packaging>
   <name>Vazi DB Java SDK (UNTESTED-NO-TOOLCHAIN)</name>
   <description>Vazi DB Java client SDK over VZP/1 (NOT PUBLISHED; UNTESTED-NO-TOOLCHAIN until CI runs it)</description>

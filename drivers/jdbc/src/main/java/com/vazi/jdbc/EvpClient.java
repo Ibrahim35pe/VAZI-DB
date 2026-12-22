@@ -84,7 +84,7 @@ final class EvpClient implements AutoCloseable {
 
             Writer hello = new Writer();
             hello.u16(1).u16(1).string(database == null ? "" : database)
-                 .optU64(revision).string("vazi-jdbc").string("0.1.0").bool(false);
+                 .optU64(revision).string("vazi-jdbc").string("3.0.0").bool(false);
             writeFrame(MSG_HELLO, hello.toBytes());
             Frame helloOk = expect(MSG_HELLO_OK);
             Reader r = new Reader(helloOk.payload);

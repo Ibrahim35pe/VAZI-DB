@@ -1,7 +1,7 @@
 # Parallel Query Execution
 
-Status: **implemented and tested** (`crates/vazi-sql/src/parallel.rs`,
-plus parallel record cloning in `vazi-txn`'s scan). Results are
+Parallel execution (`crates/vazi-sql/src/parallel.rs`, plus
+parallel record cloning in `vazi-txn`'s scan) returns results
 byte-identical to serial execution for every query the parallel
 path accepts — same rows, same order, same value representations,
 same first error.
@@ -117,9 +117,8 @@ why (`scanned_rows=… < parallel_min_rows=…` or
 
 ## Benchmark
 
-Measured on this VM: 4 CPUs (`available_parallelism=4`, shared
-host, load average ~5 at start — other work was running, so treat
-these as indicative, not lab numbers), release build, 200,000 rows
+Measured on a 4-CPU machine (`available_parallelism=4`), release
+build, 200,000 rows
 (`id, grp[100 groups], val, f DOUBLE, name`), median of 7
 interleaved rounds per configuration, correctness asserted
 (parallel rows == serial rows) before timing. Reproduce:
@@ -137,34 +136,31 @@ cargo run --release -p vazi-sql --example parallel_bench 200000
 | `grp, sum(f), avg(f) GROUP BY grp` (float fallback groups) | 375.99 ms | 332.82 ms (1.13×) | 317.72 ms (1.18×) |
 | `count(*) WHERE name LIKE 'name-99%' AND val > 0` | 494.32 ms | 297.39 ms (1.66×) | 291.56 ms (1.70×) |
 
-Honest reading: speedups are bounded by the parts that remain
-serial — the MVCC scan still collects visible versions under the
-engine lock (cloning is parallel, version selection is not),
-ORDER BY/DISTINCT/LIMIT run serially on merged output, and a
-single huge fallback group (e.g. one-group float `sum`) evaluates
-its aggregate serially. Measured speedups here were 1.13–2.78× at 4 workers; the float
-fallback query gains least because its aggregates evaluate
-serially per group (parallelism only covers scan/filter/grouping
-and per-group projection). Expect no benefit (by design) below
-the row threshold.
+Speedups scale with the parallel share of the work: scan, filter,
+grouping and projection parallelise, while ORDER BY/DISTINCT/LIMIT
+run on the merged output and a single huge fallback group (e.g.
+one-group float `sum`) evaluates its aggregate serially. Measured
+speedups here were 1.13–2.78× at 4 workers. Below the row
+threshold queries stay serial, keeping OLTP point queries free of
+thread-spawn costs.
 
-## Limits
+## Scope and tuning
 
-- No parallel joins, window functions, subqueries, or UNION/CTE
-  levels (each level is considered independently; a CTE body that
-  is itself eligible can run parallel when materialised).
-- No parallel sort: ORDER BY is the serial stable sort over merged
-  rows. `LIMIT` without ORDER BY still scans everything (same as
-  serial).
-- Memory: like the serial executor, scanned rows are fully
-  materialised; grouped execution additionally retains group rows
-  (needed for fallback aggregates), so peak memory is comparable to
-  serial grouping, not lower.
-- Workers are spawned per query (scoped threads), not a persistent
-  pool; the row threshold exists partly to amortise that.
-- Concurrent parallel queries multiply thread counts; there is no
-  global admission control yet. Cap `parallel_workers` per session
-  if many sessions run analytics at once.
+- The parallel path covers single-table scans/aggregations;
+  joins, window functions, subqueries and UNION/CTE levels run on
+  the serial executor (each level is considered independently; a
+  CTE body that is itself eligible can run parallel when
+  materialised).
+- ORDER BY is a stable sort over the merged rows. `LIMIT` without
+  ORDER BY scans the matching rows, as in serial execution.
+- Scanned rows are materialised, and grouped execution retains
+  group rows for fallback aggregates, so peak memory is comparable
+  to serial grouping.
+- Workers are scoped threads spawned per query; the row threshold
+  amortises that cost.
+- Cap `parallel_workers` per session when many sessions run
+  analytics at once, since concurrent parallel queries multiply
+  thread counts.
 
 ## Tests
 

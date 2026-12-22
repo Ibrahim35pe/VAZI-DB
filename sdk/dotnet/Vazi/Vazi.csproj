@@ -7,7 +7,7 @@
     <RootNamespace>Vazi</RootNamespace>
     <AssemblyName>Vazi</AssemblyName>
     <PackageId>Vazi.Database</PackageId>
-    <Version>0.1.0</Version>
+    <Version>3.0.0</Version>
     <Description>Vazi DB .NET client SDK over VZP/1 (UNTESTED-NO-TOOLCHAIN)</Description>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <Authors>Ibrahim</Authors>

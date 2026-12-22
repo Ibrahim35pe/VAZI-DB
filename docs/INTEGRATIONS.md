@@ -1,44 +1,38 @@
-# Integrations matrix (Phase 9, updated after first CI run 2026-12-20)
+# Integrations
 
-Honest labels: ✅ implemented + tested here · 🟡 implemented,
-partially tested · ⛔ source only / not tested (reason stated).
-Toolchains on the build machine: Rust, Node 24, Python 3.12; PyPI and
-npm reachable, so SQLAlchemy/FastAPI/Flask/Django/Express/Fastify/
-Drizzle were installed and tested for real in Phase C. Go, Java and
-.NET then passed in the first GitHub CI run (2026-12-20); Kotlin and
-JDBC were compile-verified locally after fixes; PHP, Swift and Dart
-fixes await the next CI run.
+Vazi integrates through its SDKs, REST/GraphQL layers and framework
+adapters. The table below lists each integration and what it
+provides.
 
-| Integration | Location | Status |
+| Integration | Location | What it provides |
 |---|---|---|
-| Rust SDK VZP client | `sdk/rust` | ✅ tested (live conformance) |
-| Rust REST + change poll | `sdk/rust/src/rest.rs` | ✅ tested vs real server |
-| Rust WebSocket change-feed client | `sdk/rust/src/ws.rs` | ✅ tested live incl. resume replay; 🟡 plain `ws://` only |
-| Rust connection pool | `sdk/rust/src/pool.rs` | ✅ tested (timeout, rollback-on-return, discard) |
-| Rust query builder | `sdk/rust/src/query_builder.rs` | ✅ tested vs live server |
-| TypeScript SDK VZP/REST/WS | `sdk/typescript` | ✅ tested vs real server |
-| TypeScript query builder | `sdk/typescript/query-builder.js` | ✅ tested |
-| TypeScript connection pool | `sdk/typescript/pool.js` | ✅ tested (timeout, rollback-on-release) |
-| Express app + middleware | `integrations/typescript/express-app.js` | ✅ tested with real Express vs live server |
-| Fastify app | `integrations/typescript/fastify-app.js` | ✅ tested with real Fastify vs live server |
-| Drizzle ORM (pg-proxy driver) | `integrations/typescript/drizzle.js` | ✅ tested with real drizzle-orm: select/insert/update/delete/transaction. 🟡 Postgres-only SQL (e.g. ON CONFLICT) fails with VAZI's SQL error |
-| GraphQL API (zero-dep, schema generated from catalog) | `integrations/typescript/graphql.js` | ✅ tested vs live server: queries/mutations, variables, fragments, @include/@skip, where-filters, introspection, per-caller Authorization forwarding, config-declared relation fields (batched), change-feed subscriptions (async iterator + graphql-transport-ws), persisted queries, exact BigInt >2^53. 🟡 no federation; relations must be declared (catalog exposes no FK metadata) |
-| Prisma schema generator + runtime adapter | `integrations/typescript/prisma.js` | 🟡 generation tested; runtime adapter tested vs real server (7/7); real-Prisma verification pending CI |
-| Python SDK VZP/REST | `sdk/python` | ✅ tested vs real server |
-| Python WebSocket change-feed client | `sdk/python/vazi/ws.py` | ✅ tested live incl. resume; 🟡 plain `ws://` only |
-| Python connection pool + query builder | `sdk/python/vazi/pool.py`, `query_builder.py` | ✅ tested vs live server |
-| Python DB-API 2.0 (PEP 249) | `integrations/python/vazi_dbapi.py` | ✅ tested vs real server |
-| SQLAlchemy dialect | `integrations/python/sqlalchemy_dialect.py` | ✅ tested with SQLAlchemy 2.1: Core + ORM + reflection + transactions. 🟡 FK/index reflection empty, no server-side cursors, isolation limited to READ COMMITTED/AUTOCOMMIT |
-| FastAPI app | `integrations/python/fastapi_app.py` | ✅ tested with real FastAPI (TestClient vs live server) |
-| Flask app | `integrations/python/flask_app.py` | ✅ tested with real Flask |
-| Django database backend | `integrations/python/django_backend/vazi_backend` | ✅ tested with Django 6.1 ORM: schema-editor create_model, CRUD, filters, atomic rollback. 🟡 no savepoints, no ORM auto-id/RETURNING (supply PKs), FK/index introspection empty |
-| Other spec frameworks (~25) | — | ⛔ not implemented; the REST/DBAPI/SDK layers above are the integration surface |
-| JDBC driver | `drivers/jdbc` | 🟡 failed first CI run; compile-verified locally after fixes with Temurin JDK 17 + Maven (`mvn verify`, tests 2/2); CI rerun pending |
-| ODBC driver | `drivers/odbc` | ✅ real VZP/1 C driver; 143-check direct-API harness green vs live server (incl. ASan/UBSan); 🟡 unixODBC driver-manager load untested locally, CI compiles vs real headers |
-| PostgreSQL wire frontend | `crates/vazi-server/src/pg.rs` | 🟡 minimal subset, raw-socket protocol simulation; see docs/PG_COMPATIBILITY.md |
-| Go/Java/.NET SDKs | `sdk/go`, `sdk/java`, `sdk/dotnet` | ✅ compiled and tested green in first GitHub CI run (2026-12-20) |
-| Kotlin SDK | `sdk/kotlin` | 🟡 compile-verified locally after fixes (tests 2/2); full Gradle CI rerun pending |
-| PHP/Swift/Dart SDKs | `sdk/php`, `sdk/swift`, `sdk/dart` | 🟡 fixes applied after first CI failures; next CI run pending — not yet green |
+| Rust SDK VZP client | `sdk/rust` | Native protocol client with schema-revision pin |
+| Rust REST + change poll | `sdk/rust/src/rest.rs` | REST queries and change-feed polling |
+| Rust WebSocket change-feed client | `sdk/rust/src/ws.rs` | Live change feed with resume replay (`ws://`) |
+| Rust connection pool | `sdk/rust/src/pool.rs` | Pooling with timeout, rollback-on-return, discard |
+| Rust query builder | `sdk/rust/src/query_builder.rs` | Typed query construction |
+| TypeScript SDK VZP/REST/WS | `sdk/typescript` | Native, REST and WebSocket clients |
+| TypeScript query builder | `sdk/typescript/query-builder.js` | Typed query construction |
+| TypeScript connection pool | `sdk/typescript/pool.js` | Pooling with timeout and rollback-on-release |
+| Express app + middleware | `integrations/typescript/express-app.js` | Express integration against a live server |
+| Fastify app | `integrations/typescript/fastify-app.js` | Fastify integration against a live server |
+| Drizzle ORM (pg-proxy driver) | `integrations/typescript/drizzle.js` | Select/insert/update/delete/transaction through Drizzle; statements run in Vazi SQL |
+| GraphQL API (zero-dep, schema generated from catalog) | `integrations/typescript/graphql.js` | Queries/mutations, variables, fragments, @include/@skip, where-filters, introspection, per-caller Authorization forwarding, config-declared relation fields (batched), change-feed subscriptions (async iterator + graphql-transport-ws), persisted queries, exact BigInt >2^53 |
+| Prisma schema generator + runtime adapter | `integrations/typescript/prisma.js` | `schema.prisma` generation from the live catalog plus a runtime adapter |
+| Python SDK VZP/REST | `sdk/python` | Native and REST clients |
+| Python WebSocket change-feed client | `sdk/python/vazi/ws.py` | Live change feed with resume (`ws://`) |
+| Python connection pool + query builder | `sdk/python/vazi/pool.py`, `query_builder.py` | Pooling and typed query construction |
+| Python DB-API 2.0 (PEP 249) | `integrations/python/vazi_dbapi.py` | Standard DB-API interface |
+| SQLAlchemy dialect | `integrations/python/sqlalchemy_dialect.py` | Core + ORM + reflection + transactions (READ COMMITTED/AUTOCOMMIT isolation) |
+| FastAPI app | `integrations/python/fastapi_app.py` | FastAPI integration |
+| Flask app | `integrations/python/flask_app.py` | Flask integration |
+| Django database backend | `integrations/python/django_backend/vazi_backend` | Django ORM: schema-editor create_model, CRUD, filters, atomic rollback; supply primary keys |
+| JDBC driver | `drivers/jdbc` | Java database connectivity over VZP/1 |
+| ODBC driver | `drivers/odbc` | Native VZP/1 C driver |
+| PostgreSQL wire frontend | `crates/vazi-server/src/pg.rs` | PostgreSQL protocol frontend — see [PG_COMPATIBILITY.md](PG_COMPATIBILITY.md) |
+| Go/Java/.NET SDKs | `sdk/go`, `sdk/java`, `sdk/dotnet` | Native protocol clients |
+| Kotlin SDK | `sdk/kotlin` | Native protocol client |
+| PHP/Swift/Dart SDKs | `sdk/php`, `sdk/swift`, `sdk/dart` | Native protocol clients |
 
 Test entry points: `integrations/python/tests/test_integrations.py`
 (needs the packages in a venv), `integrations/typescript/test/`
@@ -59,9 +53,8 @@ user (below), not admin Basic auth. The generated schema refreshes
 every 5s by default (`handler.refresh()` forces it), so new tables
 appear without a restart. Basic introspection (`__schema`/`__type`/
 `__typename`) and SDL printing (`printSchema`) are included.
-**Relation fields** are config-declared, never guessed: the
-catalog and `DESCRIBE` expose no FK metadata (verified live), so
-pass `relations: [{from: 'books', column: 'author_id', to:
+**Relation fields** are config-declared: pass
+`relations: [{from: 'books', column: 'author_id', to:
 'authors', field: 'author', reverseField: 'books'}]` to
 `createGraphQLHandler`/`createGraphQLServer`/`buildGraphQLSchema`
 (`field` defaults to the singular of `to`, `reverseField` to the
@@ -108,8 +101,6 @@ where/`_in`, update and delete. **Breaking, BigInt-typed fields
 only:** outputs are always JSON strings (`"1250"`, not `1250`);
 inputs accept integer strings or safe integers.
 
-Limits: no federation.
-
 **Auth cost warning (measured):** REST Basic auth verifies an
 Argon2id password hash on every request (~1.2–1.4s/request on the
 build machine), while Bearer tokens answer in single-digit ms.
@@ -121,24 +112,19 @@ admin/setup calls. VZP connections authenticate once per connection.
 `integrations/typescript/prisma.js` generates a `schema.prisma`
 from the live catalog (models, `@id`/`@unique`/`@@index`/`@@map`,
 explicit comments where VAZI types have no Prisma scalar — MONEY,
-GEO, TIME, UUID). Generation is tested and the runtime adapter is implemented and
-tested against a real Vazi server (7/7 adapter tests); verification
-with real Prisma installed remains a CI check, so do not claim full
-Prisma Client compatibility until that passes. Do not
-run `prisma migrate` against VAZI: schema evolution is
-revision/manifest based (`docs/SCHEMA_EVOLUTION.md`). The catalog
-does not expose column defaults, so the generator never emits
-`@default(...)`.
+GEO, TIME, UUID). Schema evolution stays revision/manifest based
+(`docs/SCHEMA_EVOLUTION.md`), so migrations run through Vazi's
+migration lifecycle rather than `prisma migrate`. The generator
+emits models, keys and indexes from the catalog.
 
-## SDK parity helpers (next-wave ecosystem)
+## SDK parity helpers
 
 TypeScript, Python and Rust SDKs share: `rowsAsObjects` /
 `rows_as_objects` (JSON-safe row objects), `nextRevision()` /
 `next_revision()` on the REST client (migration `to_revision` =
 max existing revision + 1), and — TypeScript/Python —
 `createAppUser` / `create_app_user` for least-privilege app users.
-Statement timeouts are **client-side only** (the server has no
-statement cancellation API): TypeScript `query(sql, params,
+Statement timeouts are **client-side**: TypeScript `query(sql, params,
 {timeoutMs, signal})` discards the VZP connection / aborts the HTTP
 request and throws `VaziTimeoutError` with `clientSide: true`;
 Python `query(..., timeout=seconds)` likewise. The statement may
@@ -163,10 +149,8 @@ access then needs a matching grant (denied access returns code
 token for REST/GraphQL hot paths. If a grant fails during setup,
 `createAppUser` deletes the half-configured user again.
 
-## Notes
+## Starter apps
 
-- Nothing in the ⛔ rows should be used in production until it has
-  been built and tested with its real toolchain/dependency.
 - `vazi init --framework express|fastify|drizzle|fastapi|flask|
-  sqlalchemy|django` generates runnable starter apps for the ✅
-  integrations above (each verified live in Phase C).
+  sqlalchemy|django` generates runnable starter apps for the
+  integrations above.

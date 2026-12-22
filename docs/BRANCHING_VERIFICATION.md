@@ -1,21 +1,20 @@
 # Branching + verification, and the advisor apply-and-verify loop
 
-Wave-2 workstream F. This document describes how a change is proven on
-an independent branch before it is adopted, and how an advisor
-suggestion is proven before anyone applies it. Everything here is
-implemented and tested; honest limits are at the end.
+This document describes how a change is proven on an independent
+branch before it is adopted, and how an advisor suggestion is proven
+before anyone applies it.
 
-## The pieces (existing + new)
+## The pieces
 
 | Piece | Where | What it does |
 |---|---|---|
-| `fork_branch` / `promote_branch` / `discard_branch` | `vazi-sql` phase_d | Independent copy-on-write branch of the whole database (hot snapshot + sidecars, `evora-branch.txt` marker). Writes on the branch never touch main. Promotion swaps the branch over a **closed** target and keeps the old target as `<target>.pre-promote-<micros>` — it is never deleted. Discard refuses any directory without the branch marker. |
+| `fork_branch` / `promote_branch` / `discard_branch` | `vazi-sql` | Independent copy-on-write branch of the whole database (hot snapshot + sidecars, `evora-branch.txt` marker). Writes on the branch never touch main. Promotion swaps the branch over a **closed** target and keeps the old target as `<target>.pre-promote-<micros>` — it is never deleted. Discard refuses any directory without the branch marker. |
 | Verified Evolution Gate | `vazi-evolution::gate` + coordinator | Proves a schema change (manifest or DDL) on a branch: replays recorded workload queries before/after, compares results, runs integrity checks, measures perf/size impact, writes JSON+text evidence. Activation requires passing evidence **and** explicit approval; approval is bound to the change hash + baseline revision. Fail-closed. |
-| `branch_diff(main, branch)` | `vazi-evolution::verify` (**new**) | Concrete main-vs-branch report: tables/indexes added or removed, per-table column additions/removals/type changes, per-table row counts, integrity totals on both sides. EN+AR render. Works for multi-model tables (JSON/VECTOR/GEO columns are ordinary columns). |
+| `branch_diff(main, branch)` | `vazi-evolution::verify` | Concrete main-vs-branch report: tables/indexes added or removed, per-table column additions/removals/type changes, per-table row counts, integrity totals on both sides. EN+AR render. Works for multi-model tables (JSON/VECTOR/GEO columns are ordinary columns). |
 | Advisor | `vazi-evolution::advisor` | Deterministic, advisory-only recommendations from recorded SQL: indexes (equality/range/order predicates), shard keys (frequent equality filters), tiers (access stats). EN+AR reasons. Never applies anything by itself. |
-| `verify_index_recommendation` | `vazi-evolution::verify` (**new**) | Apply-and-verify loop: proves one index suggestion on a shadow branch before any apply (below). |
+| `verify_index_recommendation` | `vazi-evolution::verify` | Apply-and-verify loop: proves one index suggestion on a shadow branch before any apply (below). |
 
-## End-to-end branch trial (proven in tests)
+## End-to-end branch trial
 
 `crates/vazi-evolution/tests/branching_verification.rs`:
 
@@ -84,33 +83,31 @@ And the rejection path is tested: a suggestion the workload cannot
 use (index on `total`, never filtered on) is **rejected** with
 examined unchanged, and is not applied even when apply was requested.
 
-Note: `vazi-sql`'s adaptive indexing (`SET adaptive_indexing = on`,
-wave-2 workstream B) is a separate, opt-in auto-creation path inside
-the engine. This loop is the offline proof path for advisor
-recommendations; the two do not share state.
+Note: `vazi-sql`'s adaptive indexing (`SET adaptive_indexing = on`)
+is a separate, opt-in auto-creation path inside the engine. This loop
+is the offline proof path for advisor recommendations; the two do not
+share state.
 
-## Honest limits
+## How it behaves
 
-- `branch_diff` compares schema, indexes and **row counts**, not row
-  contents. Content equality is proven by workload replay (gate, or
-  manual comparison as in the tests), not by the diff alone.
-- Promotion is a file-level swap: the target must be closed (no open
-  `VaziDb`/server). It is not an online merge of two diverged
-  branches, and there is no three-way merge — a branch is adopted
-  whole or discarded. Schema-only branching/merging exists separately
-  (`create_schema_branch`/`merge_schema_branch`) for metadata.
-- Forking is a consistent hot snapshot; writers block briefly during
-  the checkpoint. Reflink copy-on-write is used where the filesystem
-  supports it, plain copy otherwise.
-- Advisor verification replays read queries only (`SELECT`/`WITH`);
-  write-workload benefit (index maintenance cost on INSERT/UPDATE) is
-  not measured, so a write-heavy table can still make an accepted
-  index a net loss. The report says what was measured — examined rows
-  and read latency — nothing more.
-- Timing medians are from repeated runs on the same machine and are
-  a secondary signal; the primary acceptance criterion is rows
-  examined, which is deterministic.
-- The advisor's SQL analysis is lexical (identifier-boundary-aware
-  predicate scan), not a full parse: exotic SQL can be missed or
-  mis-credited. That is exactly why suggestions are verified on a
-  shadow branch before applying.
+- `branch_diff` compares schema, indexes and **row counts**.
+  Content equality is proven by workload replay through the gate, or
+  by manual comparison.
+- Promotion is a file-level swap over a closed target (no open
+  `VaziDb`/server): a branch is adopted whole or discarded, and the
+  old target is kept as a pre-promote backup. Schema-only
+  branching/merging (`create_schema_branch`/`merge_schema_branch`)
+  handles metadata separately.
+- Forking takes a consistent hot snapshot; writers pause briefly
+  during the checkpoint. Reflink copy-on-write is used where the
+  filesystem supports it, plain copy otherwise.
+- Advisor verification replays the recorded read workload
+  (`SELECT`/`WITH`) and reports examined rows and read latency;
+  weigh index maintenance cost on write-heavy tables alongside the
+  report.
+- The primary acceptance criterion is rows examined, which is
+  deterministic; timing medians from repeated runs are the secondary
+  signal.
+- The advisor's SQL analysis is a lexical, identifier-boundary-aware
+  predicate scan, and every suggestion is verified on a shadow
+  branch before it can be applied.

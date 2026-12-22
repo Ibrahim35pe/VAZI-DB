@@ -427,7 +427,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "vazi-catalog"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "vazi-core",
  "vazi-types",
@@ -435,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "vazi-cli"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "vazi-catalog",
  "vazi-core",
@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "vazi-cluster"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "rcgen",
  "rustls",
@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "vazi-consensus"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "rcgen",
  "rustls",
@@ -478,11 +478,11 @@ dependencies = [
 
 [[package]]
 name = "vazi-core"
-version = "0.1.0"
+version = "3.0.0"
 
 [[package]]
 name = "vazi-crypto"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "vazi-evolution"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "vazi-catalog",
  "vazi-core",
@@ -503,7 +503,7 @@ dependencies = [
 
 [[package]]
 name = "vazi-protocol"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "vazi-core",
  "vazi-types",
@@ -511,7 +511,7 @@ dependencies = [
 
 [[package]]
 name = "vazi-rs"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "rustls",
  "rustls-pki-types",
@@ -525,7 +525,7 @@ dependencies = [
 
 [[package]]
 name = "vazi-schema"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "vazi-catalog",
  "vazi-core",
@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "vazi-server"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "rcgen",
  "rustls",
@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "vazi-sql"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "vazi-catalog",
  "vazi-core",
@@ -565,7 +565,7 @@ dependencies = [
 
 [[package]]
 name = "vazi-storage"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "vazi-core",
  "vazi-crypto",
@@ -575,7 +575,7 @@ dependencies = [
 
 [[package]]
 name = "vazi-transform"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "vazi-core",
  "vazi-types",
@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "vazi-txn"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "vazi-core",
  "vazi-storage",
@@ -592,14 +592,14 @@ dependencies = [
 
 [[package]]
 name = "vazi-types"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "vazi-core",
 ]
 
 [[package]]
 name = "vazi-wal"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "vazi-core",
  "vazi-crypto",

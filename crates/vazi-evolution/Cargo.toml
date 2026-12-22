@@ -10,11 +10,11 @@ publish = true
 description = "Vazi DB Evolution Fabric: schema compatibility fabric, verified evolution gate, privacy-preserving data twin, evolution coordinator"
 
 [dependencies]
-vazi-core = { path = "../vazi-core", version = "0.1.0" }
-vazi-types = { path = "../vazi-types", version = "0.1.0" }
-vazi-catalog = { path = "../vazi-catalog", version = "0.1.0" }
-vazi-schema = { path = "../vazi-schema", version = "0.1.0" }
-vazi-sql = { path = "../vazi-sql", version = "0.1.0" }
+vazi-core = { path = "../vazi-core", version = "3.0.0" }
+vazi-types = { path = "../vazi-types", version = "3.0.0" }
+vazi-catalog = { path = "../vazi-catalog", version = "3.0.0" }
+vazi-schema = { path = "../vazi-schema", version = "3.0.0" }
+vazi-sql = { path = "../vazi-sql", version = "3.0.0" }
 
 [lints]
 workspace = true

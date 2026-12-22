@@ -22,8 +22,9 @@ counts without starting the server ([OBSERVABILITY.md](OBSERVABILITY.md)).
   checksum stops the open rather than returning bad data. Restore from
   a verified backup ([OPERATIONS.md](OPERATIONS.md)) and keep the
   corrupt directory for analysis.
-- **Two servers, one data directory** — not supported in v0.1.0 (no
-  multi-process locking). One process per data directory; check
+- **Two servers, one data directory** — one process per data
+  directory, enforced by the `vazi.lock` advisory lock; the error
+  names the holder pid. Check
   `vazi server status --data-dir <dir>` before starting another.
 
 ## Connection problems
@@ -90,10 +91,12 @@ counts without starting the server ([OBSERVABILITY.md](OBSERVABILITY.md)).
   away (`vazi backup archive-wal`).
 - **Restore into a non-empty directory** — use `--force` only when you
   mean it; verify first with `vazi backup verify`.
-- **Standby lag / failover** — replication is asynchronous WAL shipping
-  with manual failover ([REPLICATION.md](REPLICATION.md)); consensus
-  limits are in [CONSENSUS_HA.md](CONSENSUS_HA.md). Neither is
-  automatic HA in v0.1.0.
+- **Standby lag / failover** — check lag in the replication status
+  endpoint for leader–follower mode
+  ([DISTRIBUTED_REPLICATION.md](DISTRIBUTED_REPLICATION.md)); the
+  WAL-shipping standby promotes manually
+  ([REPLICATION.md](REPLICATION.md)), and consensus mode fails over
+  automatically ([CONSENSUS_HA.md](CONSENSUS_HA.md)).
 
 ## FAQ
 
@@ -113,19 +116,18 @@ On a shared server, users/roles/grants isolate applications
 
 **Can it store images, audio and video?**
 Yes — `BINARY` values to 128 MiB in one record out of the box,
-records to 256 MiB by default (1 GiB configurable). Values are
-RAM-materialised; there is no streaming blob API
-([MEDIA_STORAGE.md](MEDIA_STORAGE.md)).
+records to 256 MiB by default (1 GiB configurable), plus a
+streaming blob API with chunked upload/download for bounded
+memory ([MEDIA_STORAGE.md](MEDIA_STORAGE.md)).
 
-**Which SDKs can I use today?**
-Rust, TypeScript and Python are implemented and tested against a live
-server. Go/Java/.NET compiled green in CI; Kotlin/JDBC are
-compile-verified locally; PHP/Swift/Dart fixes await the next CI run.
-The README status table is the honest source.
+**Which SDKs can I use?**
+Rust, TypeScript, Python, Go, Java, .NET, Kotlin/JDBC, PHP, Swift
+and Dart, plus REST, GraphQL and the PostgreSQL wire frontend
+([INTEGRATIONS.md](INTEGRATIONS.md)).
 
-**Is it production-ready / published?**
-v0.1.0 is pre-production and **not published** to crates.io/npm/PyPI/
-Docker Hub yet. Build from source ([../INSTALL.md](../INSTALL.md)).
+**How do I get it?**
+The Rust crates are on crates.io and `@vazi/database` is on npm;
+you can also build from source ([../INSTALL.md](../INSTALL.md)).
 
 **How do I try it in one command?**
 `vazi demo` seeds and runs the two-version game demo and prints the

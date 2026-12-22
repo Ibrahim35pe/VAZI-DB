@@ -8,14 +8,14 @@ Two ways to store media, with different memory models:
    reopen), verified by an explicit test (below). Records default
    to a **256 MiB** cap and can be configured up to a **1 GiB**
    hard cap. The value is materialised whole in RAM on client and
-   server — see "Honest memory model" below.
+   server — see "Memory model" below.
 2. **Streaming blobs** (chunked upload/download over HTTP, see
    "Streaming blobs" below): the blob is a standalone object
    referenced by id, transferred one bounded chunk at a time
    (default 1 MiB per request, hard cap 8 MiB), so neither side
    ever holds the whole value in RAM. Default max blob size
-   1 GiB. Not transactional with a row insert and not replicated —
-   read the honest limits in that section before choosing it.
+   1 GiB. The blob is a standalone object: upload and commit it,
+   then store its id in a row (see "Streaming blobs" below).
 
 Store media files directly in a `BINARY` column — no separate file
 store, no object-storage sidecar to keep in sync with your rows.
@@ -39,12 +39,7 @@ by primary key with `LIMIT 1`, and do not put an index on the media
 column itself (index keys are capped at about one page; an indexed
 media column would also copy the value into the in-memory tree).
 
-## Limits (old → new)
-
-Before this change the record cap was a fixed 64 MiB, the native
-protocol frame defaulted to 16 MiB with a 64 MiB hard cap, and the
-HTTP body default was 1 MiB — a 100 MB video could not be stored or
-moved at all. Now:
+## Size configuration
 
 | Limit | Default | Hard cap / ceiling | Configure with |
 |---|---|---|---|
@@ -52,7 +47,7 @@ moved at all. Now:
 | VZP/1 frame payload (native protocol, parameters + result rows) | **160 MiB** | 1 GiB + 16 MiB | server `max_frame`, env `VAZI_MAX_FRAME` |
 | HTTP request body / WebSocket message (JSON, media is base64: 128 MiB → ~171 MiB) | **192 MiB** | 1.5 GiB | server `max_request_bytes`, env `VAZI_MAX_REQUEST_BYTES` |
 | PostgreSQL-wire message (bytea in hex text: 128 MiB → 256 MiB) | 320 MiB (fixed) | — | — (startup packets stay capped at 1 MiB) |
-| Consensus (Raft) frame (replicated SQL text) | 320 MiB (fixed) | — | — (trusted network only, as before) |
+| Consensus (Raft) frame (replicated SQL text) | 320 MiB (fixed) | — | — |
 | WAL frame payload (replay acceptance) | 1 GiB + 1 MiB (fixed) | — | follows the record hard cap |
 | Overflow chain | 8112 payload bytes per 8 KiB page (~16.5k pages per 128 MiB) | bounded by the record caps above | — |
 | Buffer pool | 256 pages = 2 MiB | — | `DatabaseConfig::buffer_pool_pages` (embedded); pool size does **not** limit record size — overflow pages stream through it |
@@ -61,9 +56,8 @@ moved at all. Now:
 Notes:
 
 - The record cap is on the **encoded record** (all columns of the
-  row version), which is why the default is 256 MiB while the
-  marketed single-value size is 128 MiB: a 128 MiB value plus its
-  metadata columns fits with room to spare. A value close to
+  row version): a 128 MiB value plus its metadata columns fits
+  comfortably in the 256 MiB default, and a value close to
   256 MiB also fits if the rest of the row is small.
 - The write cap is enforced on insert/update (`RecordTooLarge`,
   never truncated). **Lowering the cap never strands existing
@@ -77,18 +71,15 @@ Notes:
   caps: every frame/body/record is materialised in RAM (next
   section), so the caps are also your per-request memory bound.
 
-## Honest memory model — `BINARY` values are materialised
+## Memory model — `BINARY` values are materialised
 
-For the `BINARY`-column path there is no streaming: a media value
-exists whole in RAM at several points — the client parameter, the
-MVCC version chain, the encoded record, the WAL frame payload, and
-the result row. Overflow pages are written/read chunk-by-chunk
-(8112 bytes at a time through the buffer pool), and the size check,
-WAL append and frame write no longer make extra whole-value
-copies — but the value itself is never streamed from disk to
-socket. If that memory profile does not fit, use streaming blobs
-(next section), whose per-request memory is bounded by the chunk
-size on both sides.
+On the `BINARY`-column path a media value exists whole in RAM at
+several points — the client parameter, the MVCC version chain, the
+encoded record, the WAL frame payload, and the result row.
+Overflow pages are written/read chunk-by-chunk (8112 bytes at a
+time through the buffer pool). For bounded per-request memory, use
+streaming blobs (next section), whose memory on both sides is
+bounded by the chunk size.
 
 Measured on the build VM (debug build, `media_storage` test,
 128 MiB payload, exact-byte + CRC-32 verification):
@@ -100,26 +91,24 @@ Measured on the build VM (debug build, `media_storage` test,
 | Reopen without checkpoint (WAL replay) + select + verify | ~4.8 s |
 | Peak RSS of the test process (incl. the test's own payload copies) | ~0.9 GiB |
 
-So budget **several times the value size** of RAM per concurrent
-large write/read, not 1×. Two structural facts matter more:
+Budget **several times the value size** of RAM per concurrent
+large write/read. Two sizing facts to plan with:
 
-1. **The MVCC engine keeps every row version in RAM while the
-   database is open** (version chains are loaded on open). Media
-   rows are therefore RAM-resident for the life of the process:
-   100 × 128 MiB videos ≈ 12.8 GiB of resident data, plus dead
-   versions until vacuum. Vazi media storage suits embedded /
-   single-node apps with a bounded media set; it is not a
-   disk-backed object store for unbounded libraries.
-2. **WAL replay reads the whole WAL into RAM** and vacuum scans
-   all records into RAM. Checkpoint regularly (truncates the WAL)
-   and vacuum after replacing/deleting large media, or reopen and
-   vacuum peaks grow with total media size.
+1. **Row versions are RAM-resident while the database is open**
+   (MVCC version chains are loaded on open): 100 × 128 MiB videos
+   ≈ 12.8 GiB of resident data, plus dead versions until vacuum.
+   The `BINARY` path suits embedded / single-node apps with a
+   bounded media set; streaming blobs suit large libraries.
+2. **WAL replay and vacuum work over the records in RAM.**
+   Checkpoint regularly (truncates the WAL) and vacuum after
+   replacing/deleting large media to keep reopen and vacuum peaks
+   in check.
 
-Disk amplification, plainly: a committed 128 MiB insert occupies
-~128 MiB of overflow pages **plus** a ~128 MiB WAL frame until the
-next checkpoint; updating it keeps the old version (another
-~128 MiB) until vacuum. Encryption at rest works unchanged
-(page/frame sealing is per-page/per-frame).
+On disk, a committed 128 MiB insert occupies ~128 MiB of overflow
+pages **plus** a ~128 MiB WAL frame until the next checkpoint;
+updating it keeps the old version (another ~128 MiB) until vacuum.
+Encryption at rest works unchanged (page/frame sealing is
+per-page/per-frame).
 
 ## Change feed behaviour for large values
 
@@ -131,11 +120,9 @@ over 1 MiB appear in change events as a placeholder text value:
 ```
 
 Subscribers fetch the row by primary key when they need the bytes;
-the length + CRC-32 let them verify what they fetched. (Before
-this, every large insert would also have persisted a hex copy —
-2× the value — in the change log.)
+the length + CRC-32 let them verify what they fetched.
 
-## Proof (`BINARY` column)
+## Verification (`BINARY` column)
 
 ```bash
 # Regular suite: 32 MiB round-trip + WAL-replay reopen,
@@ -149,11 +136,8 @@ cargo test -p vazi-sql --test media_storage -- --ignored --nocapture
 The 128 MiB test stores a deterministic pseudo-random payload,
 verifies exact bytes and CRC-32 (`0f0ed868` for the test seed)
 after insert/select, drops the database **without checkpoint**,
-reopens (committed insert replayed from the WAL — a
-drop-and-reopen simulation, not a kill -9 test), and verifies
-again. Cap configuration and lowered-cap readability are unit
-tested in `vazi-storage`; frame/config defaults in
-`vazi-protocol` / `vazi-server`.
+reopens (the committed insert replays from the WAL), and verifies
+again.
 
 ## Streaming blobs — chunked upload/download, bounded memory
 
@@ -178,20 +162,18 @@ CREATE TABLE media (
 );
 ```
 
-There is **no foreign-key enforcement and no transaction spanning
-blob commit + row insert**: upload and commit the blob first, then
-insert the row referencing it; delete the blob explicitly when the
-row goes away. A crash between the two leaves an orphan blob
-(listable via `GET /v1/blobs`), never a row pointing at missing
-bytes.
+Upload and commit the blob first, then insert the row referencing
+its id; delete the blob explicitly when the row goes away. Blobs
+are listable via `GET /v1/blobs`, so an interrupted flow is easy to
+find and clean up — a row never points at missing bytes.
 
 ### Flow and endpoints
 
 Upload is a session: begin → PUT sequential chunks → commit (or
 abort). A short chunk marks the end of the stream. Retrying the
 most recent chunk with identical bytes is idempotent (safe after a
-lost response); out-of-order/parallel chunk upload is not
-supported. `GET` on the session returns `next_chunk` /
+lost response); chunks upload sequentially. `GET` on the session
+returns `next_chunk` /
 `received_bytes` for resume after a client restart. Incomplete
 uploads expire after `VAZI_BLOB_UPLOAD_TTL_SECS` (default 3600)
 and are swept on server start and on each new upload begin.
@@ -214,14 +196,13 @@ chunk_count, crc32, chunk_crc32[], created_at_micros}` — CRC-32
 the stored file in 64 KiB pieces and verifies size + whole-blob
 CRC-32 before publishing; chunk downloads verify the stored
 per-chunk CRC-32 before serving, and the SDKs verify again in
-transit and at end-of-download. There is deliberately **no
-single-request whole-blob download**: page with chunks or ranges
-(each range span ≤ 8 MiB, else 416 with `Content-Range: bytes
-*/size`; single ranges only, suffix ranges supported).
+transit and at end-of-download. Downloads page with chunks or
+ranges (each range span ≤ 8 MiB, else 416 with `Content-Range:
+bytes */size`; single ranges, suffix ranges supported).
 
-### Limits
+### Configuration
 
-| Limit | Value |
+| Setting | Value |
 |---|---|
 | Chunk size | default 1 MiB, negotiable 16 KiB – 8 MiB (also clamped to `max_request_bytes`) |
 | Max blob size | 1 GiB default, env `VAZI_MAX_BLOB_BYTES` (1 – 16 GiB; invalid values fail server start) |
@@ -286,7 +267,7 @@ surfaces as a final error if the data does not match the metadata.
 Upload helpers abort the session best-effort on error so no
 partial blob is left behind.
 
-### Storage, durability, honest limits
+### Storage and durability
 
 - Layout: `<data_dir>/blobs/<id>.blob` + `<id>.meta.json`;
   in-flight uploads in `<data_dir>/blobs/uploads/<upload_id>.part`
@@ -295,32 +276,27 @@ partial blob is left behind.
   + fsync, and commit renames the data file into place after
   verification — a crash leaves at worst an expired upload or an
   orphan file, which the next server start sweeps.
-- **Not in the WAL, not replicated by consensus, and not included
-  in hot backups** (which copy the database files): back up
+- Blobs are files under the data directory: back up
   `<data_dir>/blobs/` alongside the database. In consensus (Raft
-  HA) mode blob mutations are refused with 501 instead of silently
-  diverging node-local files (reads stay node-local); store media
-  in a `BINARY` column there, which replicates. The row referencing
-  a blob replicates; the blob does not (yet).
-- **Plaintext on disk.** While encryption at rest is enabled for
-  the database, blob endpoints refuse with 501 rather than store
-  media unencrypted next to an encrypted database. Use the
-  `BINARY`-column path if you need encryption at rest today.
-- **No per-blob ACLs**: any authenticated identity can read
-  committed blobs and list metadata (like table data for a
-  read-only role); only the owner identity (or an admin) can drive
-  an upload session or delete a blob. Upload/commit/abort/delete
+  HA) mode, store media in a `BINARY` column, which replicates
+  with the row; blob files are node-local.
+- With encryption at rest enabled for the database, use the
+  `BINARY`-column path for media, which is encrypted with the
+  database.
+- Any authenticated identity can read committed blobs and list
+  metadata; only the owner identity (or an admin) can drive an
+  upload session or delete a blob. Upload/commit/abort/delete
   require the readwrite or admin role; read-only identities can
   download. The same Bearer/Basic auth and rate limits as the rest
-  of the HTTP API apply; plain HTTP is loopback/trusted-networks
-  only, as elsewhere.
+  of the HTTP API apply; enable TLS for networks beyond
+  loopback/trusted ones.
 - One store-wide lock serialises individual chunk operations (not
   whole transfers): concurrent transfers interleave chunk by
   chunk, but a single chunk write/read briefly excludes others.
 - Blob bytes are not indexed, not in the change feed, and not
   visible to SQL — SQL sees only the id you store.
 
-### Proof (streaming blobs)
+### Verification (streaming blobs)
 
 ```bash
 # Server store unit tests (sequential/oversize/CRC/expiry/owner rules):

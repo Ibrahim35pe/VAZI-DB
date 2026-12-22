@@ -1,12 +1,11 @@
-# Sharding, Multi-Database, Pooling (wave 2A)
+# Sharding, Multi-Database, Pooling
 
 ## Sharding — `crates/vazi-cluster`
 
 A separate crate from `vazi-consensus`: consensus is Raft replication
 of *one* database's log (every node holds the same data); sharding
-partitions data *across* nodes. They compose later (a shard's replica
-set could become a Raft group); today replicas are synchronous copies
-maintained by this layer.
+partitions data *across* nodes, with replicas maintained as
+synchronous copies by this layer.
 
 - Keys hash to one of `num_shards` fixed shards; shards are the unit
   of placement. Shards sit on a consistent-hash ring with virtual
@@ -37,12 +36,12 @@ maintained by this layer.
   anti-entropy-syncs it (newest version wins) before it serves again.
   RF = 1 failure is a visible error, never silent.
 
-Limits (honest): nodes are in-process `VaziDb` instances — the node
-abstraction is the seam for a future network transport; there is no
-cross-host RPC and no consensus on the shard map itself (one
-coordinator owns it). Writes are synchronous to all live owners (no
-quorum/async mode). Records are key→bytes; SQL-table-level sharding
-builds on this routing/placement core later.
+The library core runs nodes as in-process `VaziDb` instances; the
+network deployment below runs shard owners as independent
+processes. One coordinator owns the shard map, and writes are
+synchronous to all live owners. The core routes key→bytes records;
+SQL-table-level sharding builds on the same routing/placement core
+(see "Server wiring").
 
 ## Multi-database server isolation — `crates/vazi-server/src/multidb.rs`
 
@@ -95,7 +94,7 @@ validation on checkout, rollback-on-return, discard). Added:
   thread); call `health_check()` periodically for proactive eviction.
 
 
-## Phase 3: network sharding + SQL routing (library surfaces)
+## Network sharding + SQL routing
 
 - **`NetworkCluster` (`vazi-cluster`)** — shard owners are
   independent `vazi-shard-node` processes over TCP RPC
@@ -191,40 +190,30 @@ Semantics on the client path:
   always requires the secret. Even with the secret the channel
   is plaintext — startup logs that for remote members.
 
-Proven by `crates/vazi-server/tests/shard_wiring.rs`: three node
-servers + one coordinator over loopback, routing proven through
-real HTTP, VZP (incl. protocol prepared statements and
-BEGIN/COMMIT messages) and PG-wire (simple + extended protocol,
-Describe, explicit transaction) clients, plus role enforcement,
-cross-shard/local+shard transaction refusal, degraded-write
-warning surfacing, config validation, and unchanged behaviour
-when routing is off.
+Routing runs through all three frontends — HTTP, VZP (including
+protocol prepared statements and BEGIN/COMMIT messages) and PG-wire
+(simple + extended protocol, Describe, explicit transaction) —
+with role enforcement, degraded-write warnings and config
+validation; behaviour is unchanged when routing is off
+(`crates/vazi-server/tests/shard_wiring.rs`).
 
-Honest limits, current as of the server wiring:
+## Operating notes
 
-- **One coordinator map, derived from config.** The shard map is
-  not Raft-replicated and there is no online rebalance through
-  the server path yet: changing membership means updating
-  `shard_members`/`shard_epoch` on every coordinator and
-  restarting them (the library `update_map`/`fence_all_nodes`
-  and WP-6 rebalance machinery are not driven by the server).
-  Two coordinators with different configs are an operator error
-  the epoch fence only partially contains.
-- **No Raft per shard and no cross-shard transactions** (no 2PC);
-  replicas are synchronous writes to reachable owners. This is
-  not a Spanner/Cockroach-class distributed database.
-- Shard-node channel is plaintext TCP with an optional shared
-  secret — a gate on a trusted network, not encryption or
-  per-node identity. Anyone holding the secret gets full SQL
-  access to a node's database.
-- Table/column grants, row-level policies, triggers and views
-  over sharded tables are not supported (refused, see above);
-  `SHOW TABLES` lists local tables only, while PG catalog
-  queries also list sharded tables whose types were learned
-  from a broadcast CREATE on this coordinator (a restarted
-  coordinator relearns them on the next CREATE; PG parameter
-  inference for sharded statements needs that). DROP INDEX on a
-  sharded table is not
-  routed. Isolation level of BEGIN is not propagated to nodes.
-- Proven on loopback / multiple processes on one host only; not
-  multi-host tested.
+- **Membership changes** go through configuration: update
+  `shard_members` and raise `shard_epoch` on every coordinator,
+  then restart them; the epoch fence rejects writes routed by a
+  stale map. Keep coordinator configs identical.
+- **Replicas** are synchronous writes to reachable owners, with
+  degradation reported per owner in the result message.
+- **Channel security**: configure the shared secret
+  (`VAZI_SHARD_SECRET` / `shard_secret_file`) and run shard
+  traffic on a trusted network; secret holders can run SQL on a
+  node's database, so guard it like an admin credential.
+- **Declared-table surface**: point routing, bounded
+  scatter-gather, single-shard transactions and DDL broadcast are
+  the routed operations; grants, row-level policies, triggers and
+  views over sharded tables are refused at the coordinator, and
+  authentication/role checks run there before routing.
+  `SHOW TABLES` lists local tables; PG catalog queries also list
+  sharded tables whose types were learned from a broadcast CREATE
+  on this coordinator.

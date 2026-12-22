@@ -32,7 +32,7 @@ class VaziClient private constructor(
         val password: String? = null,
         val schemaRevision: Long? = null,
         val clientName: String = "vazi-kotlin",
-        val clientVersion: String = "0.1.0",
+        val clientVersion: String = "3.0.0",
         val allowRetired: Boolean = false,
         val maxFrame: Int = DEFAULT_MAX_FRAME,
         val timeoutMillis: Int = 10_000,

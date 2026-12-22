@@ -69,7 +69,7 @@ fn run(args: &[String]) -> Result<(), String> {
     match args {
         [flag] if flag == "--help" || flag == "-h" => {
             println!(
-                "vazi-cli (Vazi DB Phases 0-13, v0.1.0)\n\
+                "vazi-cli (Vazi DB Phases 0-13, v3.0.0)\n\
                  vazi server start|status|restart|stop [--data-dir D] [--host H] [--port P] [--http-port P|off] [--pg-port P|off] [--database NAME] [--config file] [--pidfile P] [--detach] [--allow-anonymous] [--tls-cert F --tls-key F | --tls-self-signed] [--tls-require] [--tls-client-ca F [--tls-require-client-cert]] [--wal-archive-dir D [--wal-archive-interval-secs N]]\n  \
                  vazi query [--host H] [--port P] [--database NAME] [--user U] [--revision N] [--tls-ca cert.pem] \"<sql>\"   (password: VAZI_PASSWORD)\n  \
                  vazi connect [same flags]   (interactive SQL lines, .quit to exit)\n  \

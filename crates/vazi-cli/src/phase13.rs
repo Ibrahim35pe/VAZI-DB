@@ -88,9 +88,11 @@
 //!   deletion log). Restore prints this limit whenever WAL
 //!   archives/incrementals or a target LSN are involved.
 //! - **Safe restore**: the manifest `format=`/`vazi_version=` are
-//!   checked before anything is copied (unknown format, a version
-//!   newer than this binary, or a different major version are
-//!   refused), checksums and blob pairs are verified up front, and
+//!   checked before anything is copied (unknown format or a version
+//!   newer than this binary are refused; older versions in the same
+//!   backup format are accepted — that is the upgrade path, e.g. a
+//!   0.1.0 backup restores into 3.0.0), checksums and blob pairs are
+//!   verified up front, and
 //!   the restore is built in a staging directory next to the
 //!   destination and swapped into place only after the query
 //!   proof passes — a failed restore never touches the existing
@@ -457,10 +459,11 @@ fn read_manifest(dir: &Path) -> Result<HashMap<String, String>, String> {
 
 /// Refuse backups this binary cannot safely interpret, before any
 /// file is copied: unknown `format=`, a missing/unparseable
-/// `vazi_version=`, a different major version, or a version newer
-/// than this binary (its format may have changed in ways this
-/// binary does not know). Older-or-equal versions with the same
-/// major are accepted — that is the upgrade path.
+/// `vazi_version=`, or a version newer than this binary (its format
+/// may have changed in ways this binary does not know). The backup
+/// `format=` is the compatibility gate, not the product major
+/// version: older-or-equal versions in a known format are accepted
+/// across major bumps (0.1.0 -> 3.0.0) — that is the upgrade path.
 fn check_backup_compat(manifest: &HashMap<String, String>) -> Result<(), String> {
     match manifest.get("format").map(|v| v.as_str()) {
         Some("vazi-backup-v1") => {}
@@ -490,14 +493,6 @@ fn check_backup_compat(manifest: &HashMap<String, String>) -> Result<(), String>
         format!("backup manifest vazi_version={version_text:?} is not a version; refusing")
     })?;
     let current = parse(env!("CARGO_PKG_VERSION")).expect("own version parses");
-    if version.0 != current.0 {
-        return Err(format!(
-            "backup was created by VAZI {version_text} (major {}) but this binary is {} (major {}); refusing an incompatible restore",
-            version.0,
-            env!("CARGO_PKG_VERSION"),
-            current.0
-        ));
-    }
     if version > current {
         return Err(format!(
             "backup was created by newer VAZI {version_text} but this binary is {}; upgrade VAZI before restoring it",

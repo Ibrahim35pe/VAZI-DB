@@ -190,7 +190,7 @@ public class TlsTests : IDisposable
         }
         U16(1);
         Str("vazi");
-        Str("0.1.0");
+        Str("3.0.0");
         Str("default");
         buf.Add(0); // activeRevision: none
         buf.Add(0); // authRequired: false

@@ -34,18 +34,17 @@ What embedded mode gives you:
   contract, exactly like a network client (old and new app versions in
   one process, on the same data).
 - Full SQL via `session.execute(sql, params)` (`$1` parameters), plus
-  every Phase D API: `compat_check`, `explain_schema_diff`,
+  the evolution APIs: `compat_check`, `explain_schema_diff`,
   `query_as_of_revision`, `replay_workload`, `changes_since_as`,
   `fork_branch`, contracts, TTL, full-text/geo search, materialized
-  views, `explain_plain` — see [PHASE_D.md](PHASE_D.md).
+  views and `explain_plain`.
 - `db.changes_since(...)` / `wait_changes_since(...)` — the durable
   change feed without a WebSocket.
 - Threading: `VaziDb` is shared as `Arc<VaziDb>`; give each thread its
-  own `Session`. Single process only — do not open the same directory
-  from two processes (no multi-process locking).
+  own `Session`. Open a data directory from one process at a time.
 - Encryption at rest: `open_with_encryption`, or the
   `VAZI_ENCRYPTION_PASSPHRASE` / `VAZI_ENCRYPTION_KEY_HEX` environment
   variables honoured by every entry point.
 
-Limits are the engine's limits (see `docs/FEATURE_STATUS.md`): embedded
-mode is not a different, smaller engine.
+Embedded mode is the full engine in-process — the same SQL, schema
+evolution and change feed as server mode, without the network.

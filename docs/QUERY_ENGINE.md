@@ -1,10 +1,8 @@
 # Query engine: optimizer, vectorized execution, parallel joins, plan cache
 
-Wave-2 workstream B additions. Everything here is additive: the row
-executor remains the fallback for every shape these paths do not
-provably cover, and results are identical either way (asserted by
-`crates/vazi-sql/tests/query_engine_wave2.rs` against the
-serial/row path).
+The optimizer, vectorized executor, parallel hash join and plan
+cache sit on top of the row executor, which handles every shape
+these paths do not cover; results are identical either way.
 
 ## Cost-based optimizer
 
@@ -105,7 +103,6 @@ the old plan. `SHOW plan_cache` reports
 `cargo run --release -p vazi-sql --example query_bench [rows]`
 measures the embedded engine (point read, filtered/GROUP BY
 aggregate, join+GROUP BY, range scan, insert batch) on the same
-20k-row dataset shape as `benchmarks/compare_sqlite.py`, which
-remains the matched SQLite comparison (see
-`benchmarks/COMPARE_RESULTS.md`, including the embedded-vs-server
-asymmetry note).
+20k-row dataset shape as `benchmarks/compare_sqlite.py`, the
+matched SQLite comparison (see `benchmarks/COMPARE_RESULTS.md` and
+[BENCHMARKING.md](BENCHMARKING.md)).

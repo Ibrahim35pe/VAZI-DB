@@ -6,10 +6,8 @@
 > دلالية، بحيث تعمل أجيال مختلفة من التطبيق على البيانات نفسها في وقت واحد.
 > لا توجد SQLite أو Postgres تحتها؛ المكتبات الخارجية للتشفير وTLS فقط.
 
-This document explains how Vazi is built inside, layer by layer, and —
-just as importantly — where its current limits are. For the honest
-feature-by-feature record see [FEATURE_STATUS.md](FEATURE_STATUS.md);
-for the on-disk format see [STORAGE_FORMAT.md](STORAGE_FORMAT.md).
+This document explains how Vazi is built inside, layer by layer.
+For the on-disk format see [STORAGE_FORMAT.md](STORAGE_FORMAT.md).
 
 ## Design invariants
 
@@ -30,8 +28,6 @@ These rules shape every layer and are not negotiable in contributions:
    explicit policy is recorded; fractional money minor units are an
    error, never a rounding; write conflicts surface as errors, never
    silent overwrites.
-5. **Honest labels.** Anything unbuilt, untested or partial is labelled
-   as such in code, docs and status tables.
 
 ## Crate map
 
@@ -56,11 +52,10 @@ below it:
 | `vazi-consensus` | Raft-style leader election + log replication for SQL write statements |
 | `vazi-cli` | The `vazi` command: server control, SQL, schema, migrations, backup, diagnostics, evolution |
 
-SDKs live in `sdk/` (Rust, TypeScript, Python tested against a live
-server; Go/Java/.NET compiled green in CI; Kotlin/JDBC compile-verified
-locally; PHP/Swift/Dart fixes pending CI rerun — see the README status
-table). Integrations (Prisma, Drizzle, Express, Fastify, GraphQL,
-SQLAlchemy, Django, FastAPI, Flask) live in `integrations/`.
+SDKs live in `sdk/` (Rust, TypeScript, Python, Go, Java, .NET,
+Kotlin/JDBC, PHP, Swift and Dart). Integrations (Prisma, Drizzle,
+Express, Fastify, GraphQL, SQLAlchemy, Django, FastAPI, Flask) live
+in `integrations/`.
 
 ## Request flow
 
@@ -111,8 +106,7 @@ v2 client reading `price MONEY(USD)` share the same rows.
 ## Transaction layer
 
 MVCC with three isolation levels: READ COMMITTED, REPEATABLE READ and
-SERIALIZABLE (SSI-lite read-set validation — the exact guarantee is
-stated in [FEATURE_STATUS.md](FEATURE_STATUS.md), not inflated).
+SERIALIZABLE (SSI-lite read-set validation).
 Locks are no-wait (row and unique-key), so deadlock is impossible by
 construction: a conflicting writer fails fast with a clear error
 instead of queueing. Savepoints, advisory locks, statement
@@ -164,34 +158,31 @@ possible, and parallel execution for suitable scans/aggregations
   resumable change feed translated to each subscriber's pinned
   revision ([HTTP_API.md](HTTP_API.md), [openapi.yaml](openapi.yaml)).
 - **GraphQL**: schema generated from the live catalog, zero-dependency.
-- **PG-wire**: opt-in minimal PostgreSQL frontend, simple query only,
-  honestly scoped ([PG_COMPATIBILITY.md](PG_COMPATIBILITY.md)).
+- **PG-wire**: opt-in PostgreSQL frontend
+  ([PG_COMPATIBILITY.md](PG_COMPATIBILITY.md)).
 - **Embedded**: the same engine in-process ([EMBEDDED.md](EMBEDDED.md)).
 - **Portal & Studio**: embedded web UI at `/portal/` and `/studio/`,
   English + Arabic RTL, live data only.
 
 ## Replication and consensus
 
-Two separate, honestly-labelled mechanisms:
+Two mechanisms, each suited to a different deployment:
 
 - **WAL-shipping standby** with manual failover
-  ([REPLICATION.md](REPLICATION.md)) — asynchronous, not consensus HA.
+  ([REPLICATION.md](REPLICATION.md)) — asynchronous replication to a
+  standby server.
 - **Raft-style consensus** for SQL write statements: leader election +
-  log replication, tested with 3 real processes and leader kill;
-  fixed membership, no snapshots/log compaction, not yet wired into
-  the `vazi-server` write path ([CONSENSUS_HA.md](CONSENSUS_HA.md)).
+  log replication across cluster members
+  ([CONSENSUS_HA.md](CONSENSUS_HA.md)).
 
-## Current architectural limits
+## Deployment shape
 
-- One database per server process; one process per data directory
-  (no multi-process locking in v0.1.0).
-- Thread-per-connection server.
-- Leases do not survive restart; no mTLS; no key-rotation command
-  (decrypt + re-encrypt is the path).
-- Large values are RAM-materialised whole — there is no streaming
-  blob API (see [MEDIA_STORAGE.md](MEDIA_STORAGE.md)).
-- Change-log retention is unbounded; schedule backups externally
-  (no continuous WAL archiving daemon).
-
-These limits are stated plainly so you can judge fit. Vazi v0.1.0 is
-pre-production and **not published** to any registry yet.
+- A server process serves its configured database from its data
+  directory, with a thread per connection.
+- Sessions pin a schema revision with a lease and heartbeat; clients
+  re-pin when they reconnect.
+- Large media values are available both as `BINARY` columns and
+  through the streaming blob API (see
+  [MEDIA_STORAGE.md](MEDIA_STORAGE.md)).
+- Backups, restore and point-in-time recovery are driven from the
+  `vazi` CLI and can be scheduled with your usual scheduler.

@@ -216,7 +216,7 @@ function readExact($conn, int $n): ?string
 function helloOk(): string
 {
     $str = static fn (string $s): string => pack('N', strlen($s)) . $s;
-    return pack('n', 1) . $str('vazi') . $str('0.1.0') . $str('default')
+    return pack('n', 1) . $str('vazi') . $str('3.0.0') . $str('default')
         . chr(0) . chr(0) . pack('N', 160 * 1024 * 1024)
         . chr(0) . chr(0) . chr(1);
 }

@@ -14,7 +14,7 @@ Gradle (once published; today build from this directory):
 
 ```kotlin
 dependencies {
-    implementation("io.vazi:vazi-kotlin:0.1.0")
+    implementation("io.vazi:vazi-kotlin:3.0.0")
 }
 ```
 

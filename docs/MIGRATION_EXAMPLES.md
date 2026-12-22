@@ -80,7 +80,6 @@ rollback:
 > **Default quoting trap:** the manifest `default` is a plain YAML
 > value, not a SQL literal. `default: "active"` stores `active`;
 > `default: "'active'"` stores the apostrophes as part of the value.
-> (Found the hard way in Phase E — see docs/DEVELOPER_FRICTION.md.)
 >
 > **Revision numbers:** `from_revision` is the current head;
 > `to_revision` must be the next free revision number
@@ -119,6 +118,5 @@ Exact manifest field spellings/aliases are validated by
 `vazi migration plan` for the dry-run classification and rollback
 feasibility before staging. Lossy operations (e.g. name concat) need an
 explicit `lossy_policy` (`old_readonly` / `retain_original` /
-`explicit_handling` with a note) or validation fails — see
-docs/FEATURE_STATUS.md Phase 5–7 for the exact rules. Take a backup
-first (`vazi backup create`, docs/OPERATIONS.md).
+`explicit_handling` with a note) or validation fails. Take a backup
+first (`vazi backup create`, [OPERATIONS.md](OPERATIONS.md)).

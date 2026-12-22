@@ -115,10 +115,10 @@ Before ANY publish:
 
 ### Go modules (github.com/Ibrahim35pe/vazi/sdk/go)
 - [ ] No account needed. The module is the sub-directory `sdk/go`,
-      so releases need sub-directory tags: `sdk/go/v0.1.0`
-      (`git tag sdk/go/v0.1.0 && git push origin sdk/go/v0.1.0`).
-      A plain `v0.1.0` tag does NOT version the Go module.
-- [ ] After tagging, `go list -m github.com/Ibrahim35pe/vazi/sdk/go@v0.1.0`
+      so releases need sub-directory tags: `sdk/go/v3.0.0`
+      (`git tag sdk/go/v3.0.0 && git push origin sdk/go/v3.0.0`).
+      A plain `v3.0.0` tag does NOT version the Go module.
+- [ ] After tagging, `go list -m github.com/Ibrahim35pe/vazi/sdk/go@v3.0.0`
       from a scratch module to confirm the proxy indexes it.
 
 ### SwiftPM (Vazi)

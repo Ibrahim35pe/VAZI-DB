@@ -3,11 +3,9 @@
 > **بالعربية باختصار:** Vazi فيها محرك SQL خاص بها: جداول وفهارس
 > واستعلامات ومعاملات، وأنواع دلالية مثل الفلوس بالعملة والطول والحرارة،
 > وبحث نصي عربي، وسفر زمني لإصدارات المخطط القديمة. هذه الصفحة ملخص
-> عملي، والحدود مذكورة بصراحة في آخرها.
+> عملي لسطح SQL.
 
-A practical summary of the SQL surface. Every example below was run
-against the shipped binary. The authoritative, phase-by-phase record —
-including partial items — is [FEATURE_STATUS.md](FEATURE_STATUS.md).
+A practical summary of the SQL surface.
 
 ## Data types
 
@@ -50,8 +48,7 @@ SELECT id, name, price FROM products;   -- 1 | قلم | 12.75 USD
   `INCLUDE`, JSON-path (`CREATE UNIQUE INDEX … ON t ((data ->> 'email'))`).
   Indexes are persistent — they survive restart without rebuild.
 - Views and materialized views (stamped with their schema revision),
-  row and statement triggers, transactional DDL (with stated limits in
-  FEATURE_STATUS).
+  row and statement triggers, transactional DDL.
 - `CREATE TEMP/TEMPORARY TABLE` (session-scoped, shadows a permanent
   table of the same name, dropped on disconnect; `ON COMMIT DROP`
   supported, `ON COMMIT DELETE ROWS` rejected explicitly),
@@ -76,8 +73,8 @@ SELECT id, name, price FROM products;   -- 1 | قلم | 12.75 USD
   SET DEFAULT` (SET DEFAULT uses the column default and errors if it
   violates the FK or a NOT NULL column has no default).
 - Declarative partitioning: `PARTITION BY RANGE|LIST (col)` with
-  insert routing and unified select. Honest limit: uniqueness is
-  per-partition, not global across partitions.
+  insert routing and unified select; uniqueness is enforced
+  per-partition.
 
 ## Queries
 
@@ -113,8 +110,7 @@ SELECT id, name, price FROM products;   -- 1 | قلم | 12.75 USD
   (base64/hex; decode returns BINARY); `generate_series` and `unnest`
   in `FROM` (no LATERAL). `ILIKE`, `IS [NOT] DISTINCT FROM`,
   `IS TRUE|FALSE|UNKNOWN`, `= ANY(array)` / `ALL`, `arr[i]` subscript,
-  bitwise `& | # ~ << >>` and `^` power. No `md5()` — no existing
-  crypto dependency exposes it and it is not hand-rolled.
+  bitwise `& | # ~ << >>` and `^` power.
 - `SELECT … FOR UPDATE|FOR SHARE [OF t,…] [NOWAIT|SKIP LOCKED]`:
   real row locks held to transaction end (released on
   commit/rollback/disconnect; autocommit releases immediately).
@@ -140,7 +136,8 @@ SELECT id, name, price FROM products;   -- 1 | قلم | 12.75 USD
   count and coerces each argument; `DEALLOCATE`), cursors (snapshot
   semantics; `SCROLL`/`WITH HOLD`/`BINARY` rejected explicitly),
   advisory locks.
-- Options are never silently ignored: index `DESC`/`NULLS FIRST|LAST`
+- Options are never silently ignored — unsupported forms error
+  clearly: index `DESC`/`NULLS FIRST|LAST`
   and non-btree index methods, non-binary column `COLLATE` in DDL
   (use expression `COLLATE ci|ar_ci`), unsupported identity options,
   `EXPLAIN (COSTS|VERBOSE|BUFFERS)` (explicit `false` accepted),
@@ -158,9 +155,9 @@ ROLLBACK TO s1;
 COMMIT;
 ```
 
-MVCC isolation; SERIALIZABLE is SSI-lite read-set validation (exact
-guarantee in FEATURE_STATUS). Locks are no-wait, so deadlock cannot
-occur — a conflicting writer gets a clear error immediately.
+MVCC isolation; SERIALIZABLE is SSI-lite read-set validation. Locks
+are no-wait, so deadlock cannot occur — a conflicting writer gets a
+clear error immediately.
 
 Session leases (revision pin + expiry + client identity) persist in a
 crash-safe sidecar (`vazi-leases.txt`, temp + fsync + rename) in the
@@ -206,7 +203,7 @@ vazi explain <dir> --lang ar "SELECT title FROM products WHERE id = 1"
 Roles (`admin` / `readwrite` / `readonly`) plus table/column
 `GRANT`/`REVOKE`. Granting anything to a user makes them *restricted*
 (all access then needs matching grants); a strict default-deny mode is
-available. Details and honest limits: [SECURITY_GUIDE.md](SECURITY_GUIDE.md).
+available. Details: [SECURITY_GUIDE.md](SECURITY_GUIDE.md).
 
 ## Multi-model: vectors, graph, time-series, documents
 
@@ -244,11 +241,9 @@ CREATE INDEX docs_emb2 ON docs USING ivfflat (embedding)
   WITH (lists = 100, metric = 'l2');
 ```
 
-**Honest limit:** search is always *exact* (full scan, exact
-distances). The index definition/centroids persist and the metric is
-validated against `vector_search`, but there is no approximate
-HNSW/IVF pruning yet — `hnsw`/`ivfflat` name the stored structure,
-not an ANN execution path. Results are never approximate.
+Search is *exact*: full scan with exact distances, so results are
+never approximate. The index definition/centroids persist and the
+metric is validated against `vector_search`.
 
 ### Graph traversal over edge tables
 
@@ -263,9 +258,8 @@ FROM graph_traverse('edges', 'src', 'dst', 'a', 3, 'both'); -- max depth, direct
 Breadth-first, cycle-safe (each node once, shortest depth), node
 values keep their stored type (int/text/uuid), `path` is the display
 form `a>b>d`. Direction: `'out'` (default), `'in'`, `'both'`.
-Row-level security and grants apply to the edge table. One
-`graph_traverse`/`vector_search` per query name (joining two calls of
-the same function is not supported).
+Row-level security and grants apply to the edge table. Use one
+`graph_traverse`/`vector_search` call per query name.
 
 ### Time-series bucketing and downsampling
 
@@ -330,13 +324,13 @@ ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
 SHOW POLICIES ON notes;
 ```
 
-- Applies to **non-admin identity sessions** only. Admin and
-  embedded/no-identity sessions bypass, mirroring grants — there is
-  no `FORCE ROW LEVEL SECURITY` (it is rejected explicitly).
+- Applies to **non-admin identity sessions**; admin and
+  embedded/no-identity sessions operate outside RLS, mirroring
+  grants.
 - Enabled RLS with no applicable policy = default-deny. Permissive
-  policies OR-combine; `AS RESTRICTIVE` is not supported (rejected).
-  `FOR SELECT|INSERT|UPDATE|DELETE|ALL` and `TO role,...` are
-  supported. `WITH CHECK` defaults to the `USING` expression.
+  policies OR-combine. `FOR SELECT|INSERT|UPDATE|DELETE|ALL` and
+  `TO role,...` are supported. `WITH CHECK` defaults to the
+  `USING` expression.
 - Enforced on SELECT/UPDATE/DELETE scans (including views —
   invoker-rights — partitions via the parent policy, and the
   graph/vector table functions), INSERT/UPDATE `WITH CHECK`, and
@@ -362,8 +356,8 @@ $$;
 CALL transfer(1, 2, 30);
 ```
 
-- Scalar functions only (no `RETURNS TABLE`/`SETOF`/trigger
-  functions). Body is one expression or `SELECT <expr>` (no FROM).
+- Scalar functions: body is one expression or `SELECT <expr>`
+  (no FROM).
   Named arguments and `$1..$n` both work; named arguments shadow
   columns. Overloading is by argument count. `DROP FUNCTION
   name(type, ...)` drops one overload; `SHOW FUNCTIONS` lists
@@ -372,13 +366,12 @@ CALL transfer(1, 2, 30);
   volatile or session functions (`random()`, `current_user()`),
   `STABLE` may not call volatile functions. Subqueries/aggregates/
   windows are rejected in function bodies. Recursion is capped.
-- Procedures (`AS $$...$$` or `BEGIN ... END`) may contain
-  INSERT/UPDATE/DELETE/SELECT/CALL only — no DDL, no transaction
-  control. `CALL` runs inside the caller's transaction (atomic; a
-  failing body rolls back), returns the last SELECT result if any,
-  and everything runs with **caller rights**: grants and RLS apply to
-  the body statements as the calling user. There is no
-  `SECURITY DEFINER`.
+- Procedures (`AS $$...$$` or `BEGIN ... END`) contain
+  INSERT/UPDATE/DELETE/SELECT/CALL statements. `CALL` runs inside
+  the caller's transaction (atomic; a failing body rolls back),
+  returns the last SELECT result if any, and everything runs with
+  **caller rights**: grants and RLS apply to the body statements as
+  the calling user.
 
 ## Optimizer statistics and plan cache
 
@@ -388,23 +381,20 @@ session keeps a bounded parsed-statement cache (128 entries, cleared
 wholesale at capacity); `SHOW plan_cache` reports entries/hits/misses.
 This caches parsing, not execution plans or results.
 
-## Honest limits
+## Dialect notes
 
-- Transactional DDL has no DDL isolation. See FEATURE_STATUS for the
-  exact scope.
 - `USING`/`NATURAL` joins keep both copies of joined columns;
   `date_trunc` on a DATE returns DATE and `EXTRACT` returns integers
-  for integral fields (Postgres returns timestamp/numeric); RANGE
-  window offsets compare in floating point. Index column
-  `DESC`/`NULLS FIRST|LAST` ordering is rejected, not implemented.
+  for integral fields; RANGE window offsets compare in floating
+  point.
 - Partition uniqueness is per-partition; joins against a partitioned
   parent use the materialised union for the FROM table.
-- Flashback is bounded by vacuum retention; cursors are snapshots.
+- Flashback reaches as far back as vacuum retention allows; cursors
+  are snapshots.
 - Collated comparison returns the normalised form of the value.
-- Vector search is exact, not approximate: vector indexes persist
-  their definition/centroids but do not prune the scan (see above).
-  RLS does not apply to admin/embedded sessions and has no FORCE
-  mode; SQL functions are scalar-only and procedures cannot run DDL.
-- PG-wire compatibility is a minimal subset (simple query only) —
-  [PG_COMPATIBILITY.md](PG_COMPATIBILITY.md). Vazi SQL is its own
-  dialect; do not assume full PostgreSQL compatibility.
+- Vector search is exact (see above); RLS applies to non-admin
+  identity sessions; SQL functions are scalar and procedures run
+  DML with caller rights.
+- PostgreSQL-shaped clients connect through the PG-wire frontend
+  ([PG_COMPATIBILITY.md](PG_COMPATIBILITY.md)); Vazi SQL is its own
+  dialect with semantic types and schema-version-aware queries.

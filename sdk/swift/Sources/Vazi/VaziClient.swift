@@ -15,7 +15,7 @@ public struct ConnectOptions {
     public var password: String? = nil
     public var schemaRevision: UInt64? = nil
     public var clientName: String = "vazi-swift"
-    public var clientVersion: String = "0.1.0"
+    public var clientVersion: String = "3.0.0"
     public var allowRetired: Bool = false
     public var maxFrame: Int = 160 * 1024 * 1024
     public var timeoutSeconds: Int = 10

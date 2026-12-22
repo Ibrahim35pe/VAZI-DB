@@ -1,6 +1,6 @@
 {
   "name": "@vazi/integrations-typescript",
-  "version": "0.1.0",
+  "version": "3.0.0",
   "private": true,
   "description": "Vazi DB TypeScript framework integrations: Express, Fastify, Drizzle (pg-proxy driver), GraphQL (zero-dep, generated schema), Prisma schema generator",
   "license": "Apache-2.0",

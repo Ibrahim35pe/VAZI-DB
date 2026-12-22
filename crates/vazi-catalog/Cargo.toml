@@ -11,8 +11,8 @@ publish = true
 description = "Vazi DB catalog: tables/columns/indexes with stable FieldIDs, persisted in storage"
 
 [dependencies]
-vazi-core = { path = "../vazi-core", version = "0.1.0" }
-vazi-types = { path = "../vazi-types", version = "0.1.0" }
+vazi-core = { path = "../vazi-core", version = "3.0.0" }
+vazi-types = { path = "../vazi-types", version = "3.0.0" }
 
 [lints]
 workspace = true

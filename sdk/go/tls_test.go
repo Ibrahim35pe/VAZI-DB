@@ -98,7 +98,7 @@ func serveFakeVZP(conn net.Conn) {
 		}
 		switch header[5] {
 		case msgHello:
-			reply := (&writer{}).u16(1).str("vazi").str("0.1.0").str("default").
+			reply := (&writer{}).u16(1).str("vazi").str("3.0.0").str("default").
 				optU64(nil).boolean(false).u32(defaultMaxFrame).
 				optU64(nil).optU64(nil).u8(1)
 			if _, err := conn.Write(encodeFrame(msgHelloOK, reply.buf)); err != nil {

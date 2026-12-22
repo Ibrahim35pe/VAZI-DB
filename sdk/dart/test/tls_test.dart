@@ -61,7 +61,7 @@ Uint8List _helloOk() {
 
   u16(1);
   str('vazi');
-  str('0.1.0');
+  str('3.0.0');
   str('default');
   out.addByte(0); // activeRevision: none
   out.addByte(0); // authRequired: false

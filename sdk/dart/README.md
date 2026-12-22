@@ -12,7 +12,7 @@
 
 ```yaml
 dependencies:
-  vazi: ^0.1.0   # once published; today use a path dependency
+  vazi: ^3.0.0   # once published; today use a path dependency
 ```
 
 Dart 3+, zero runtime dependencies.

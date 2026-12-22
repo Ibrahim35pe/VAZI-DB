@@ -39,9 +39,9 @@ final class VaziDatabaseMetaData implements InvocationHandler {
     public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
         switch (method.getName()) {
             case "getDatabaseProductName": return "Vazi DB";
-            case "getDatabaseProductVersion": return "0.1.0";
+            case "getDatabaseProductVersion": return "3.0.0";
             case "getDriverName": return "VAZI JDBC (UNTESTED-NO-TOOLCHAIN)";
-            case "getDriverVersion": return "0.1.0";
+            case "getDriverVersion": return "3.0.0";
             case "getDriverMajorVersion": return 0;
             case "getDriverMinorVersion": return 1;
             case "getURL": return connection.url();

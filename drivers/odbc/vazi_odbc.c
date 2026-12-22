@@ -6472,7 +6472,7 @@ SQLRETURN SQL_API SQLGetInfo(SQLHDBC connection_handle,
             kind = 1;
             break;
         case SQL_DBMS_VER: {
-            /* "##.##.####" form; server reports e.g. "0.1.0". */
+            /* "##.##.####" form; server reports e.g. "3.0.0". */
             static const char fallback[] = "00.01.0000";
             str_value = fallback;
             if (dbc->server_version != NULL) {

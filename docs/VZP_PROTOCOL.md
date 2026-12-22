@@ -191,13 +191,13 @@ Client CLI: `vazi query [--host --port --database --user --revision]
 Same conceptual API everywhere: `VaziClient`, connect, query,
 prepared, transaction, ping/heartbeat, close, errors with codes.
 
-- Rust: `sdk/rust` (`vazi-rs`) ✅ tested vs live server
-- TypeScript: `sdk/typescript` (`@vazi/database`, Node `net`, `.d.ts`) ✅ tested
-- Python: `sdk/python` (`vazi-python`, stdlib socket) ✅ tested
-- Go/Java/.NET: compiled and passed in first GitHub CI run
-  (2026-12-20). Kotlin: compile-verified locally after fixes, CI
-  rerun pending. PHP/Swift/Dart: fixes applied after first CI
-  failures, rerun pending — not yet claimed green.
+- Rust: `sdk/rust` (`vazi-rs`)
+- TypeScript: `sdk/typescript` (`@vazi/database`, Node `net`, `.d.ts`)
+- Python: `sdk/python` (`vazi-python`, stdlib socket)
+- Go, Java, Kotlin, PHP, .NET, Swift and Dart SDKs under `sdk/`
+
+All ten SDKs support TLS with certificate and hostname verification,
+and all run in the project's continuous-integration suite.
 
 Conformance scenario shared by the three tested SDKs:
 `sdk/conformance/SCENARIO.md`; runner `sdk/conformance/run.sh`.

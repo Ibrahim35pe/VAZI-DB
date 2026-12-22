@@ -207,7 +207,7 @@ a/v6klhAa1MXlq/wl34=
         }
         u16(1)
         str("vazi")
-        str("0.1.0")
+        str("3.0.0")
         str("default")
         buf.append(0) // activeRevision: none
         buf.append(0) // authRequired: false

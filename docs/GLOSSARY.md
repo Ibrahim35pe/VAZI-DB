@@ -28,8 +28,7 @@ Arabic. تعريفات مبسطة للمصطلحات المستخدمة في Vaz
 | **Change feed** | A resumable stream of changes, translated to each subscriber's pinned revision. | بث تغييرات قابل للاستئناف، مترجم لنسخة كل مشترك |
 | **Lineage** | Per-field record of who wrote a value, when, and under which revision. | تتبع أصل كل قيمة: من كتبها ومتى وبأي نسخة مخطط |
 | **Data-quality contract** | A declared rule (non-null, unique, range, freshness…) evaluated against live data. | عقد جودة بيانات: قاعدة معلنة تُفحص على البيانات الحية |
-| **Epsilon (ε)** | The Data Twin's measurable privacy budget: smaller means stronger privacy, less statistical utility. DP-style accounting, not a formal DP guarantee. | ميزانية الخصوصية القابلة للقياس في التوأم الصناعي |
-| **Honest label** | Vazi's rule that unbuilt/untested/partial features are labelled as such everywhere. | قاعدة الصراحة: كل ما لم يُبنَ أو يُختبر يُسمّى باسمه |
+| **Epsilon (ε)** | The Data Twin's measurable privacy budget: smaller means stronger privacy, less statistical utility. | ميزانية الخصوصية القابلة للقياس في التوأم الصناعي |
 
 See also: [ARCHITECTURE.md](ARCHITECTURE.md),
 [SCHEMA_EVOLUTION.md](SCHEMA_EVOLUTION.md),

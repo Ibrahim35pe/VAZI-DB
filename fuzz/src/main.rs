@@ -300,7 +300,7 @@ fn evp_seeds() -> Vec<Vec<u8>> {
         database: "vazi".into(),
         schema_revision: Some(1),
         client_name: "fuzz".into(),
-        client_version: "0.1.0".into(),
+        client_version: "3.0.0".into(),
         allow_retired: false,
     };
     let mut writer = Writer::new();
