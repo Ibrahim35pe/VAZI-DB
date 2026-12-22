@@ -204,7 +204,18 @@ pub fn build_router(config: &ServerConfig) -> Result<Option<Arc<ShardRouter>>> {
         config.shard_virtual_nodes,
         &member_ids,
     )?;
+    let tls = if config.shard_tls_configured() {
+        Some(std::sync::Arc::new(crate::shard_router::ShardTls::load(
+            config.shard_tls_ca.as_deref().unwrap(),
+            config.shard_tls_cert.as_deref().unwrap(),
+            config.shard_tls_key.as_deref().unwrap(),
+            config.shard_tls_server_name.clone(),
+        )?))
+    } else {
+        None
+    };
     let options = ShardRouterOptions {
+        tls,
         secret: resolve_shard_secret(config)?,
         rpc_timeout: Duration::from_millis(config.shard_rpc_timeout_ms),
         max_scatter_rows: config.shard_max_scatter_rows,

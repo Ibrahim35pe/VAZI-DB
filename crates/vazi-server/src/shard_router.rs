@@ -96,11 +96,18 @@
 //! duplication across legs nor per-shard `OFFSET` can corrupt a
 //! merge. That leg materialises the node's matching rows before
 //! filtering; a hash-predicate pushdown into the engine is a later
-//! optimisation, not a correctness gap. Transport is
-//! plaintext TCP with an optional shared secret, with exactly the
-//! limits WP-6 documents for its channel (a gate on a trusted
-//! network, not encryption or per-node identity; mTLS is WP-1/WP-2
-//! territory). Proof level: loopback / one host.
+//! optimisation, not a correctness gap. Transport is plaintext
+//! TCP with an optional shared secret by default, or mTLS when
+//! `shard_tls_ca`/`shard_tls_cert`/`shard_tls_key` are configured
+//! (see [`ShardTls`]): the coordinator verifies each node's
+//! certificate against the CA and the expected server name, and
+//! the node requires a client certificate chaining to the same
+//! CA, so a connection without a valid certificate — or with one
+//! from another CA — fails the handshake before any frame is
+//! read. The shared secret remains available as an additional
+//! gate on top. Without shard TLS the channel keeps exactly the
+//! limits WP-6 documents (a gate on a trusted network, not
+//! encryption). Proof level: loopback / one host.
 //!
 //! Integration status
 //! ----------------------------------------------------------------
@@ -359,12 +366,67 @@ pub struct ShardedTable {
     pub columns: Vec<String>,
 }
 
+/// mTLS for the shard channel, coordinator side: the client
+/// config (CA roots + coordinator client certificate) plus the
+/// server name node certificates are verified against. `None`
+/// server name = the host part of each member address, so node
+/// certificates need that host/IP as a SAN; set a name when every
+/// node certificate carries one shared DNS name.
+#[derive(Clone)]
+pub struct ShardTls {
+    client: Arc<rustls::ClientConfig>,
+    server_name: Option<String>,
+}
+
+impl std::fmt::Debug for ShardTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardTls")
+            .field("server_name", &self.server_name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ShardTls {
+    /// Load from PEM files: CA bundle verifying node certificates,
+    /// and this coordinator's client certificate + key.
+    pub fn load(
+        ca_path: &std::path::Path,
+        cert_path: &std::path::Path,
+        key_path: &std::path::Path,
+        server_name: Option<String>,
+    ) -> Result<ShardTls> {
+        Ok(ShardTls {
+            client: crate::tls::load_client_config(ca_path, cert_path, key_path)?,
+            server_name,
+        })
+    }
+
+    fn server_name_for(&self, member: &ShardMember) -> String {
+        if let Some(name) = &self.server_name {
+            return name.clone();
+        }
+        member
+            .addr
+            .rsplit_once(':')
+            .map(|(host, _)| {
+                host.trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .to_string()
+            })
+            .unwrap_or_else(|| member.addr.clone())
+    }
+}
+
 /// Router tuning. Defaults mirror WP-6 where applicable.
 #[derive(Debug, Clone)]
 pub struct ShardRouterOptions {
     /// Shared secret presented to shard nodes; `None` = open
-    /// (loopback development only, same caveat as WP-6).
+    /// (loopback development only, same caveat as WP-6). With
+    /// `tls` set it is an additional gate on top of mTLS.
     pub secret: Option<String>,
+    /// mTLS to shard nodes; `None` = plaintext TCP (the historical
+    /// behaviour, loopback/trusted-network only).
+    pub tls: Option<Arc<ShardTls>>,
     /// Connect + per-RPC IO timeout.
     pub rpc_timeout: Duration,
     /// Cap on rows a scatter-gather without `LIMIT` may return;
@@ -380,6 +442,7 @@ impl Default for ShardRouterOptions {
     fn default() -> Self {
         Self {
             secret: None,
+            tls: None,
             rpc_timeout: Duration::from_secs(5),
             max_scatter_rows: 10_000,
             allow_partial_scatter: false,
@@ -650,7 +713,7 @@ fn protocol(msg: &str) -> VaziError {
     )
 }
 
-fn write_frame(stream: &mut TcpStream, payload: &[u8]) -> Result<()> {
+fn write_frame(stream: &mut (impl Write + ?Sized), payload: &[u8]) -> Result<()> {
     if payload.len() > MAX_FRAME_BYTES {
         return Err(VaziError::new(
             ErrorCode::PayloadTooLarge,
@@ -666,7 +729,7 @@ fn write_frame(stream: &mut TcpStream, payload: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn read_frame(stream: &mut TcpStream) -> Result<Vec<u8>> {
+fn read_frame(stream: &mut (impl Read + ?Sized)) -> Result<Vec<u8>> {
     let mut header = [0u8; 4];
     stream.read_exact(&mut header)?;
     let len = u32::from_be_bytes(header) as usize;
@@ -1147,8 +1210,16 @@ fn merge_cmp_nullable(
 #[derive(Debug, Clone, Default)]
 pub struct ShardSqlNodeOptions {
     /// Shared secret clients must present; `None` = open
-    /// (loopback development only — see module docs).
+    /// (loopback development only — see module docs). With `tls`
+    /// set it is an additional gate on top of mTLS.
     pub secret: Option<String>,
+    /// mTLS server config: when set, every connection must
+    /// complete a TLS handshake presenting a client certificate
+    /// chaining to the configured CA (build it with
+    /// `crate::tls::load_server_config_with_client_auth(.., true)`);
+    /// plaintext or wrongly-certificated connections are refused
+    /// before any frame is read. `None` = plaintext TCP.
+    pub tls: Option<Arc<rustls::ServerConfig>>,
     /// Fence sidecar file, WP-6 format (`"{epoch}\n"`, e.g. the
     /// node's `shard-fence.txt`). Loaded at start, re-read before
     /// every statement (so fencing raised through the WP-6 endpoint
@@ -1166,6 +1237,7 @@ pub struct ShardSqlNode {
     id: NodeId,
     db: Arc<VaziDb>,
     secret: Option<String>,
+    tls: Option<Arc<rustls::ServerConfig>>,
     fence_file: Option<PathBuf>,
     fenced_epoch: AtomicU64,
 }
@@ -1186,6 +1258,7 @@ impl ShardSqlNode {
             id: id.into(),
             db,
             secret: options.secret,
+            tls: options.tls,
             fence_file: options.fence_file,
             fenced_epoch: AtomicU64::new(fence),
         })
@@ -1193,6 +1266,11 @@ impl ShardSqlNode {
 
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// True when this node requires mTLS from coordinators.
+    pub fn tls_enabled(&self) -> bool {
+        self.tls.is_some()
     }
 
     pub fn db(&self) -> &Arc<VaziDb> {
@@ -1504,14 +1582,18 @@ impl ShardSqlServer {
                 match listener.accept() {
                     Ok((stream, _peer)) => {
                         if active.load(Ordering::SeqCst) >= max_connections {
-                            let mut stream = stream;
-                            let _ = write_frame(
-                                &mut stream,
-                                &error_payload(&VaziError::new(
-                                    ErrorCode::RateLimited,
-                                    "shard SQL node connection limit reached",
-                                )),
-                            );
+                            if node.tls.is_none() {
+                                let mut stream = stream;
+                                let _ = write_frame(
+                                    &mut stream,
+                                    &error_payload(&VaziError::new(
+                                        ErrorCode::RateLimited,
+                                        "shard SQL node connection limit reached",
+                                    )),
+                                );
+                            }
+                            // With mTLS there is no plaintext frame
+                            // to send; dropping is the refusal.
                             continue;
                         }
                         active.fetch_add(1, Ordering::SeqCst);
@@ -1561,10 +1643,27 @@ impl Drop for ShardSqlServer {
     }
 }
 
-fn serve_sql_connection(mut stream: TcpStream, node: &Arc<ShardSqlNode>, io_timeout: Duration) {
+fn serve_sql_connection(stream: TcpStream, node: &Arc<ShardSqlNode>, io_timeout: Duration) {
     stream.set_nodelay(true).ok();
     stream.set_read_timeout(Some(io_timeout)).ok();
     stream.set_write_timeout(Some(io_timeout)).ok();
+    // With mTLS configured the handshake (including the required
+    // client certificate) must succeed before any frame is read;
+    // plaintext and wrong-CA connections die here.
+    let mut stream = match &node.tls {
+        Some(config) => match crate::tls::ConnStream::accept_tls(stream, config.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                crate::log(
+                    "warn",
+                    "shard_node_tls_rejected",
+                    &format!("node={} error={}", node.id, e.message),
+                );
+                return;
+            }
+        },
+        None => crate::tls::ConnStream::plain(stream),
+    };
     let mut session = node.new_session();
     loop {
         let payload = match read_frame(&mut stream) {
@@ -1600,12 +1699,17 @@ struct NodeExecResult {
 /// theirs open so engine transaction state persists.
 struct NodeConn {
     member: ShardMember,
-    stream: TcpStream,
+    stream: crate::tls::ClientConnStream,
     secret: Option<String>,
 }
 
 impl NodeConn {
-    fn connect(member: &ShardMember, secret: Option<&str>, timeout: Duration) -> Result<NodeConn> {
+    fn connect(
+        member: &ShardMember,
+        secret: Option<&str>,
+        tls: Option<&ShardTls>,
+        timeout: Duration,
+    ) -> Result<NodeConn> {
         let addrs: Vec<std::net::SocketAddr> = member
             .addr
             .to_socket_addrs()
@@ -1640,6 +1744,15 @@ impl NodeConn {
         stream.set_nodelay(true).ok();
         stream.set_read_timeout(Some(timeout)).ok();
         stream.set_write_timeout(Some(timeout)).ok();
+        let stream = match tls {
+            Some(tls) => crate::tls::ClientConnStream::connect_tls(
+                stream,
+                tls.client.clone(),
+                &tls.server_name_for(member),
+            )
+            .map_err(|e| unavailable(member, &format!("mTLS handshake failed: {}", e.message)))?,
+            None => crate::tls::ClientConnStream::plain(stream),
+        };
         Ok(NodeConn {
             member: member.clone(),
             stream,
@@ -2988,6 +3101,7 @@ impl ShardRouter {
         let mut conn = NodeConn::connect(
             member,
             self.options.secret.as_deref(),
+            self.options.tls.as_deref(),
             self.options.rpc_timeout,
         )?;
         let fenced = conn.hello()?;
@@ -3028,6 +3142,7 @@ impl ShardRouter {
         let mut conn = NodeConn::connect(
             member,
             self.options.secret.as_deref(),
+            self.options.tls.as_deref(),
             self.options.rpc_timeout,
         )?;
         conn.exec(epoch, sql, params, shard_filter, max_rows)
@@ -3606,6 +3721,7 @@ impl ShardRouterSession {
                 let mut conn = NodeConn::connect(
                     member,
                     self.router.options.secret.as_deref(),
+                    self.router.options.tls.as_deref(),
                     self.router.options.rpc_timeout,
                 )?;
                 conn.exec(epoch, "BEGIN", &[], None, None)?;

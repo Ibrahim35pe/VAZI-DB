@@ -283,8 +283,23 @@ pub struct ServerConfig {
     pub shard_tables: Option<String>,
     /// Shared shard secret (env `VAZI_SHARD_SECRET` only, never
     /// the config file). A gate on a trusted network, not
-    /// encryption: the shard channel is plaintext TCP.
+    /// encryption; with shard mTLS configured it is an
+    /// additional gate on top.
     pub shard_secret: Option<String>,
+    /// Shard-channel mTLS (coordinator and node side): CA bundle
+    /// both sides verify against, this process's certificate and
+    /// key (node: its server certificate; coordinator: its client
+    /// certificate). All three or none. With them set, the
+    /// coordinator verifies node certificates and the node
+    /// requires a client certificate chaining to the CA, so the
+    /// shard channel is encrypted and mutually authenticated and
+    /// may cross untrusted networks.
+    pub shard_tls_ca: Option<PathBuf>,
+    pub shard_tls_cert: Option<PathBuf>,
+    pub shard_tls_key: Option<PathBuf>,
+    /// Coordinator side: server name node certificates are
+    /// verified against (default: each member's host).
+    pub shard_tls_server_name: Option<String>,
     /// File holding the shared shard secret (alternative to
     /// env `VAZI_SHARD_SECRET`).
     pub shard_secret_file: Option<PathBuf>,
@@ -379,6 +394,10 @@ impl Default for ServerConfig {
             shard_virtual_nodes: 128,
             shard_tables: None,
             shard_secret: None,
+            shard_tls_ca: None,
+            shard_tls_cert: None,
+            shard_tls_key: None,
+            shard_tls_server_name: None,
             shard_secret_file: None,
             shard_rpc_timeout_ms: 5000,
             shard_max_scatter_rows: 10_000,
@@ -615,6 +634,12 @@ impl ServerConfig {
             }
             "shard_tables" => self.shard_tables = Some(value.to_string()),
             "shard_secret_file" => self.shard_secret_file = Some(PathBuf::from(value)),
+            "shard_tls_ca" => self.shard_tls_ca = Some(PathBuf::from(value)),
+            "shard_tls_cert" => self.shard_tls_cert = Some(PathBuf::from(value)),
+            "shard_tls_key" => self.shard_tls_key = Some(PathBuf::from(value)),
+            "shard_tls_server_name" => {
+                self.shard_tls_server_name = Some(value.to_string())
+            }
             "shard_secret" => {
                 return Err(VaziError::invalid(
                     "shard_secret must come from VAZI_SHARD_SECRET or shard_secret_file, not the config file",
@@ -743,6 +768,10 @@ impl ServerConfig {
             ("VAZI_SHARD_VIRTUAL_NODES", "shard_virtual_nodes"),
             ("VAZI_SHARD_TABLES", "shard_tables"),
             ("VAZI_SHARD_SECRET_FILE", "shard_secret_file"),
+            ("VAZI_SHARD_TLS_CA", "shard_tls_ca"),
+            ("VAZI_SHARD_TLS_CERT", "shard_tls_cert"),
+            ("VAZI_SHARD_TLS_KEY", "shard_tls_key"),
+            ("VAZI_SHARD_TLS_SERVER_NAME", "shard_tls_server_name"),
             ("VAZI_SHARD_RPC_TIMEOUT_MS", "shard_rpc_timeout_ms"),
             ("VAZI_SHARD_MAX_SCATTER_ROWS", "shard_max_scatter_rows"),
             (
@@ -793,6 +822,11 @@ impl ServerConfig {
         host.parse::<std::net::IpAddr>()
             .map(|ip| ip.is_loopback())
             .unwrap_or(false)
+    }
+
+    /// Shard-channel mTLS is fully configured (CA + cert + key).
+    pub fn shard_tls_configured(&self) -> bool {
+        self.shard_tls_ca.is_some() && self.shard_tls_cert.is_some() && self.shard_tls_key.is_some()
     }
 
     /// TLS will be configured for the client listeners.
@@ -1076,13 +1110,14 @@ impl ServerConfig {
             if let Some(tables) = &self.shard_tables {
                 shard_wiring::parse_shard_tables(tables)?;
             }
-            // Plaintext shard channel: a non-loopback member
+            // Plaintext shard channel (no shard mTLS): a non-loopback member
             // without a shared secret is refused unless the
             // operator explicitly opted into insecure remote
             // plaintext (trusted private network). With a secret
             // it is still plaintext data — startup logs that.
             let has_secret = self.shard_secret.is_some() || self.shard_secret_file.is_some();
-            if !has_secret && !self.allow_insecure_plaintext_remote {
+            if !has_secret && !self.shard_tls_configured() && !self.allow_insecure_plaintext_remote
+            {
                 for member in &members {
                     let host = member
                         .addr
@@ -1098,13 +1133,33 @@ impl ServerConfig {
                 }
             }
         }
+        {
+            let shard_tls_parts = [
+                self.shard_tls_ca.is_some(),
+                self.shard_tls_cert.is_some(),
+                self.shard_tls_key.is_some(),
+            ];
+            if shard_tls_parts.iter().any(|set| *set) && !shard_tls_parts.iter().all(|set| *set) {
+                return Err(VaziError::invalid(
+                    "shard mTLS needs all of shard_tls_ca, shard_tls_cert and shard_tls_key (or none for plaintext)",
+                ));
+            }
+            if self.shard_tls_server_name.is_some() && !self.shard_tls_configured() {
+                return Err(VaziError::invalid(
+                    "shard_tls_server_name is set but shard mTLS is not configured (shard_tls_ca/cert/key)",
+                ));
+            }
+        }
         if let Some(listen) = &self.shard_node_listen {
             let host = listen
                 .rsplit_once(':')
                 .map(|(host, _)| host)
                 .unwrap_or(listen.as_str());
             let has_secret = self.shard_secret.is_some() || self.shard_secret_file.is_some();
-            if !Self::host_is_loopback(host) && !self.allow_insecure_plaintext_remote {
+            if !Self::host_is_loopback(host)
+                && !self.shard_tls_configured()
+                && !self.allow_insecure_plaintext_remote
+            {
                 return Err(VaziError::invalid(format!(
                     "refusing to start: shard_node_listen {listen:?} is not loopback and the shard SQL channel is plaintext TCP (the shared secret is a gate, not encryption), so anyone on the path could read routed SQL/data and a secret holder gets full SQL access to this node's database. Bind a loopback/private address reachable only by coordinators, or — only on a trusted private network — explicitly set allow_insecure_plaintext_remote = true{}",
                     if has_secret {
@@ -1114,7 +1169,7 @@ impl ServerConfig {
                     }
                 )));
             }
-            if !Self::host_is_loopback(host) && !has_secret {
+            if !Self::host_is_loopback(host) && !has_secret && !self.shard_tls_configured() {
                 return Err(VaziError::invalid(format!(
                     "refusing to start: shard_node_listen {listen:?} is not loopback and no shard secret is configured, so anyone who can reach it gets full SQL access to this node's database. Set VAZI_SHARD_SECRET / shard_secret_file"
                 )));
@@ -2018,7 +2073,7 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
                     .join(",")
             ),
         );
-        if !remote.is_empty() {
+        if !remote.is_empty() && !config.shard_tls_configured() {
             log(
                 "warn",
                 "shard_channel_plaintext_remote",
@@ -2041,11 +2096,22 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
                     ),
                 );
             }
+            let node_tls = if config.shard_tls_configured() {
+                Some(tls::load_server_config_with_client_auth(
+                    config.shard_tls_cert.as_deref().unwrap(),
+                    config.shard_tls_key.as_deref().unwrap(),
+                    config.shard_tls_ca.as_deref(),
+                    true,
+                )?)
+            } else {
+                None
+            };
             let node = Arc::new(shard_router::ShardSqlNode::new(
                 node_id.clone(),
                 db.clone(),
                 shard_router::ShardSqlNodeOptions {
                     secret,
+                    tls: node_tls,
                     fence_file: Some(config.data_dir.join("shard-fence.txt")),
                 },
             )?);
@@ -2061,7 +2127,12 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
             log(
                 "info",
                 "shard_node_listening",
-                &format!("node={node_id} addr={} database={}", server.addr(), db_name),
+                &format!(
+                    "node={node_id} addr={} database={} mtls={}",
+                    server.addr(),
+                    db_name,
+                    config.shard_tls_configured()
+                ),
             );
             Some(server)
         }

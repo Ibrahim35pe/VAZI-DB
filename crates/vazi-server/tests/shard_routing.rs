@@ -67,6 +67,7 @@ impl TestNode {
                             db,
                             ShardSqlNodeOptions {
                                 secret: Some(SECRET.to_string()),
+                                tls: None,
                                 fence_file: Some(self.dir.join("shard-fence.txt")),
                             },
                         )

@@ -87,9 +87,12 @@ distributed database, and not an analytical engine.
   scatter-gather with an explicit row cap; there is no Raft group
   per shard. Routing covers the primary database only, is refused
   in combination with consensus/replication modes, table/column
-  grants are not enforced on shard nodes, and the shard channel
-  is plaintext TCP with an optional shared secret (trusted
-  network only). This is not a Spanner/CockroachDB-class
+  grants are not enforced on shard nodes. The SQL shard channel
+  supports mTLS since 2026-12-22 (`shard_tls_ca/cert/key`, see
+  docs/SHARD_MTLS_2026-12-22.md); without it the channel is
+  plaintext TCP with an optional shared secret (trusted network
+  only), and the WP-6 KV channel in vazi-cluster is still
+  plaintext. This is not a Spanner/CockroachDB-class
   distributed SQL claim.
 - Users, tokens, audit log and streaming blobs are **node-local**
   (not replicated by consensus). Multi-database mode is refused in

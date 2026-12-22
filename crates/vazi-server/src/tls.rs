@@ -282,7 +282,7 @@ pub fn cert_subject_cn(der: &[u8]) -> Option<String> {
 }
 
 /// Extract DER blocks of one PEM label type.
-pub(crate) fn pem_blocks(pem: &str, label: &str) -> Vec<Vec<u8>> {
+pub fn pem_blocks(pem: &str, label: &str) -> Vec<Vec<u8>> {
     let begin = format!("-----BEGIN {label}-----");
     let end = format!("-----END {label}-----");
     let mut out = Vec::new();
@@ -411,6 +411,140 @@ pub fn load_server_config_with_client_auth(
     let config = builder
         .with_single_cert(certs, key)
         .map_err(|e| VaziError::invalid(format!("TLS certificate/key rejected: {e}")))?;
+    Ok(Arc::new(config))
+}
+
+/// Client-side connection stream: plain TCP or TLS over TCP
+/// (coordinator -> shard node, standby -> primary style clients).
+pub enum ClientConnStream {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl ClientConnStream {
+    pub fn plain(stream: TcpStream) -> Self {
+        ClientConnStream::Plain(stream)
+    }
+
+    /// Wrap a connected socket in TLS and complete the handshake.
+    /// The server certificate is verified against the config's CA
+    /// roots and `server_name`; the config's client certificate
+    /// (mTLS) is presented when the server asks for one.
+    pub fn connect_tls(
+        stream: TcpStream,
+        config: Arc<rustls::ClientConfig>,
+        server_name: &str,
+    ) -> Result<Self> {
+        let name =
+            rustls::pki_types::ServerName::try_from(server_name.to_string()).map_err(|e| {
+                VaziError::invalid(format!("invalid TLS server name {server_name:?}: {e}"))
+            })?;
+        let conn = rustls::ClientConnection::new(config, name)
+            .map_err(|e| VaziError::new(ErrorCode::Io, format!("TLS setup failed: {e}")))?;
+        let mut tls = rustls::StreamOwned::new(conn, stream);
+        tls.conn
+            .complete_io(&mut tls.sock)
+            .map_err(|e| VaziError::new(ErrorCode::Io, format!("TLS handshake failed: {e}")))?;
+        Ok(ClientConnStream::Tls(Box::new(tls)))
+    }
+
+    pub fn is_tls(&self) -> bool {
+        matches!(self, ClientConnStream::Tls(_))
+    }
+}
+
+impl Read for ClientConnStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            ClientConnStream::Plain(s) => s.read(buf),
+            ClientConnStream::Tls(t) => t.read(buf),
+        }
+    }
+}
+
+impl Write for ClientConnStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            ClientConnStream::Plain(s) => s.write(buf),
+            ClientConnStream::Tls(t) => t.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            ClientConnStream::Plain(s) => s.flush(),
+            ClientConnStream::Tls(t) => t.flush(),
+        }
+    }
+}
+
+fn load_certs(path: &Path, what: &str) -> Result<Vec<CertificateDer<'static>>> {
+    let pem = std::fs::read_to_string(path).map_err(|e| {
+        VaziError::new(
+            ErrorCode::Io,
+            format!("cannot read {what} {}: {e}", path.display()),
+        )
+    })?;
+    let certs: Vec<CertificateDer<'static>> = pem_blocks(&pem, "CERTIFICATE")
+        .into_iter()
+        .map(CertificateDer::from)
+        .collect();
+    if certs.is_empty() {
+        return Err(VaziError::invalid(format!(
+            "no CERTIFICATE block in {what} {}",
+            path.display()
+        )));
+    }
+    Ok(certs)
+}
+
+fn load_key(path: &Path, what: &str) -> Result<PrivateKeyDer<'static>> {
+    let pem = std::fs::read_to_string(path).map_err(|e| {
+        VaziError::new(
+            ErrorCode::Io,
+            format!("cannot read {what} {}: {e}", path.display()),
+        )
+    })?;
+    let key = ["PRIVATE KEY", "EC PRIVATE KEY", "RSA PRIVATE KEY"]
+        .iter()
+        .find_map(|label| pem_blocks(&pem, label).into_iter().next())
+        .ok_or_else(|| {
+            VaziError::invalid(format!(
+                "no PRIVATE KEY block in {what} {} (expected PKCS#8/EC/RSA PEM)",
+                path.display()
+            ))
+        })?;
+    PrivateKeyDer::try_from(key)
+        .map_err(|e| VaziError::invalid(format!("invalid {what} {}: {e}", path.display())))
+}
+
+/// Load a rustls client config for mTLS: server certificates must
+/// chain to `ca_path` (and match the server name given at connect
+/// time), and `cert_path`/`key_path` are presented as the client
+/// certificate. There is no skip-verify mode.
+pub fn load_client_config(
+    ca_path: &Path,
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<Arc<rustls::ClientConfig>> {
+    let mut roots = rustls::RootCertStore::empty();
+    for der in load_certs(ca_path, "TLS CA")? {
+        roots.add(der).map_err(|e| {
+            VaziError::invalid(format!(
+                "invalid CA certificate in {}: {e}",
+                ca_path.display()
+            ))
+        })?;
+    }
+    let certs = load_certs(cert_path, "TLS client certificate")?;
+    let key = load_key(key_path, "TLS client private key")?;
+    #[allow(deprecated)] // ring provider, same as the server side
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| VaziError::internal(format!("TLS config failed: {e}")))?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(certs, key)
+        .map_err(|e| VaziError::invalid(format!("TLS client certificate/key rejected: {e}")))?;
     Ok(Arc::new(config))
 }
 
