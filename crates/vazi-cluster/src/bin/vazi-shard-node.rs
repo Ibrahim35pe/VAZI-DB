@@ -5,6 +5,7 @@
 //!
 //! Usage:
 //!   vazi-shard-node --id <node-id> --dir <data-dir> [--addr host:port]
+//!                   [--tls-ca <ca.pem> --tls-cert <cert.pem> --tls-key <key.pem>]
 //!                   [--allow-insecure-plaintext-remote]
 //!
 //! `--addr` defaults to `127.0.0.1:0` (free loopback port). The
@@ -13,13 +14,21 @@
 //! `VAZI_SHARD_SECRET` environment variable (never argv, so it does
 //! not leak into process listings). A non-loopback `--addr`
 //! without a secret refuses to start (open plaintext RPC) unless
-//! `--allow-insecure-plaintext-remote` is given explicitly. Runs
-//! until killed; data and the persisted epoch fence survive
-//! restart on the same `--dir`.
+//! `--allow-insecure-plaintext-remote` is given explicitly.
+//!
+//! mTLS (all-or-none): `--tls-ca/--tls-cert/--tls-key`, or the
+//! `VAZI_CLUSTER_TLS_CA/CERT/KEY` environment variables when no
+//! flags are given. Partial configuration refuses to start (never
+//! a silent plaintext fallback); with mTLS the node requires a
+//! coordinator client certificate chaining to the CA, a
+//! non-loopback bind needs no secret/override, and a configured
+//! secret stays as an additional gate. Runs until killed; data
+//! and the persisted epoch fence survive restart on the same
+//! `--dir`.
 
 use std::io::Write;
 use std::path::PathBuf;
-use vazi_cluster::{Node, ShardNodeServer, ShardNodeServerOptions};
+use vazi_cluster::{ClusterTlsConfig, Node, ShardNodeServer, ShardNodeServerOptions};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -27,6 +36,9 @@ fn main() {
     let mut dir: Option<PathBuf> = None;
     let mut addr = "127.0.0.1:0".to_string();
     let mut allow_insecure_plaintext_remote = false;
+    let mut tls_ca: Option<PathBuf> = None;
+    let mut tls_cert: Option<PathBuf> = None;
+    let mut tls_key: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--allow-insecure-plaintext-remote" {
@@ -43,6 +55,9 @@ fn main() {
                     addr = v;
                 }
             }
+            "--tls-ca" => tls_ca = value.map(PathBuf::from),
+            "--tls-cert" => tls_cert = value.map(PathBuf::from),
+            "--tls-key" => tls_key = value.map(PathBuf::from),
             other => {
                 eprintln!("unknown argument {other:?}");
                 std::process::exit(2);
@@ -52,7 +67,7 @@ fn main() {
     }
     let (Some(id), Some(dir)) = (id, dir) else {
         eprintln!(
-            "usage: vazi-shard-node --id <node-id> --dir <data-dir> [--addr host:port] [--allow-insecure-plaintext-remote]"
+            "usage: vazi-shard-node --id <node-id> --dir <data-dir> [--addr host:port] [--tls-ca <ca.pem> --tls-cert <cert.pem> --tls-key <key.pem>] [--allow-insecure-plaintext-remote]"
         );
         std::process::exit(2);
     };
@@ -63,11 +78,27 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // mTLS: flags win; environment only when no TLS flag was
+    // given. All-or-none either way — partial config is a clear
+    // startup error, never plaintext.
+    let tls = if tls_ca.is_some() || tls_cert.is_some() || tls_key.is_some() {
+        ClusterTlsConfig::from_parts(tls_ca, tls_cert, tls_key, None)
+    } else {
+        ClusterTlsConfig::from_env()
+    };
+    let tls = match tls {
+        Ok(tls) => tls,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
     let options = ShardNodeServerOptions {
         secret: std::env::var("VAZI_SHARD_SECRET")
             .ok()
             .filter(|s| !s.is_empty()),
         allow_insecure_plaintext_remote,
+        tls,
         ..ShardNodeServerOptions::default()
     };
     let server = match ShardNodeServer::start(node, &addr, options) {

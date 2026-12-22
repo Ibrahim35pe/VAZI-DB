@@ -361,6 +361,10 @@ pub struct ReplicationRuntime {
     notify: (Mutex<u64>, Condvar),
     shutdown: AtomicBool,
     listener_shutdown: Mutex<Option<Arc<AtomicBool>>>,
+    /// Failed standby-auth attempts per (peer IP, standby id),
+    /// fixed 60s window: online secret guessing and audit-log
+    /// flooding from the replication port are bounded.
+    auth_failures: Mutex<HashMap<String, (u64, u32)>>,
     follower_socket: Mutex<Option<TcpStream>>,
     joins: Mutex<Vec<std::thread::JoinHandle<()>>>,
     shared: Mutex<Option<Weak<Shared>>>,
@@ -531,8 +535,26 @@ fn read_frame_capped(stream: &mut impl Read, cap: usize) -> std::io::Result<Opti
             format!("invalid replication frame length {len}"),
         ));
     }
-    let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload)?;
+    // Grow with bytes actually received: the announced length is
+    // unauthenticated on the primary listener (and only
+    // semi-trusted on the follower side), so it must not force a
+    // full-size allocation up front.
+    let mut payload = Vec::with_capacity(len.min(64 * 1024));
+    let mut chunk = [0u8; 64 * 1024];
+    while payload.len() < len {
+        let want = (len - payload.len()).min(chunk.len());
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "replication frame truncated",
+                ))
+            }
+            Ok(n) => payload.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
     Ok(Some(payload))
 }
 
@@ -735,6 +757,7 @@ impl ReplicationRuntime {
             notify: (Mutex::new(0), Condvar::new()),
             shutdown: AtomicBool::new(false),
             listener_shutdown: Mutex::new(None),
+            auth_failures: Mutex::new(HashMap::new()),
             follower_socket: Mutex::new(None),
             joins: Mutex::new(Vec::new()),
             shared: Mutex::new(None),
@@ -1432,10 +1455,30 @@ fn build_tls_client(config: &ServerConfig) -> Result<Option<Arc<rustls::ClientCo
     }
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = rustls::ClientConfig::builder_with_provider(provider)
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
-        .map_err(|e| VaziError::internal(format!("TLS client config failed: {e}")))?
-        .with_root_certificates(roots);
+        .map_err(|e| VaziError::internal(format!("TLS client config failed: {e}")))?;
+    // Optional CRL revocation checking for the primary's
+    // certificate (fail closed on listed/unknown/expired status).
+    let builder = match &config.replication_tls_crl {
+        None => builder.with_root_certificates(roots),
+        Some(crl_path) => {
+            let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider,
+            )
+            .with_crls(crate::tls::load_crls(crl_path)?)
+            .enforce_revocation_expiration()
+            .build()
+            .map_err(|e| {
+                VaziError::invalid(format!(
+                    "replication TLS CRL bundle {} rejected: {e}",
+                    crl_path.display()
+                ))
+            })?;
+            builder.with_webpki_verifier(verifier)
+        }
+    };
     let client = match (&config.replication_tls_cert, &config.replication_tls_key) {
         (Some(cert_path), Some(key_path)) => {
             let cert_pem = std::fs::read_to_string(cert_path)?;
@@ -1881,6 +1924,13 @@ impl ReplicationRuntime {
                 return;
             }
         };
+        if self.auth_rate_limited(peer, &id) {
+            let _ = send_error_frame(
+                conn,
+                "too many failed authentication attempts; try again in a minute",
+            );
+            return;
+        }
         let record = self.registry.lock().unwrap().get(&id).cloned();
         let authorized = record
             .as_ref()
@@ -1893,6 +1943,7 @@ impl ReplicationRuntime {
             })
             .unwrap_or(false);
         if !authorized {
+            self.record_auth_failure(peer, &id);
             self.audit(
                 &id,
                 "status_probe",
@@ -1958,6 +2009,13 @@ impl ReplicationRuntime {
                 return;
             }
         };
+        if self.auth_rate_limited(peer, &id) {
+            let _ = send_error_frame(
+                conn,
+                "too many failed authentication attempts; try again in a minute",
+            );
+            return;
+        }
         // Only a registered standby may fence this node, and only
         // with a strictly higher epoch.
         let authorized = {
@@ -1970,6 +2028,7 @@ impl ReplicationRuntime {
                 .unwrap_or(false)
         };
         if !authorized {
+            self.record_auth_failure(peer, &id);
             self.audit(
                 &id,
                 "fence",
@@ -2096,8 +2155,16 @@ impl ReplicationRuntime {
                 return;
             }
         };
+        if self.auth_rate_limited(peer, &hello.id) {
+            let _ = send_error_frame(
+                conn,
+                "too many failed authentication attempts; try again in a minute",
+            );
+            return;
+        }
         let record = self.registry.lock().unwrap().get(&hello.id).cloned();
         let Some(record) = record else {
+            self.record_auth_failure(peer, &hello.id);
             reject(
                 self,
                 conn,
@@ -2108,6 +2175,7 @@ impl ReplicationRuntime {
             return;
         };
         if !credential_matches(&record, &hello.secret) {
+            self.record_auth_failure(peer, &hello.id);
             reject(
                 self,
                 conn,
@@ -2620,6 +2688,49 @@ struct HelloDb {
     applied_seq: u64,
     applied_hash: String,
     has_base: bool,
+}
+
+/// Failed standby-auth attempts allowed per (peer IP, standby
+/// id) per minute before further attempts are refused outright.
+const MAX_REPLICATION_AUTH_FAILURES_PER_MINUTE: u32 = 10;
+
+impl ReplicationRuntime {
+    fn auth_failure_key(peer: &str, id: &str) -> String {
+        // Peer is `ip:port`; key on the IP so reconnecting from a
+        // fresh ephemeral port does not reset the bucket. The id
+        // is attacker-chosen: cap its contribution to the key.
+        let ip = peer.rsplit_once(':').map(|(ip, _)| ip).unwrap_or(peer);
+        let id: String = id.chars().take(64).collect();
+        format!("{ip}\u{1f}{id}")
+    }
+
+    /// True when this (peer, id) already exhausted its failed-auth
+    /// budget in the current minute window.
+    fn auth_rate_limited(&self, peer: &str, id: &str) -> bool {
+        let window = (now_micros() / 1_000_000 / 60) as u64;
+        let failures = self.auth_failures.lock().unwrap();
+        failures
+            .get(&Self::auth_failure_key(peer, id))
+            .map(|(start, count)| {
+                *start == window && *count >= MAX_REPLICATION_AUTH_FAILURES_PER_MINUTE
+            })
+            .unwrap_or(false)
+    }
+
+    fn record_auth_failure(&self, peer: &str, id: &str) {
+        let window = (now_micros() / 1_000_000 / 60) as u64;
+        let mut failures = self.auth_failures.lock().unwrap();
+        if failures.len() > 4096 {
+            failures.retain(|_, (start, _)| *start == window);
+        }
+        let entry = failures
+            .entry(Self::auth_failure_key(peer, id))
+            .or_insert((window, 0));
+        if entry.0 != window {
+            *entry = (window, 0);
+        }
+        entry.1 = entry.1.saturating_add(1);
+    }
 }
 
 fn credential_matches(record: &StandbyRecord, secret: &str) -> bool {
@@ -4052,6 +4163,18 @@ impl ReplicationRuntime {
             if fingerprint.len() != 64 || !fingerprint.chars().all(|c| c.is_ascii_hexdigit()) {
                 return Err(VaziError::invalid(
                     "cert_fingerprint must be a SHA-256 hex fingerprint (64 hex characters)",
+                ));
+            }
+        }
+        // Operator-supplied secrets get the same floor as the
+        // consensus shared secret: the credential check is a fast
+        // SHA-256 compare behind a failure rate limit, so a short
+        // secret is guessable. Generated secrets are 24 random
+        // bytes (48 hex chars).
+        if let Some(secret) = secret {
+            if !secret.is_empty() && secret.chars().count() < 16 {
+                return Err(VaziError::invalid(
+                    "standby secret must be at least 16 characters (or omit it to generate one)",
                 ));
             }
         }

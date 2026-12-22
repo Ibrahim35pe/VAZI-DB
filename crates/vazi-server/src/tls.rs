@@ -27,8 +27,12 @@
 //!   recorded (log + metrics). With `true`, connections without a
 //!   valid client certificate fail the handshake. Client
 //!   certificates authenticate the *connection*; user/token auth
-//!   still applies on top — mTLS does not replace it. There is no
-//!   CRL/OCSP checking (documented limit).
+//!   still applies on top — mTLS does not replace it. Optional CRL
+//!   revocation checking: `tls_client_crl` (PEM X.509 CRL bundle
+//!   from the client CA) rejects listed client certificates at
+//!   handshake time, failing closed on unknown status or an
+//!   expired CRL; CRLs load once at startup. There is no OCSP
+//!   checking (rustls has no OCSP client).
 //!
 //! Client verification modes (Rust SDK): system roots are *not*
 //! bundled; the SDK verifies against an operator-supplied CA bundle
@@ -302,6 +306,32 @@ pub fn pem_blocks(pem: &str, label: &str) -> Vec<Vec<u8>> {
     out
 }
 
+/// Load X.509 CRLs from a PEM bundle (`-----BEGIN X509 CRL-----`
+/// blocks). An empty bundle is a configuration error, never a
+/// silent no-revocation fallback.
+pub fn load_crls(
+    path: &Path,
+) -> Result<Vec<rustls::pki_types::CertificateRevocationListDer<'static>>> {
+    let pem = std::fs::read_to_string(path).map_err(|e| {
+        VaziError::new(
+            ErrorCode::Io,
+            format!("cannot read TLS CRL bundle {}: {e}", path.display()),
+        )
+    })?;
+    let crls: Vec<rustls::pki_types::CertificateRevocationListDer<'static>> =
+        pem_blocks(&pem, "X509 CRL")
+            .into_iter()
+            .map(rustls::pki_types::CertificateRevocationListDer::from)
+            .collect();
+    if crls.is_empty() {
+        return Err(VaziError::invalid(format!(
+            "no X509 CRL block in {} (expected PEM CRLs issued by the configured CA)",
+            path.display()
+        )));
+    }
+    Ok(crls)
+}
+
 /// Load a rustls server config from PEM cert chain + private key files.
 pub fn load_server_config(cert_path: &Path, key_path: &Path) -> Result<Arc<rustls::ServerConfig>> {
     load_server_config_with_client_auth(cert_path, key_path, None, false)
@@ -320,6 +350,32 @@ pub fn load_server_config_with_client_auth(
     key_path: &Path,
     client_ca_path: Option<&Path>,
     require_client_cert: bool,
+) -> Result<Arc<rustls::ServerConfig>> {
+    load_server_config_with_client_auth_crl(
+        cert_path,
+        key_path,
+        client_ca_path,
+        require_client_cert,
+        None,
+    )
+}
+
+/// Like [`load_server_config_with_client_auth`], plus optional
+/// CRL revocation checking for client certificates:
+/// `client_crl_path` is a PEM bundle of X.509 CRLs issued by the
+/// client CA(s). A presented certificate listed on a CRL is
+/// rejected at handshake time; unknown revocation status and
+/// expired CRLs fail closed (rustls/webpki defaults, expiration
+/// enforcement on). Requires `client_ca_path`. CRLs load once at
+/// startup — rotating one means restarting the server. There is
+/// no OCSP checking (rustls has no OCSP client; stapling is not
+/// requested or verified).
+pub fn load_server_config_with_client_auth_crl(
+    cert_path: &Path,
+    key_path: &Path,
+    client_ca_path: Option<&Path>,
+    require_client_cert: bool,
+    client_crl_path: Option<&Path>,
 ) -> Result<Arc<rustls::ServerConfig>> {
     let cert_pem = std::fs::read_to_string(cert_path).map_err(|e| {
         VaziError::new(
@@ -370,6 +426,11 @@ pub fn load_server_config_with_client_auth(
                     "tls_require_client_cert is on but no tls_client_ca is configured",
                 ));
             }
+            if client_crl_path.is_some() {
+                return Err(VaziError::invalid(
+                    "tls_client_crl is set but no tls_client_ca is configured",
+                ));
+            }
             builder.with_no_client_auth()
         }
         Some(ca_path) => {
@@ -399,6 +460,14 @@ pub fn load_server_config_with_client_auth(
                 Arc::new(roots),
                 provider,
             );
+            if let Some(crl_path) = client_crl_path {
+                // Revocation checking, fail closed: a listed
+                // certificate, unknown status, or an expired CRL
+                // all reject the handshake.
+                verifier = verifier
+                    .with_crls(load_crls(crl_path)?)
+                    .enforce_revocation_expiration();
+            }
             if !require_client_cert {
                 verifier = verifier.allow_unauthenticated();
             }
@@ -526,6 +595,19 @@ pub fn load_client_config(
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<Arc<rustls::ClientConfig>> {
+    load_client_config_with_crl(ca_path, cert_path, key_path, None)
+}
+
+/// Like [`load_client_config`], plus optional CRL revocation
+/// checking for the *server* certificate (`crl_path`: PEM X.509
+/// CRL bundle from the CA in `ca_path`; listed/unknown/expired
+/// status fails closed).
+pub fn load_client_config_with_crl(
+    ca_path: &Path,
+    cert_path: &Path,
+    key_path: &Path,
+    crl_path: Option<&Path>,
+) -> Result<Arc<rustls::ClientConfig>> {
     let mut roots = rustls::RootCertStore::empty();
     for der in load_certs(ca_path, "TLS CA")? {
         roots.add(der).map_err(|e| {
@@ -539,10 +621,29 @@ pub fn load_client_config(
     let key = load_key(key_path, "TLS client private key")?;
     #[allow(deprecated)] // ring provider, same as the server side
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
-        .map_err(|e| VaziError::internal(format!("TLS config failed: {e}")))?
-        .with_root_certificates(roots)
+        .map_err(|e| VaziError::internal(format!("TLS config failed: {e}")))?;
+    let builder = match crl_path {
+        None => builder.with_root_certificates(roots),
+        Some(crl_path) => {
+            let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider,
+            )
+            .with_crls(load_crls(crl_path)?)
+            .enforce_revocation_expiration()
+            .build()
+            .map_err(|e| {
+                VaziError::invalid(format!(
+                    "TLS CRL bundle {} rejected: {e}",
+                    crl_path.display()
+                ))
+            })?;
+            builder.with_webpki_verifier(verifier)
+        }
+    };
+    let config = builder
         .with_client_auth_cert(certs, key)
         .map_err(|e| VaziError::invalid(format!("TLS client certificate/key rejected: {e}")))?;
     Ok(Arc::new(config))

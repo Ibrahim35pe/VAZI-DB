@@ -231,6 +231,11 @@ pub(crate) fn handle_http_connection(stream: ConnStream, shared: &Shared) -> Res
         .min(Duration::from_secs(30));
     let mut reader = BufReader::new(stream);
     loop {
+        // read_body_pieces tightens the socket timeout to the body
+        // budget; restore the configured idle timeout per request.
+        let _ = reader
+            .get_ref()
+            .set_read_timeout(shared.config.read_timeout());
         let request = match read_request(&mut reader, shared, &peer_ip, head_timeout) {
             Ok(Some(request)) => request,
             Ok(None) => return Ok(()), // clean EOF
@@ -407,15 +412,44 @@ fn read_line_capped(
 /// Stream exactly `length` body bytes into `body` in bounded pieces
 /// (never pre-allocate the announced Content-Length: a peer
 /// announcing 192 MiB and sending nothing must cost ~nothing).
+/// Total deadline for receiving a request body of `length`
+/// bytes: the per-read idle timeout alone lets a peer drip one
+/// byte per timeout window and hold the connection slot
+/// indefinitely. The budget allows a slow-but-real upload
+/// (~16 KiB/s floor, 30s minimum, 1h maximum).
+fn body_deadline(length: usize) -> Duration {
+    Duration::from_secs((length / (16 * 1024)) as u64)
+        .clamp(Duration::from_secs(30), Duration::from_secs(3600))
+}
+
 fn read_body_pieces(
     reader: &mut BufReader<ConnStream>,
     body: &mut Vec<u8>,
     length: usize,
 ) -> std::result::Result<(), HttpError> {
+    read_body_pieces_until(reader, body, length, Instant::now() + body_deadline(length))
+}
+
+fn read_body_pieces_until(
+    reader: &mut BufReader<ConnStream>,
+    body: &mut Vec<u8>,
+    length: usize,
+    deadline: Instant,
+) -> std::result::Result<(), HttpError> {
     body.reserve(length.min(1024 * 1024));
     let mut remaining = length;
     let mut piece = [0u8; 64 * 1024];
     while remaining > 0 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(err(408, 1012, "request body read timeout"));
+        }
+        // Bound each read by the remaining total budget as well
+        // as the socket's idle timeout (whichever fires first is
+        // the smaller; setting the socket timeout to the budget
+        // remainder can only tighten it for this body — the
+        // caller restores the configured timeout afterwards).
+        let _ = reader.get_ref().set_read_timeout(Some(left));
         let want = remaining.min(piece.len());
         reader
             .read_exact(&mut piece[..want])
@@ -478,6 +512,45 @@ fn read_request(
             .split_once(':')
             .ok_or_else(|| err(400, 1012, "malformed header line"))?;
         headers.push((name.trim().to_string(), value.trim().to_string()));
+    }
+    // Ambiguous message framing is refused outright: duplicate
+    // Content-Length headers (even identical ones), or
+    // Transfer-Encoding together with Content-Length, are the
+    // classic request-smuggling / keep-alive desync shapes. A
+    // Transfer-Encoding that is not chunked is not implemented
+    // and must not be silently ignored while Content-Length is
+    // honoured instead.
+    {
+        let content_lengths: Vec<&str> = headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        if content_lengths.len() > 1 {
+            return Err(err(400, 1012, "duplicate Content-Length headers"));
+        }
+        let transfer_encodings: Vec<String> = headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
+            .map(|(_, v)| v.to_ascii_lowercase())
+            .collect();
+        if !transfer_encodings.is_empty() {
+            if !content_lengths.is_empty() {
+                return Err(err(
+                    400,
+                    1012,
+                    "Transfer-Encoding with Content-Length is not accepted",
+                ));
+            }
+            let joined = transfer_encodings.join(",");
+            if joined.trim() != "chunked" {
+                return Err(err(
+                    400,
+                    1012,
+                    "unsupported Transfer-Encoding (only chunked)",
+                ));
+            }
+        }
     }
     let (path, query) = match target.split_once('?') {
         Some((path, qs)) => (
@@ -551,7 +624,13 @@ fn read_request(
         .map(|v| v.to_ascii_lowercase().contains("chunked"))
         .unwrap_or(false)
     {
+        // One total deadline for the whole chunked body (per-chunk
+        // deadlines would let a drip reset the budget forever).
+        let chunked_deadline = Instant::now() + body_deadline(max_body);
         loop {
+            if Instant::now() > chunked_deadline {
+                return Err(err(408, 1012, "request body read timeout"));
+            }
             let Some(size_line) = read_line_capped(reader, 8 * 1024, None, &mut None)? else {
                 return Err(err(400, 1012, "connection closed inside chunked body"));
             };
@@ -577,7 +656,7 @@ fn read_request(
                     format!("request body exceeds limit of {max_body} bytes"),
                 ));
             }
-            read_body_pieces(reader, &mut request.body, size)?;
+            read_body_pieces_until(reader, &mut request.body, size, chunked_deadline)?;
             let mut crlf = [0u8; 2];
             reader
                 .read_exact(&mut crlf)
@@ -676,9 +755,14 @@ fn write_json(writer: &mut ConnStream, status: u16, body: &Json, keep_alive: boo
         "application/json; charset=utf-8",
         body.to_string_compact().as_bytes(),
         keep_alive,
-        "",
+        SECURITY_HEADERS,
     )
 }
+
+/// Headers on every API (JSON/YAML/error) response. `no-store`:
+/// responses can carry a freshly minted API token or replication
+/// secret, which must never sit in a browser/proxy cache.
+pub(crate) const SECURITY_HEADERS: &str = "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n";
 
 fn write_error(writer: &mut ConnStream, e: &HttpError, keep_alive: bool) -> Result<()> {
     let body = Json::obj(vec![(
@@ -694,7 +778,7 @@ fn write_error(writer: &mut ConnStream, e: &HttpError, keep_alive: bool) -> Resu
         429 => "Retry-After: 60\r\n",
         _ => "",
     };
-    let extra = format!("{extra}{}", e.extra_headers);
+    let extra = format!("{extra}{SECURITY_HEADERS}{}", e.extra_headers);
     write_response(
         writer,
         e.status,
@@ -1700,6 +1784,14 @@ fn rest_txn_limit_error() -> HttpError {
     ))
 }
 
+/// REST transaction owner key: kind + name + role, so two
+/// identities that share a name but not a role (possible in a
+/// legacy tokens file with duplicate names) never share
+/// transaction ownership.
+fn rest_txn_owner(identity: &Identity) -> String {
+    format!("{}:{}", identity.rate_key(), identity.role.as_str())
+}
+
 fn check_rest_txn_capacity(shared: &Shared, owner: &str) -> std::result::Result<(), HttpError> {
     let txns = shared.rest_txns.lock().unwrap();
     if txns.len() >= MAX_REST_TXNS
@@ -1748,7 +1840,7 @@ fn txn_begin(shared: &Shared, identity: &Identity, request: &Request) -> HttpRes
         ),
     };
     sweep_rest_txns(shared);
-    check_rest_txn_capacity(shared, &identity.rate_key())?;
+    check_rest_txn_capacity(shared, &rest_txn_owner(identity))?;
     let mut session = shared.open_session_as_on(
         database.as_deref(),
         "vazi-http-txn",
@@ -1777,7 +1869,7 @@ fn txn_begin(shared: &Shared, identity: &Identity, request: &Request) -> HttpRes
     {
         // Re-check under the registry lock (concurrent begins).
         let mut txns = shared.rest_txns.lock().unwrap();
-        let owner = identity.rate_key();
+        let owner = rest_txn_owner(identity);
         if txns.len() >= MAX_REST_TXNS
             || txns.values().filter(|t| t.owner == owner).count() >= MAX_REST_TXNS_PER_OWNER
         {
@@ -1834,7 +1926,7 @@ fn with_rest_txn<T>(
             ))
         })?
     };
-    if entry.owner != identity.rate_key() {
+    if entry.owner != rest_txn_owner(identity) {
         return Err(VaziError::new(
             ErrorCode::PermissionDenied,
             "transaction belongs to a different identity",
@@ -1919,7 +2011,7 @@ fn txn_finish(shared: &Shared, identity: &Identity, id: &str, commit: bool) -> H
     let entry = {
         let mut txns = shared.rest_txns.lock().unwrap();
         match txns.get(id) {
-            Some(t) if t.owner != identity.rate_key() => {
+            Some(t) if t.owner != rest_txn_owner(identity) => {
                 return Err(VaziError::new(
                     ErrorCode::PermissionDenied,
                     "transaction belongs to a different identity",
@@ -2735,6 +2827,16 @@ fn token_create(shared: &Shared, identity: &Identity, request: &Request) -> Http
                 .ok_or_else(|| VaziError::invalid("body.ttl_secs must be a positive integer"))?,
         ),
     };
+    // Identity names are one namespace across users and tokens:
+    // database-access grants and table grants key on the name, so
+    // a token named like an existing user would inherit that
+    // user's grants (and vice versa below).
+    if shared.auth.role_of(name).is_some() {
+        return Err(VaziError::invalid(format!(
+            "a user named {name:?} already exists; token names must not collide with usernames"
+        ))
+        .into());
+    }
     let (record, plaintext) = shared.tokens.create(name, role, ttl_secs)?;
     shared.audit(
         "admin",
@@ -2768,6 +2870,12 @@ fn user_create(shared: &Shared, identity: &Identity, request: &Request) -> HttpR
             .and_then(|v| v.as_str())
             .unwrap_or("readonly"),
     )?;
+    if shared.tokens.list().iter().any(|t| t.name == username) {
+        return Err(VaziError::invalid(format!(
+            "an API token named {username:?} already exists; usernames must not collide with token names"
+        ))
+        .into());
+    }
     shared.auth.create_user(username, password, role)?;
     shared.audit(
         "admin",

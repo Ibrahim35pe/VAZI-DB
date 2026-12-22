@@ -12,20 +12,27 @@
 //! unknown tags/versions are errors, never silently ignored.
 //!
 //! Honest limits:
-//! * Transport is plaintext TCP. The optional shared secret is a gate
-//!   against unauthenticated/accidental access on a trusted network
+//! * Transport is plaintext TCP **unless** mTLS is configured
+//!   ([`crate::tls::ClusterTlsConfig`], all-or-none CA/cert/key on
+//!   both ends — see `docs/CLUSTER_MTLS_2026-12-22.md`). With mTLS,
+//!   certificates are verified on both sides (no skip-verify mode),
+//!   plaintext / certificate-less / wrong-CA peers are refused at
+//!   the handshake before any frame is read, and the optional
+//!   shared secret remains an additional gate inside the encrypted
+//!   channel. Without it, the shared secret is only a gate against
+//!   unauthenticated/accidental access on a trusted network
 //!   (loopback/LAN), **not** encryption and not per-node identity:
-//!   anyone who can observe the wire can replay it. mTLS node
-//!   identity is WP-1/WP-2 territory for Raft; this layer verifies
-//!   that the node answering at an address reports the expected node
-//!   id (wrong-node-at-address is a hard error), which prevents
-//!   misrouting, not impersonation by a secret holder.
+//!   anyone who can observe the wire can replay it. Either way this
+//!   layer also verifies that the node answering at an address
+//!   reports the expected node id (wrong-node-at-address is a hard
+//!   error), which prevents misrouting.
 //! * One TCP connection per RPC (like the current Raft
 //!   `TcpTransport`); connection pooling is a later optimisation.
 //! * Proof level is loopback / one host. Nothing here has been
 //!   exercised across independent machines or a WAN.
 
 use crate::map::{load_node_fence, persist_node_fence};
+use crate::tls::{ClusterClientTls, ClusterServerTls, ClusterStream, ClusterTlsConfig};
 use crate::{hash64, Node, NodeId, Record};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
@@ -314,7 +321,7 @@ fn protocol(msg: &str) -> VaziError {
     )
 }
 
-fn write_frame(stream: &mut TcpStream, payload: &[u8]) -> Result<()> {
+fn write_frame(stream: &mut ClusterStream, payload: &[u8]) -> Result<()> {
     if payload.len() > MAX_FRAME_BYTES {
         return Err(VaziError::new(
             ErrorCode::PayloadTooLarge,
@@ -330,7 +337,7 @@ fn write_frame(stream: &mut TcpStream, payload: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn read_frame(stream: &mut TcpStream) -> Result<Vec<u8>> {
+fn read_frame(stream: &mut ClusterStream) -> Result<Vec<u8>> {
     let mut header = [0u8; 4];
     stream.read_exact(&mut header)?;
     let len = u32::from_be_bytes(header) as usize;
@@ -399,6 +406,15 @@ pub struct ShardNodeServerOptions {
     /// always permits a remote bind (still plaintext on the wire —
     /// trusted networks only, see module docs).
     pub allow_insecure_plaintext_remote: bool,
+    /// mTLS for the KV channel (all-or-none CA/cert/key; build via
+    /// [`ClusterTlsConfig::from_parts`] / `from_env`). `None` =
+    /// plaintext exactly as before. When set, the node requires a
+    /// client certificate chaining to the CA and refuses
+    /// plaintext/certificate-less/wrong-CA peers at the handshake,
+    /// a non-loopback bind no longer needs a secret or the unsafe
+    /// override, and a configured secret stays as an additional
+    /// gate. Unreadable/invalid files are a startup error.
+    pub tls: Option<ClusterTlsConfig>,
 }
 
 impl Default for ShardNodeServerOptions {
@@ -408,6 +424,7 @@ impl Default for ShardNodeServerOptions {
             max_connections: 64,
             io_timeout: Duration::from_secs(30),
             allow_insecure_plaintext_remote: false,
+            tls: None,
         }
     }
 }
@@ -419,6 +436,7 @@ impl Default for ShardNodeServerOptions {
 pub struct ShardNodeServer {
     node: Arc<Node>,
     addr: std::net::SocketAddr,
+    tls_enabled: bool,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -443,7 +461,14 @@ impl ShardNodeServer {
             .as_deref()
             .map(|secret| !secret.is_empty())
             .unwrap_or(false);
-        if !has_secret && !options.allow_insecure_plaintext_remote {
+        // Load mTLS material before binding: unreadable/invalid
+        // CA/cert/key is a clear startup error, never a silent
+        // plaintext fallback.
+        let server_tls = match &options.tls {
+            Some(cfg) => Some(Arc::new(ClusterServerTls::load(cfg)?)),
+            None => None,
+        };
+        if !has_secret && server_tls.is_none() && !options.allow_insecure_plaintext_remote {
             let resolved: Vec<std::net::SocketAddr> = addr
                 .to_socket_addrs()
                 .map(|iter| iter.collect())
@@ -469,6 +494,7 @@ impl ShardNodeServer {
         })?;
         listener.set_nonblocking(true)?;
         let bound = listener.local_addr()?;
+        let tls_enabled = server_tls.is_some();
         let shutdown = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
         let accept_thread = {
@@ -482,22 +508,29 @@ impl ShardNodeServer {
                 match listener.accept() {
                     Ok((stream, _peer)) => {
                         if active.load(Ordering::SeqCst) >= options.max_connections {
-                            let mut stream = stream;
-                            let _ = write_frame(
-                                &mut stream,
-                                &error_payload(&VaziError::new(
-                                    ErrorCode::RateLimited,
-                                    "shard node connection limit reached",
-                                )),
-                            );
+                            // Plaintext keeps the courtesy error
+                            // frame; under mTLS nothing plaintext
+                            // is ever written — just drop.
+                            if server_tls.is_none() {
+                                let mut stream = ClusterStream::plain(stream);
+                                let _ = write_frame(
+                                    &mut stream,
+                                    &error_payload(&VaziError::new(
+                                        ErrorCode::RateLimited,
+                                        "shard node connection limit reached",
+                                    )),
+                                );
+                            }
                             continue;
                         }
                         active.fetch_add(1, Ordering::SeqCst);
                         let node = node.clone();
                         let options = options.clone();
+                        let server_tls = server_tls.clone();
                         let active = active.clone();
                         std::thread::spawn(move || {
-                            let _ = serve_connection(stream, &node, &options);
+                            let _ =
+                                serve_connection(stream, &node, &options, server_tls.as_deref());
                             active.fetch_sub(1, Ordering::SeqCst);
                         });
                     }
@@ -513,6 +546,7 @@ impl ShardNodeServer {
         Ok(ShardNodeServer {
             node,
             addr: bound,
+            tls_enabled,
             shutdown,
             accept_thread: Some(accept_thread),
         })
@@ -520,6 +554,11 @@ impl ShardNodeServer {
 
     pub fn addr(&self) -> std::net::SocketAddr {
         self.addr
+    }
+
+    /// True when this node requires mTLS client certificates.
+    pub fn tls_enabled(&self) -> bool {
+        self.tls_enabled
     }
 
     pub fn node(&self) -> &Arc<Node> {
@@ -563,13 +602,26 @@ fn ok_payload(fill: impl FnOnce(&mut Writer)) -> Vec<u8> {
 }
 
 fn serve_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     node: &Arc<Node>,
     options: &ShardNodeServerOptions,
+    server_tls: Option<&ClusterServerTls>,
 ) -> Result<()> {
     stream.set_nodelay(true).ok();
     stream.set_read_timeout(Some(options.io_timeout)).ok();
     stream.set_write_timeout(Some(options.io_timeout)).ok();
+    // mTLS handshake first: plaintext, certificate-less and
+    // wrong-CA peers are refused here, before any frame is read.
+    let mut stream = match server_tls {
+        Some(tls) => match ClusterStream::accept_tls(stream, tls) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("cluster_mtls_rejected node={} {}", node.id, e.message);
+                return Ok(());
+            }
+        },
+        None => ClusterStream::plain(stream),
+    };
     // One request per connection (client opens a fresh connection
     // per RPC); loop anyway so a future pooled client works.
     loop {
@@ -698,6 +750,9 @@ pub struct RemoteShardNode {
     secret: Option<String>,
     connect_timeout: Duration,
     io_timeout: Duration,
+    /// Loaded mTLS client state; `None` = plaintext (unchanged
+    /// behaviour). Shared across stubs via `Arc`.
+    tls: Option<Arc<ClusterClientTls>>,
 }
 
 impl RemoteShardNode {
@@ -713,7 +768,31 @@ impl RemoteShardNode {
             secret,
             connect_timeout: timeout,
             io_timeout: timeout,
+            tls: None,
         }
+    }
+
+    /// Attach mTLS: the node certificate is verified against the
+    /// config's CA and expected server name (config override, else
+    /// the host part of this node's address — node certificates
+    /// need that host/IP as a SAN), and the config's client
+    /// certificate is presented. Loading errors (unreadable/invalid
+    /// CA/cert/key) surface here, before any RPC. There is no
+    /// skip-verify mode.
+    pub fn with_tls(mut self, cfg: &ClusterTlsConfig) -> Result<RemoteShardNode> {
+        self.tls = Some(Arc::new(ClusterClientTls::load(cfg)?));
+        Ok(self)
+    }
+
+    /// Attach already-loaded mTLS client state (one load shared by
+    /// every stub, e.g. from the network coordinator).
+    pub fn with_loaded_tls(mut self, tls: Arc<ClusterClientTls>) -> RemoteShardNode {
+        self.tls = Some(tls);
+        self
+    }
+
+    pub fn tls_enabled(&self) -> bool {
+        self.tls.is_some()
     }
 
     pub fn addr(&self) -> &str {
@@ -774,7 +853,7 @@ impl RemoteShardNode {
                 Err(e) => last_err = Some(e),
             }
         }
-        let mut stream = match stream {
+        let stream = match stream {
             Some(s) => s,
             None => {
                 return Err(self.unavailable(&format!(
@@ -786,6 +865,18 @@ impl RemoteShardNode {
         stream.set_nodelay(true).ok();
         stream.set_read_timeout(Some(self.io_timeout)).ok();
         stream.set_write_timeout(Some(self.io_timeout)).ok();
+        // mTLS handshake before any frame is written: a node whose
+        // certificate does not chain to the CA / match the expected
+        // name, or that refuses our client certificate, fails here
+        // as unavailable — never a plaintext retry.
+        let mut stream = match &self.tls {
+            Some(tls) => {
+                let server_name = tls.expected_server_name(&self.addr);
+                ClusterStream::connect_tls(stream, tls, &server_name)
+                    .map_err(|e| self.unavailable(&e.message))?
+            }
+            None => ClusterStream::plain(stream),
+        };
         write_frame(&mut stream, &w.0)
             .map_err(|e| self.unavailable(&format!("send failed: {}", e.message)))?;
         let payload = read_frame(&mut stream)

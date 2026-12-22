@@ -38,7 +38,9 @@
 //!
 //! Honest limits: one coordinator (the map is locally persistent,
 //! not Raft-replicated — see [`crate::map`]); plaintext TCP with an
-//! optional shared secret (see [`crate::remote`]); synchronous
+//! optional shared secret, or mutual TLS when
+//! [`NetworkClusterOptions::tls`] is configured (see
+//! [`crate::remote`] / [`crate::tls`]); synchronous
 //! replication to reachable owners with majority-quorum acks by
 //! default (degraded ack is opt-in); records
 //! are key→bytes (SQL routing is WP-7). Proof level: loopback /
@@ -49,6 +51,7 @@ use crate::map::{
     ShardMapStore,
 };
 use crate::remote::{RemoteShardNode, ShardNode};
+use crate::tls::{ClusterClientTls, ClusterTlsConfig};
 use crate::{hash64, NodeId, RebalancePlan, Record, ShardConfig, ShardMap};
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -83,6 +86,16 @@ pub struct NetworkClusterOptions {
     /// of acking on a single surviving replica. Enabling trades
     /// durability for availability explicitly.
     pub allow_degraded_writes: bool,
+    /// mTLS for the KV shard channel (all-or-none CA/cert/key;
+    /// build via [`ClusterTlsConfig::from_parts`] / `from_env`).
+    /// `None` = plaintext exactly as before. When set, every shard
+    /// node must present a certificate chaining to the CA (verified
+    /// against the dialed host, or `server_name` when overridden)
+    /// and the coordinator presents its client certificate; nodes
+    /// must be started with the matching mTLS configuration. The
+    /// shared secret, when also set, stays as an additional gate.
+    /// Unreadable/invalid files fail bootstrap before serving.
+    pub tls: Option<ClusterTlsConfig>,
 }
 
 impl Default for NetworkClusterOptions {
@@ -92,6 +105,7 @@ impl Default for NetworkClusterOptions {
             rpc_timeout: Duration::from_secs(5),
             resume_pending_on_bootstrap: true,
             allow_degraded_writes: false,
+            tls: None,
         }
     }
 }
@@ -138,6 +152,9 @@ pub struct NetworkCluster {
     /// to; first contact per node re-checks (a node that was down
     /// during a cutover gets fenced before it serves new writes).
     fence_confirmed: RwLock<HashMap<NodeId, u64>>,
+    /// Loaded mTLS client state shared by every stub (including
+    /// nodes registered later by add_node); `None` = plaintext.
+    client_tls: Option<Arc<ClusterClientTls>>,
 }
 
 impl NetworkCluster {
@@ -172,6 +189,14 @@ impl NetworkCluster {
             return Err(VaziError::invalid("cluster needs at least one node"));
         }
         validate_persistable(&members)?;
+        // Load mTLS material up front: unreadable/invalid
+        // CA/cert/key fails bootstrap before any map state is
+        // persisted or any node is contacted — never a silent
+        // plaintext fallback.
+        let client_tls: Option<Arc<ClusterClientTls>> = match &options.tls {
+            Some(cfg) => Some(Arc::new(ClusterClientTls::load(cfg)?)),
+            None => None,
+        };
         let mut sorted = members.clone();
         sorted.sort_by(|a, b| a.id.cmp(&b.id));
         let store = ShardMapStore::new(coordinator_dir)?;
@@ -225,15 +250,17 @@ impl NetworkCluster {
         let remotes: HashMap<NodeId, Arc<RemoteShardNode>> = members
             .iter()
             .map(|m| {
-                (
+                let stub = RemoteShardNode::new(
                     m.id.clone(),
-                    Arc::new(RemoteShardNode::new(
-                        m.id.clone(),
-                        m.addr.clone(),
-                        options.secret.clone(),
-                        options.rpc_timeout,
-                    )),
-                )
+                    m.addr.clone(),
+                    options.secret.clone(),
+                    options.rpc_timeout,
+                );
+                let stub = match &client_tls {
+                    Some(tls) => stub.with_loaded_tls(tls.clone()),
+                    None => stub,
+                };
+                (m.id.clone(), Arc::new(stub))
             })
             .collect();
 
@@ -260,6 +287,7 @@ impl NetworkCluster {
             membership_lock: Mutex::new(()),
             routing_gate: RwLock::new(()),
             fence_confirmed: RwLock::new(HashMap::new()),
+            client_tls,
         });
 
         if fresh {
@@ -710,15 +738,20 @@ impl NetworkCluster {
     }
 
     fn register_remote(&self, member: &MemberAddr) {
-        self.remotes.write().unwrap().insert(
+        let stub = RemoteShardNode::new(
             member.id.clone(),
-            Arc::new(RemoteShardNode::new(
-                member.id.clone(),
-                member.addr.clone(),
-                self.options.secret.clone(),
-                self.options.rpc_timeout,
-            )),
+            member.addr.clone(),
+            self.options.secret.clone(),
+            self.options.rpc_timeout,
         );
+        let stub = match &self.client_tls {
+            Some(tls) => stub.with_loaded_tls(tls.clone()),
+            None => stub,
+        };
+        self.remotes
+            .write()
+            .unwrap()
+            .insert(member.id.clone(), Arc::new(stub));
     }
 
     fn begin_and_execute(

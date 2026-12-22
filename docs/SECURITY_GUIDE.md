@@ -135,9 +135,15 @@ vazi server start --data-dir <dir> --tls-self-signed --tls-require
   certificate-less clients may still connect, but a presented
   certificate is always verified. mTLS authenticates the
   connection — user/token auth still applies on top.
-- Limits: no OCSP/CRL checking (a compromised client certificate
-  is revoked by rotating the client CA). Self-signed certificates
-  are for development identity, not production.
+- Revocation: set `tls_client_crl = <pem>` (`VAZI_TLS_CLIENT_CRL`)
+  to a PEM bundle of X.509 CRLs issued by the client CA; listed
+  client certificates are rejected at handshake time, and
+  unknown status or an expired CRL fails closed. CRLs load once
+  at startup, so rotating a CRL means restarting the server.
+  The replication standby has the mirror option
+  (`replication_tls_crl`) for the primary's certificate. There
+  is no OCSP checking. Self-signed certificates are for
+  development identity, not production.
 
 ## 4. Encryption at rest and encrypted backups
 

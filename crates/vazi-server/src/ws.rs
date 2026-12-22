@@ -74,6 +74,26 @@ pub(crate) fn handle_websocket(
     // which cannot be split into cloned halves): outbound frames queue
     // on a channel and this thread polls the socket with a short read
     // timeout, draining the queue between reads.
+    // Cross-site WebSocket hijacking guard: browsers always send
+    // Origin on WebSocket handshakes and are NOT same-origin
+    // restricted for WebSockets, so a malicious page could open
+    // an authenticated socket (cached Basic credentials / a
+    // token the page somehow holds) and read the change feed.
+    // When Origin is present it must name this same host;
+    // non-browser clients (no Origin) are unaffected. Studio is
+    // served same-origin, so it keeps working.
+    if let Some(origin) = request.header("origin") {
+        if !origin_matches_host(origin, request.header("host")) {
+            return reject(
+                reader.get_mut(),
+                403,
+                &VaziError::new(
+                    ErrorCode::PermissionDenied,
+                    "cross-origin WebSocket connections are not accepted",
+                ),
+            );
+        }
+    }
     // Rate-limit + authenticate before upgrading.
     if let Err(e) = shared.rate_check(&format!("ip:{peer_ip}")) {
         return reject(reader.get_mut(), 429, &e);
@@ -159,6 +179,7 @@ pub(crate) fn handle_websocket(
     let max_message = shared.config.max_request_bytes;
     let mut fragment: Vec<u8> = Vec::new();
     let mut fragment_opcode = OP_TEXT;
+    let mut in_fragment = false;
 
     // Poll loop: drain outbound queue, read available bytes with a
     // short timeout, parse complete frames incrementally.
@@ -169,6 +190,11 @@ pub(crate) fn handle_websocket(
     // grow the outbound queue) forever.
     let _ = reader.get_ref().set_write_timeout(Some(WS_WRITE_TIMEOUT));
     let idle_limit = shared.config.read_timeout();
+    // Revocation takes effect on open sockets: revalidate the
+    // identity periodically (deleted user / changed role /
+    // revoked or expired token closes the connection and its
+    // change-feed pump).
+    let mut last_identity_check = std::time::Instant::now();
     let mut last_activity = std::time::Instant::now();
     let mut last_ping = std::time::Instant::now();
     let mut parser = FrameParser::default();
@@ -176,6 +202,16 @@ pub(crate) fn handle_websocket(
     let result = (|| -> Result<()> {
         let mut chunk = [0u8; 16 * 1024];
         loop {
+            if last_identity_check.elapsed() > Duration::from_secs(5) {
+                last_identity_check = std::time::Instant::now();
+                if !shared.identity_still_valid(&identity) {
+                    let _ = out_tx.try_send(encode_close(
+                        1008,
+                        "identity is no longer valid (revoked, expired, or role changed)",
+                    ));
+                    close_after_flush = true;
+                }
+            }
             // Flush queued outbound frames first.
             loop {
                 match out_rx.try_recv() {
@@ -252,6 +288,18 @@ pub(crate) fn handle_websocket(
                     }
                     OP_TEXT | OP_BINARY | OP_CONTINUATION => {
                         if frame.opcode != OP_CONTINUATION {
+                            if in_fragment {
+                                // New data frame while a fragmented
+                                // message is incomplete (RFC 6455
+                                // §5.4): protocol error, not a
+                                // silent fragment replacement.
+                                let _ = out_tx.try_send(encode_close(
+                                    1002,
+                                    "new data frame during fragmented message",
+                                ));
+                                close_after_flush = true;
+                                break;
+                            }
                             fragment_opcode = frame.opcode;
                             fragment = frame.payload;
                         } else {
@@ -263,8 +311,10 @@ pub(crate) fn handle_websocket(
                             break;
                         }
                         if !frame.fin {
+                            in_fragment = true;
                             continue;
                         }
+                        in_fragment = false;
                         let message = std::mem::take(&mut fragment);
                         if fragment_opcode != OP_TEXT {
                             send_error(
@@ -603,6 +653,29 @@ pub struct Frame {
     pub payload: Vec<u8>,
 }
 
+/// True when an `Origin` header value names the same host as the
+/// `Host` header (scheme ignored; default ports normalised only
+/// by exact host:port comparison after stripping the scheme).
+/// Anything unparsable, or a missing Host, fails closed.
+pub(crate) fn origin_matches_host(origin: &str, host: Option<&str>) -> bool {
+    let Some(host) = host.map(str::trim).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let origin = origin.trim();
+    let authority = match origin.split_once("://") {
+        Some((scheme, rest))
+            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
+        {
+            rest
+        }
+        _ => return false,
+    };
+    // Authority ends at the first path/query/fragment delimiter;
+    // userinfo in an Origin is never legitimate.
+    let authority = authority.split(['/', '?', '#']).next().unwrap_or("").trim();
+    !authority.is_empty() && !authority.contains('@') && authority.eq_ignore_ascii_case(host)
+}
+
 /// Incremental RFC 6455 frame parser. Client frames MUST be masked
 /// (§5.3); unmasked frames are a protocol error. `next_frame` returns
 /// Ok(None) when more bytes are needed.
@@ -652,6 +725,16 @@ impl FrameParser {
                 format!("WebSocket frame exceeds limit of {max_payload} bytes"),
             ));
         }
+        // Control frames (close/ping/pong) must not be fragmented
+        // and carry at most 125 bytes (RFC 6455 §5.5): a giant
+        // "ping" is not a heartbeat, it is a buffer/reflection
+        // vector.
+        if opcode >= 0x8 && (!fin || len > 125) {
+            return Err(VaziError::new(
+                ErrorCode::ProtocolError,
+                "WebSocket control frames must be unfragmented and <= 125 bytes",
+            ));
+        }
         if self.buf.len() < pos + 4 + len as usize {
             return Ok(None);
         }
@@ -697,6 +780,65 @@ fn encode_close(code: u16, reason: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn origin_must_match_host() {
+        assert!(origin_matches_host(
+            "http://127.0.0.1:7655",
+            Some("127.0.0.1:7655")
+        ));
+        assert!(origin_matches_host(
+            "https://Example.COM",
+            Some("example.com")
+        ));
+        assert!(!origin_matches_host(
+            "http://evil.example",
+            Some("127.0.0.1:7655")
+        ));
+        assert!(!origin_matches_host(
+            "http://127.0.0.1:7655@evil.example",
+            Some("127.0.0.1:7655")
+        ));
+        assert!(!origin_matches_host("null", Some("127.0.0.1:7655")));
+        assert!(!origin_matches_host("http://127.0.0.1:7655", None));
+    }
+
+    fn masked_frame(opcode: u8, fin: bool, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![(if fin { 0x80 } else { 0 }) | opcode];
+        if payload.len() < 126 {
+            out.push(0x80 | payload.len() as u8);
+        } else {
+            out.push(0x80 | 126);
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(&[1, 2, 3, 4]);
+        out.extend(
+            payload
+                .iter()
+                .enumerate()
+                .map(|(i, b)| b ^ [1, 2, 3, 4][i % 4]),
+        );
+        out
+    }
+
+    #[test]
+    fn control_frames_are_bounded() {
+        // Oversized ping and fragmented ping are protocol errors.
+        let mut parser = FrameParser {
+            buf: masked_frame(OP_PING, true, &[0u8; 200]),
+        };
+        assert!(parser.next_frame(1024 * 1024).is_err());
+        let mut parser = FrameParser {
+            buf: masked_frame(OP_PING, false, b"hi"),
+        };
+        assert!(parser.next_frame(1024 * 1024).is_err());
+        // A normal ping still parses.
+        let mut parser = FrameParser {
+            buf: masked_frame(OP_PING, true, b"hi"),
+        };
+        let frame = parser.next_frame(1024).unwrap().unwrap();
+        assert_eq!(frame.payload, b"hi");
+    }
 
     #[test]
     fn encode_frame_lengths() {

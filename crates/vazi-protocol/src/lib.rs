@@ -135,9 +135,21 @@ pub fn read_frame<R: Read>(r: &mut R, max_frame: usize) -> Result<Option<Frame>>
             "frame payload {len} bytes exceeds max_frame {max_frame}"
         )));
     }
-    let mut payload = vec![0u8; len];
-    r.read_exact(&mut payload)
-        .map_err(|e| protocol_error(format!("truncated frame payload: {e}")))?;
+    // Grow with bytes actually received: the announced length is
+    // unauthenticated, so it must not force a full-size allocation
+    // up front (a max_frame announcement costs 64 KiB until data
+    // actually arrives).
+    let mut payload = Vec::with_capacity(len.min(64 * 1024));
+    let mut chunk = [0u8; 64 * 1024];
+    while payload.len() < len {
+        let want = (len - payload.len()).min(chunk.len());
+        match r.read(&mut chunk[..want]) {
+            Ok(0) => return Err(protocol_error("truncated frame payload: connection closed")),
+            Ok(n) => payload.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(protocol_error(format!("truncated frame payload: {e}"))),
+        }
+    }
     let mut crc_bytes = [0u8; CRC_LEN];
     r.read_exact(&mut crc_bytes)
         .map_err(|e| protocol_error(format!("truncated frame checksum: {e}")))?;

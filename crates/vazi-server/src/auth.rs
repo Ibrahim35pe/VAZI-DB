@@ -298,6 +298,20 @@ impl AuthStore {
         self.users.lock().unwrap().is_empty()
     }
 
+    /// Current role of `username`, if the user still exists.
+    /// Long-lived sessions revalidate against this so deleting a
+    /// user (or changing its role) takes effect without waiting
+    /// for the connection to drop.
+    pub fn role_of(&self, username: &str) -> Option<Role> {
+        self.reload_if_changed();
+        self.users
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|u| u.username == username)
+            .map(|u| u.role)
+    }
+
     pub fn list(&self) -> Vec<(String, Role)> {
         self.reload_if_changed();
         self.users
@@ -588,8 +602,14 @@ fn parse_users(text: &str) -> Result<Vec<User>> {
             continue;
         }
         let parts: Vec<&str> = line.split('\t').collect();
-        let corrupt =
-            |what: &str| VaziError::encoding(format!("corrupt users file ({what}): {line:?}"));
+        // Never echo the row: it carries the password hash (PHC /
+        // salt+hash), and this error reaches startup logs.
+        let corrupt = |what: &str| {
+            VaziError::encoding(format!(
+                "corrupt users file ({what}); row redacted ({} fields)",
+                parts.len()
+            ))
+        };
         let password_hash = match parts.get(2).copied() {
             Some(ALGO) if parts.len() == 4 => {
                 // Validate the PHC now so a corrupt store fails at open.
@@ -958,5 +978,13 @@ mod tests {
         }
         let ok = format!("old\tadmin\tpbkdf2-hmac-sha256\t210000\t{salt}\t{hash}\n");
         assert_eq!(parse_users(&ok).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn corrupt_users_row_error_never_echoes_the_hash() {
+        let phc = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA";
+        let err = parse_users(&format!("admin\tadmin\targon2id\t{phc}\textra\n")).unwrap_err();
+        assert!(!err.message.contains(phc), "{}", err.message);
+        assert!(!err.message.contains("aGFzaA"), "{}", err.message);
     }
 }

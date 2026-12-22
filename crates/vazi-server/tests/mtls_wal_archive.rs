@@ -598,3 +598,87 @@ fn continuous_wal_archiving_and_second_server_lock() {
     handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mtls_crl_rejects_revoked_client_cert_accepts_valid() {
+    // CA + server + two client certs with known serials; the CRL
+    // revokes only the first client.
+    let (ca, ca_key) = make_ca("vazi-crl-ca");
+    let (server_cert_pem, server_key_pem) = make_leaf(
+        "localhost",
+        vec!["localhost".to_string(), "127.0.0.1".to_string()],
+        rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+        &ca,
+        &ca_key,
+    );
+    let make_client = |cn: &str, serial: u64| {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        params.serial_number = Some(rcgen::SerialNumber::from(serial));
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, cn);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &ca, &ca_key).unwrap();
+        (cert.pem(), key.serialize_pem())
+    };
+    let (revoked_cert, revoked_key) = make_client("revoked-client", 4242);
+    let (valid_cert, valid_key) = make_client("valid-client", 4243);
+    let crl = rcgen::CertificateRevocationListParams {
+        this_update: rcgen::date_time_ymd(2025, 1, 1),
+        next_update: rcgen::date_time_ymd(2035, 1, 1),
+        crl_number: rcgen::SerialNumber::from(1),
+        issuing_distribution_point: None,
+        revoked_certs: vec![rcgen::RevokedCertParams {
+            serial_number: rcgen::SerialNumber::from(4242),
+            revocation_time: rcgen::date_time_ymd(2025, 6, 1),
+            reason_code: Some(rcgen::RevocationReason::KeyCompromise),
+            invalidity_date: None,
+        }],
+        key_identifier_method: rcgen::KeyIdMethod::Sha256,
+    }
+    .signed_by(&ca, &ca_key)
+    .unwrap();
+
+    let dir = temp_dir("mtls-crl");
+    let cert = dir.join("server-cert.pem");
+    let key = dir.join("server-key.pem");
+    let ca_path = dir.join("client-ca.pem");
+    let crl_path = dir.join("client.crl.pem");
+    std::fs::write(&cert, &server_cert_pem).unwrap();
+    std::fs::write(&key, &server_key_pem).unwrap();
+    std::fs::write(&ca_path, ca.pem()).unwrap();
+    std::fs::write(&crl_path, crl.pem().unwrap()).unwrap();
+
+    let mut config = base_config(dir.join("data"));
+    config.tls_cert = Some(cert);
+    config.tls_key = Some(key);
+    config.tls_client_ca = Some(ca_path);
+    config.tls_client_crl = Some(crl_path);
+    config.tls_require_client_cert = true;
+    config.tls_require = true;
+    let handle = start(config).unwrap();
+    let http = handle.http_addr.unwrap();
+    let pki = Pki {
+        ca_pem: ca.pem(),
+        server_cert_pem,
+        server_key_pem,
+        client_cert_pem: valid_cert.clone(),
+        client_key_pem: valid_key.clone(),
+        wrong_client_cert_pem: revoked_cert.clone(),
+        wrong_client_key_pem: revoked_key.clone(),
+    };
+    // Valid (unrevoked) client certificate: accepted.
+    assert_eq!(
+        https_health(http, &pki, Some((&valid_cert, &valid_key))).unwrap(),
+        200
+    );
+    // Revoked client certificate: handshake rejected.
+    assert!(
+        https_health(http, &pki, Some((&revoked_cert, &revoked_key))).is_err(),
+        "revoked client certificate must be rejected"
+    );
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

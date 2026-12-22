@@ -129,6 +129,16 @@ impl TokenStore {
         })?;
         let plaintext = format!("vazi_{}", crypto::hex(&random));
         let mut state = self.state.lock().unwrap();
+        // Token names are identities: database-access grants, REST
+        // transaction ownership, rate-limit buckets and audit
+        // records all key on the name. Two live tokens sharing a
+        // name (possibly with different roles) would alias those
+        // checks, so names must be unique among live tokens.
+        if state.tokens.iter().any(|t| t.name == name) {
+            return Err(VaziError::invalid(format!(
+                "an API token named {name:?} already exists; revoke it first or choose another name"
+            )));
+        }
         let id = state.tokens.iter().map(|t| t.id).max().unwrap_or(0) + 1;
         let token = ApiToken {
             id,
@@ -177,6 +187,23 @@ impl TokenStore {
                 "invalid or expired API token",
             )),
         }
+    }
+
+    /// True when a live (unexpired) token with exactly this name
+    /// and role still exists. Long-lived sessions revalidate
+    /// against this so revoking a token (or letting it expire)
+    /// takes effect without waiting for the connection to drop.
+    /// The plaintext is not needed: name+role is the identity the
+    /// session was authenticated as, and names are unique.
+    pub fn identity_still_valid(&self, name: &str, role: Role) -> bool {
+        self.reload_if_changed();
+        let now = now_micros();
+        self.state
+            .lock()
+            .unwrap()
+            .tokens
+            .iter()
+            .any(|t| t.name == name && t.role == role && !t.is_expired(now))
     }
 
     pub fn list(&self) -> Vec<ApiToken> {
@@ -248,8 +275,11 @@ fn parse_tokens(text: &str) -> Result<Vec<ApiToken>> {
         }
         let parts: Vec<&str> = line.split('\t').collect();
         if parts.len() != 6 {
+            // Never echo the row: it carries the token hash, and
+            // this error reaches startup logs.
             return Err(VaziError::encoding(format!(
-                "corrupt tokens file line: {line:?}"
+                "corrupt tokens file line ({} fields, expected 6); row redacted",
+                parts.len()
             )));
         }
         let hash_vec =
@@ -387,6 +417,29 @@ mod tests {
             h.join().unwrap();
         }
         assert!(store.verify(&seed).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_token_names_rejected_and_corrupt_row_redacted() {
+        let dir = std::env::temp_dir().join(format!("vazi-tokens-dup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = TokenStore::open(&dir).unwrap();
+        let (_, plain) = store.create("ci", Role::Admin, None).unwrap();
+        // Same name, lower role: must not alias the admin identity.
+        assert!(store.create("ci", Role::ReadOnly, None).is_err());
+        assert_eq!(store.list().len(), 1);
+        assert!(store.identity_still_valid("ci", Role::Admin));
+        assert!(!store.identity_still_valid("ci", Role::ReadOnly));
+        store.revoke("ci").unwrap();
+        assert!(!store.identity_still_valid("ci", Role::Admin));
+        assert!(store.verify(&plain).is_err());
+        // After revocation the name is free again.
+        assert!(store.create("ci", Role::ReadOnly, None).is_ok());
+        // Corrupt-row errors never echo the stored hash.
+        let hash = "ab".repeat(32);
+        let err = parse_tokens(&format!("1\tci\tadmin\t0\t0\t{hash}\textra\n")).unwrap_err();
+        assert!(!err.message.contains(&hash), "{}", err.message);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

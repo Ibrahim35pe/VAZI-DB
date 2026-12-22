@@ -44,6 +44,7 @@ fn options() -> NetworkClusterOptions {
         rpc_timeout: Duration::from_secs(2),
         resume_pending_on_bootstrap: true,
         allow_degraded_writes: false,
+        tls: None,
     }
 }
 

@@ -78,12 +78,14 @@ use vazi_types::Value;
 pub mod map;
 pub mod network;
 pub mod remote;
+pub mod tls;
 
 pub use map::{MemberAddr, PendingRebalance, PersistedShardMap, ShardMapStore};
 pub use network::{NetworkCluster, NetworkClusterOptions, PutReport};
 pub use remote::{
     NodeStatus, RemoteShardNode, ScanPage, ShardNode, ShardNodeServer, ShardNodeServerOptions,
 };
+pub use tls::{ClusterClientTls, ClusterServerTls, ClusterTlsConfig};
 
 pub type NodeId = String;
 

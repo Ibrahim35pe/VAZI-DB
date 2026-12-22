@@ -48,8 +48,11 @@ closed rather than silently downgrading. The full honest list is
   `tls_require_client_cert` to require them) are verified with
   rustls `WebPkiClientVerifier` on every TLS listener and recorded
   by subject/fingerprint; user/token auth still applies on top.
-  No OCSP/CRL checking; self-signed certificates are for
-  development, not production identity.
+  Optional CRL revocation checking for client certificates
+  (`tls_client_crl`) and the replication primary certificate
+  (`replication_tls_crl`), fail-closed, loaded at startup; no
+  OCSP checking. Self-signed certificates are for development,
+  not production identity.
 - **Passwords**: Argon2id, PHC string storage, OWASP parameters
   (m=19 MiB, t=2, p=1; configurable via `VAZI_ARGON2_*`). Legacy
   PBKDF2-HMAC-SHA256 records verify and are transparently rehashed

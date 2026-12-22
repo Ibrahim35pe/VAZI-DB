@@ -55,7 +55,13 @@ const server = http.createServer((req, res) => {
   }
   const rel = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
   const file = path.normalize(path.join(root, rel));
-  if (!file.startsWith(root) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+  // Prefix check on a path boundary: a sibling like
+  // `<root>-evil/...` also starts with the root string.
+  if (
+    !(file === root || file.startsWith(root + path.sep)) ||
+    !fs.existsSync(file) ||
+    fs.statSync(file).isDirectory()
+  ) {
     res.writeHead(404, { 'content-type': 'text/plain' });
     res.end('not found');
     return;

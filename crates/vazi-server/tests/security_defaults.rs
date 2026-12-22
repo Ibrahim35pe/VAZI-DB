@@ -291,3 +291,61 @@ fn vzp_failed_logins_rate_limited() {
     handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn raw_http(addr: std::net::SocketAddr, request: &str) -> String {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut raw = String::new();
+    let _ = stream.read_to_string(&mut raw);
+    raw
+}
+
+#[test]
+fn http_ambiguous_framing_and_cross_origin_websocket_refused() {
+    let dir = temp_dir("framing");
+    let mut cfg = config(dir.clone());
+    cfg.http_port = Some(0);
+    let handle = start(cfg).unwrap();
+    let http = handle.http_addr.unwrap();
+
+    // Duplicate Content-Length (request smuggling shape): 400.
+    let raw = raw_http(
+        http,
+        "POST /v1/query HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    );
+    assert!(raw.starts_with("HTTP/1.1 400"), "{raw}");
+    // Transfer-Encoding + Content-Length: 400.
+    let raw = raw_http(
+        http,
+        "POST /v1/query HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\nConnection: close\r\n\r\n0\r\n\r\n",
+    );
+    assert!(raw.starts_with("HTTP/1.1 400"), "{raw}");
+    // Unsupported Transfer-Encoding is not silently ignored: 400.
+    let raw = raw_http(
+        http,
+        "POST /v1/query HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip\r\nConnection: close\r\n\r\n",
+    );
+    assert!(raw.starts_with("HTTP/1.1 400"), "{raw}");
+    // API responses carry no-store + nosniff.
+    let raw = raw_http(
+        http,
+        "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    );
+    assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
+    assert!(raw.contains("Cache-Control: no-store"), "{raw}");
+    assert!(raw.contains("X-Content-Type-Options: nosniff"), "{raw}");
+
+    // Cross-origin WebSocket handshake: 403 before auth/upgrade.
+    let raw = raw_http(
+        http,
+        &format!(
+            "GET /v1/ws HTTP/1.1\r\nHost: {http}\r\nOrigin: http://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        ),
+    );
+    assert!(raw.starts_with("HTTP/1.1 403"), "{raw}");
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

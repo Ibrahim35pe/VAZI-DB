@@ -41,7 +41,16 @@
 //!   semantics): only COMMIT (as rollback) / ROLLBACK proceed.
 //!   The PG extended-protocol implicit batch uses the same
 //!   managed transaction, so a failed batch rolls its shard
-//!   writes back too.
+//!   writes back too. A multi-statement request is pre-validated
+//!   whole before any statement executes: writes spanning shards,
+//!   or a shard and the local database, or a statement the router
+//!   refuses anywhere in the request, refuse the request with
+//!   nothing written — sequential autocommit would otherwise
+//!   commit the first cross-shard write before failing on the
+//!   next. Same-target batches still autocommit statement by
+//!   statement, as in the local engine; they are not atomic
+//!   unless wrapped in `BEGIN`/`COMMIT` on one shard. Why no
+//!   real 2PC: `docs/CROSS_SHARD_TXN_2026-12-22.md`.
 //! * Auth. Authentication, per-database access and role checks
 //!   (read-only / read-write / admin) run at the coordinator
 //!   exactly as for local statements, before routing. Table/column
@@ -72,7 +81,7 @@ use vazi_types::Value;
 
 use crate::consensus::{split_statements, RouterState};
 use crate::shard_router::{
-    RoutedOutcome, RouterShardMap, ShardMember, ShardRouter, ShardRouterOptions,
+    PlannedWrite, RoutedOutcome, RouterShardMap, ShardMember, ShardRouter, ShardRouterOptions,
     ShardRouterSession, ShardedTable,
 };
 use crate::{check_role, log, ServerConfig, Shared};
@@ -326,11 +335,111 @@ impl Shared {
         params: &[Value],
     ) -> Result<QueryResult> {
         let statements = split_statements(sql)?;
+        if statements.len() > 1 {
+            // Pre-validate the whole request before executing any
+            // of it. Statements otherwise run sequentially, each
+            // autocommitting, so a request whose writes span
+            // shards (or a shard and the local database) would
+            // commit its first write and only then fail or land
+            // its second — a partial cross-shard write with no
+            // 2PC to make it atomic. Refusing the request whole,
+            // before anything executes, keeps "cross-shard writes
+            // are refused" true for multi-statement requests too.
+            if let Err(e) = self.precheck_batch(router, &statements, params) {
+                if router.shard.in_txn {
+                    router.shard.failed = true;
+                }
+                return Err(e);
+            }
+        }
         let mut last = QueryResult::default();
         for statement_sql in &statements {
             last = self.execute_one_sharded(session, router, statement_sql, params)?;
         }
         Ok(last)
+    }
+
+    /// Batch pre-validation for [`Self::execute_sharded`]: every
+    /// statement must classify/plan cleanly (a refused statement
+    /// anywhere in the request refuses the request before its
+    /// earlier writes commit), and all writes in the request must
+    /// land on one target — one shard, the local database, or a
+    /// DDL broadcast. Reads may touch anything routable. This
+    /// does not make a same-target batch atomic (statements still
+    /// autocommit sequentially, as in the local engine); it only
+    /// prevents partial *cross-target* writes.
+    fn precheck_batch(
+        &self,
+        router: &RouterState,
+        statements: &[String],
+        params: &[Value],
+    ) -> Result<()> {
+        let shard_router = self
+            .shard_router
+            .as_ref()
+            .expect("execute_sharded without a router");
+        #[derive(PartialEq)]
+        enum WriteTarget {
+            Local,
+            Shard(u32),
+            Broadcast,
+        }
+        impl WriteTarget {
+            fn label(&self) -> String {
+                match self {
+                    WriteTarget::Local => "the coordinator's local database".to_string(),
+                    WriteTarget::Shard(shard) => format!("shard {shard}"),
+                    WriteTarget::Broadcast => "every shard member (DDL broadcast)".to_string(),
+                }
+            }
+        }
+        let mut target: Option<WriteTarget> = None;
+        for statement_sql in statements {
+            check_role(router.role(), statement_sql)?;
+            let parsed = parse_all(statement_sql)?;
+            let stmt = &parsed[0];
+            let write_target = match classify(stmt, shard_router) {
+                Target::Reject(message) => {
+                    return Err(VaziError::new(ErrorCode::NotImplemented, message))
+                }
+                Target::Routed => match shard_router.planned_write(stmt, params)? {
+                    Some(PlannedWrite::Shard(shard)) => Some(WriteTarget::Shard(shard)),
+                    Some(PlannedWrite::Broadcast) => Some(WriteTarget::Broadcast),
+                    None => None,
+                },
+                Target::Local => {
+                    if is_write(stmt) {
+                        Some(WriteTarget::Local)
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(write_target) = write_target {
+                match &target {
+                    None => target = Some(write_target),
+                    Some(existing) if *existing == write_target => {}
+                    Some(existing) => {
+                        return Err(VaziError::new(
+                            ErrorCode::NotImplemented,
+                            format!(
+                                "multi-statement request writes to both {} and {}; \
+                                 cross-shard / local+shard writes are not atomic \
+                                 (no two-phase commit: shard nodes have no durable \
+                                 prepare), so the whole request was refused before \
+                                 any statement executed and nothing was written. \
+                                 Send the writes as separate requests if \
+                                 non-atomic sequencing is intended, or keep one \
+                                 transaction on a single shard",
+                                existing.label(),
+                                write_target.label()
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn execute_one_sharded(
@@ -823,8 +932,11 @@ fn mixing_error(first: &str, second: &str) -> VaziError {
         format!(
             "this transaction already wrote to the {first}; writing to the {second} \
              in the same transaction would need two-phase commit, which shard \
-             routing does not provide (no cross-shard / local+shard transactions). \
-             COMMIT or ROLLBACK first, then run the other write in its own transaction"
+             routing does not provide (shard nodes have no durable prepare; \
+             no cross-shard / local+shard transactions). The refused write was \
+             not executed and nothing was written on the {second} side; the \
+             transaction is aborted — COMMIT (as rollback) or ROLLBACK first, \
+             then run the other write in its own transaction"
         ),
     )
 }

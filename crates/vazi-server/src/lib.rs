@@ -85,7 +85,7 @@ pub const HARD_MAX_REQUEST_BYTES: usize = 1536 * 1024 * 1024;
 /// either heartbeat or should raise this value.
 pub const DEFAULT_READ_TIMEOUT_SECS: u64 = 60;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
@@ -158,6 +158,16 @@ pub struct ServerConfig {
     /// may still connect; presented certificates are verified and
     /// recorded.
     pub tls_require_client_cert: bool,
+    /// mTLS revocation: PEM bundle of X.509 CRLs (`-----BEGIN X509
+    /// CRL-----`) issued by the `tls_client_ca` CA(s). When set,
+    /// client certificates listed on a CRL are rejected at
+    /// handshake time (rustls/webpki revocation checking, unknown
+    /// or expired-CRL status fails closed). Requires
+    /// `tls_client_ca`. Config `tls_client_crl` / env
+    /// `VAZI_TLS_CLIENT_CRL`. Loaded once at startup: rotating a
+    /// CRL means restarting (or reloading) the server. There is
+    /// no OCSP checking.
+    pub tls_client_crl: Option<PathBuf>,
     /// Continuous WAL archiving: directory receiving consistent
     /// whole-segment WAL snapshots (`wal-<first>-<last>.log` +
     /// `.sha256`, same format as `vazi backup archive-wal`) for
@@ -250,6 +260,13 @@ pub struct ServerConfig {
     pub replication_tls_key: Option<PathBuf>,
     /// Standby side: TLS server name to verify (default localhost).
     pub replication_tls_server_name: Option<String>,
+    /// Standby side: PEM bundle of X.509 CRLs for the
+    /// `replication_tls_ca` CA(s); a primary certificate listed
+    /// on a CRL is rejected (unknown/expired status fails
+    /// closed). Requires `replication_tls_ca`. Config
+    /// `replication_tls_crl` / env `VAZI_REPLICATION_TLS_CRL`.
+    /// Loaded once at startup; no OCSP.
+    pub replication_tls_crl: Option<PathBuf>,
     /// Replication log pruning bounds (Phase 3 WP-5/WP-9):
     /// entries kept behind the slowest confirmed standby LSN,
     /// plus an extra safety margin. Env
@@ -322,6 +339,41 @@ pub struct ServerConfig {
     pub shard_node_listen: Option<String>,
 }
 
+/// Manual `Debug`: the derived impl would print the plaintext
+/// secrets this struct carries (`admin_password`,
+/// `encryption_passphrase`, `shard_secret`) into any log line or
+/// panic message that formats a config. Secrets render as
+/// `<redacted>` / `None`; the rest is a non-exhaustive summary.
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted = |present: bool| if present { Some("<redacted>") } else { None };
+        f.debug_struct("ServerConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("data_dir", &self.data_dir)
+            .field("database", &self.database)
+            .field("allow_anonymous", &self.allow_anonymous)
+            .field(
+                "allow_insecure_plaintext_remote",
+                &self.allow_insecure_plaintext_remote,
+            )
+            .field("http_port", &self.http_port)
+            .field("pg_port", &self.pg_port)
+            .field("tls_configured", &self.tls_configured())
+            .field("tls_require_client_cert", &self.tls_require_client_cert)
+            .field("consensus", &self.consensus)
+            .field("replication_port", &self.replication_port)
+            .field("admin_username", &self.admin_username)
+            .field("admin_password", &redacted(self.admin_password.is_some()))
+            .field(
+                "encryption_passphrase",
+                &redacted(self.encryption_passphrase.is_some()),
+            )
+            .field("shard_secret", &redacted(self.shard_secret.is_some()))
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -350,6 +402,7 @@ impl Default for ServerConfig {
             tls_require: false,
             tls_client_ca: None,
             tls_require_client_cert: false,
+            tls_client_crl: None,
             wal_archive_dir: None,
             wal_archive_interval_secs: 60,
             argon2_m_kib: vazi_crypto::Argon2Params::default().m_kib,
@@ -385,6 +438,7 @@ impl Default for ServerConfig {
             replication_tls_cert: None,
             replication_tls_key: None,
             replication_tls_server_name: None,
+            replication_tls_crl: None,
             replication_log_retention_entries: 1024,
             replication_log_prune_margin_entries: 0,
             shard_members: None,
@@ -502,6 +556,7 @@ impl ServerConfig {
                 self.tls_require_client_cert =
                     parse_bool(value).ok_or_else(|| bad("tls_require_client_cert"))?
             }
+            "tls_client_crl" => self.tls_client_crl = Some(PathBuf::from(value)),
             "wal_archive_dir" => self.wal_archive_dir = Some(PathBuf::from(value)),
             "wal_archive_interval_secs" => {
                 self.wal_archive_interval_secs =
@@ -607,6 +662,9 @@ impl ServerConfig {
             "replication_tls_server_name" => {
                 self.replication_tls_server_name = Some(value.to_string())
             }
+            "replication_tls_crl" => {
+                self.replication_tls_crl = Some(PathBuf::from(value))
+            }
             "replication_log_retention_entries" => {
                 self.replication_log_retention_entries = value
                     .parse()
@@ -709,6 +767,7 @@ impl ServerConfig {
             ("VAZI_TLS_REQUIRE", "tls_require"),
             ("VAZI_TLS_CLIENT_CA", "tls_client_ca"),
             ("VAZI_TLS_REQUIRE_CLIENT_CERT", "tls_require_client_cert"),
+            ("VAZI_TLS_CLIENT_CRL", "tls_client_crl"),
             ("VAZI_WAL_ARCHIVE_DIR", "wal_archive_dir"),
             (
                 "VAZI_WAL_ARCHIVE_INTERVAL_SECS",
@@ -753,6 +812,7 @@ impl ServerConfig {
                 "VAZI_REPLICATION_TLS_SERVER_NAME",
                 "replication_tls_server_name",
             ),
+            ("VAZI_REPLICATION_TLS_CRL", "replication_tls_crl"),
             (
                 "VAZI_REPLICATION_LOG_RETENTION_ENTRIES",
                 "replication_log_retention_entries",
@@ -877,6 +937,16 @@ impl ServerConfig {
         if self.tls_require_client_cert && self.tls_client_ca.is_none() {
             return Err(VaziError::invalid(
                 "tls_require_client_cert is on but no tls_client_ca is configured",
+            ));
+        }
+        if self.tls_client_crl.is_some() && self.tls_client_ca.is_none() {
+            return Err(VaziError::invalid(
+                "tls_client_crl is set but no tls_client_ca is configured; CRLs only apply to mTLS client certificates",
+            ));
+        }
+        if self.replication_tls_crl.is_some() && self.replication_tls_ca.is_none() {
+            return Err(VaziError::invalid(
+                "replication_tls_crl is set but no replication_tls_ca is configured; CRLs only apply when verifying the primary certificate",
             ));
         }
         if self.tls_client_ca.is_some() && self.tls_cert.is_none() && !self.tls_self_signed {
@@ -1220,7 +1290,30 @@ fn parse_bool(value: &str) -> Option<bool> {
     }
 }
 
+/// Escape control characters so untrusted field values (a
+/// certificate CN, a startup username, a peer-supplied id) cannot
+/// forge extra log lines or smuggle terminal escapes into the
+/// structured log. Applied to every field string in [`log`].
+pub(crate) fn sanitize_log_fields(fields: &str) -> String {
+    if !fields.chars().any(|c| c.is_control()) {
+        return fields.to_string();
+    }
+    let mut out = String::with_capacity(fields.len());
+    for c in fields.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Structured log line to stderr: `ts_micros=.. level=.. event=.. k=v..`
+/// Field values are control-character-escaped (see
+/// [`sanitize_log_fields`]) so a log line is always one line.
 pub fn log(level: &str, event: &str, fields: &str) {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1228,7 +1321,8 @@ pub fn log(level: &str, event: &str, fields: &str) {
         .unwrap_or(0);
     let _ = writeln!(
         std::io::stderr(),
-        "ts_micros={ts} level={level} event={event} {fields}"
+        "ts_micros={ts} level={level} event={event} {}",
+        sanitize_log_fields(fields)
     );
 }
 
@@ -1520,6 +1614,23 @@ impl Shared {
             ErrorCode::AuthenticationFailed,
             "authentication required: Authorization: Bearer <api-token> or Basic <user:password>",
         ))
+    }
+
+    /// Revalidate a long-lived session's identity against the
+    /// current auth/token stores: a deleted user, a changed role,
+    /// or a revoked/expired token must stop working on already
+    /// open VZP/PG/WebSocket connections, not only on the next
+    /// login. Anonymous sessions are valid only while anonymous
+    /// mode is still configured.
+    pub fn identity_still_valid(&self, identity: &Identity) -> bool {
+        match identity.kind {
+            "user" => self.auth.role_of(&identity.name) == Some(identity.role),
+            "token" => self
+                .tokens
+                .identity_still_valid(&identity.name, identity.role),
+            "anonymous" => self.config.allow_anonymous,
+            _ => false,
+        }
     }
 
     /// Like `open_session`, with the authenticated identity attached
@@ -1934,22 +2045,24 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
     let (tls_config, tls_cert_path) =
         if let (Some(cert), Some(key)) = (&config.tls_cert, &config.tls_key) {
             (
-                Some(tls::load_server_config_with_client_auth(
+                Some(tls::load_server_config_with_client_auth_crl(
                     cert,
                     key,
                     config.tls_client_ca.as_deref(),
                     config.tls_require_client_cert,
+                    config.tls_client_crl.as_deref(),
                 )?),
                 Some(cert.clone()),
             )
         } else if config.tls_self_signed {
             let (cert, key) = tls::ensure_self_signed(&config.data_dir, &[])?;
             (
-                Some(tls::load_server_config_with_client_auth(
+                Some(tls::load_server_config_with_client_auth_crl(
                     &cert,
                     &key,
                     config.tls_client_ca.as_deref(),
                     config.tls_require_client_cert,
+                    config.tls_client_crl.as_deref(),
                 )?),
                 Some(cert),
             )
@@ -2627,7 +2740,27 @@ fn handle_connection(mut stream: ConnStream, shared: &Shared) -> Result<()> {
         prepared: HashMap::new(),
         next_prepared: 1,
     };
+    // Total pre-auth budget: the per-read timeout alone lets a
+    // peer hold a connection slot forever by trickling PINGs or
+    // failed AUTHs just inside the idle cap. Authentication must
+    // complete within 30s and 32 frames of connecting (HELLO +
+    // AUTH is 2; the slack covers a few failed attempts, which
+    // the auth failure limiter also bounds).
+    let connected_at = Instant::now();
+    let mut pre_auth_frames = 0u32;
     loop {
+        if conn.username.is_none() && !shared.config.allow_anonymous {
+            pre_auth_frames += 1;
+            if pre_auth_frames > 32 || connected_at.elapsed() > Duration::from_secs(30) {
+                let _ = send_error(
+                    &mut stream,
+                    ErrorCode::AuthenticationFailed.as_u32(),
+                    "authentication did not complete in time; reconnect and authenticate promptly",
+                    true,
+                );
+                break;
+            }
+        }
         // Pre-auth frames (HELLO/AUTH) are tiny; cap them far below
         // max_frame so an unauthenticated peer cannot make the
         // server buffer a media-sized frame before proving identity.
@@ -2640,7 +2773,13 @@ fn handle_connection(mut stream: ConnStream, shared: &Shared) -> Result<()> {
                     .config
                     .read_timeout()
                     .unwrap_or(Duration::from_secs(30))
-                    .min(Duration::from_secs(30)),
+                    .min(Duration::from_secs(30))
+                    // Remaining total pre-auth budget (see above).
+                    .min(
+                        Duration::from_secs(30)
+                            .saturating_sub(connected_at.elapsed())
+                            .max(Duration::from_millis(1)),
+                    ),
             )
         } else {
             shared.config.read_timeout()
@@ -2772,7 +2911,12 @@ fn dispatch(
             {
                 Ok(role) => role,
                 Err(e) => {
-                    shared.audit("auth", &username, "evp_login", "failure", "");
+                    // Audit genuine credential failures only: a
+                    // rate-limited flood must not become an
+                    // audit-log flooding vector.
+                    if e.code == ErrorCode::AuthenticationFailed {
+                        shared.audit("auth", &username, "evp_login", "failure", "");
+                    }
                     return Err(e);
                 }
             };
@@ -2783,8 +2927,10 @@ fn dispatch(
                 "success",
                 &format!("role={}", role.as_str()),
             );
-            conn.username = Some(username.clone());
-            conn.role = Some(role);
+            // Check database access BEFORE marking the connection
+            // authenticated: a refused AUTH must leave the
+            // connection in the pre-auth state (frame cap, read
+            // deadline, frame budget), not half-authenticated.
             if let Some(database) = &conn.database {
                 let identity = Identity {
                     name: username.clone(),
@@ -2793,7 +2939,16 @@ fn dispatch(
                 };
                 shared.check_database_access(&identity, database)?;
             }
-            let session = open_session(shared, conn)?;
+            conn.username = Some(username.clone());
+            conn.role = Some(role);
+            let session = match open_session(shared, conn) {
+                Ok(session) => session,
+                Err(e) => {
+                    conn.username = None;
+                    conn.role = None;
+                    return Err(e);
+                }
+            };
             let auth_ok = AuthOk {
                 username: username.clone(),
                 role,
@@ -2854,6 +3009,14 @@ fn dispatch(
                 return Err(VaziError::new(
                     ErrorCode::AuthenticationFailed,
                     "AUTH required before queries",
+                ));
+            }
+            // Revocation takes effect on open connections: a
+            // deleted user / changed role stops here.
+            if !shared.identity_still_valid(&conn.identity()) {
+                return Err(VaziError::new(
+                    ErrorCode::AuthenticationFailed,
+                    "identity is no longer valid (user deleted or role changed); reconnect",
                 ));
             }
             handle_query_message(stream, shared, conn, msg_type, payload)?;
@@ -3274,3 +3437,55 @@ fn send_row_batch(stream: &mut ConnStream, batch: &[&Vec<Value>]) -> Result<()> 
 
 /// Values are re-exported for SDK/test convenience.
 pub type WireValue = Value;
+
+#[cfg(test)]
+mod security_unit_tests {
+    use super::*;
+
+    #[test]
+    fn log_fields_cannot_forge_lines() {
+        let forged = "user=alice\nts_micros=0 level=info event=admin_created\r\x1b[31m";
+        let clean = sanitize_log_fields(forged);
+        assert!(!clean.contains('\n') && !clean.contains('\r'));
+        assert!(!clean.chars().any(|c| c.is_control()));
+        assert!(clean.contains("\\n"), "{clean}");
+        // Ordinary fields pass through unchanged.
+        assert_eq!(
+            sanitize_log_fields("user=alice role=admin"),
+            "user=alice role=admin"
+        );
+    }
+
+    #[test]
+    fn config_debug_redacts_secrets() {
+        let config = ServerConfig {
+            admin_password: Some("admin-secret-value".to_string()),
+            encryption_passphrase: Some("passphrase-value".to_string()),
+            shard_secret: Some("shard-secret-value".to_string()),
+            ..Default::default()
+        };
+        let debug = format!("{config:?}");
+        for secret in [
+            "admin-secret-value",
+            "passphrase-value",
+            "shard-secret-value",
+        ] {
+            assert!(!debug.contains(secret), "{debug}");
+        }
+        assert!(debug.contains("<redacted>"), "{debug}");
+    }
+
+    #[test]
+    fn crl_config_requires_its_ca() {
+        let config = ServerConfig {
+            tls_client_crl: Some(PathBuf::from("crl.pem")),
+            ..Default::default()
+        };
+        assert!(config.validate().is_err());
+        let config = ServerConfig {
+            replication_tls_crl: Some(PathBuf::from("crl.pem")),
+            ..Default::default()
+        };
+        assert!(config.validate().is_err());
+    }
+}

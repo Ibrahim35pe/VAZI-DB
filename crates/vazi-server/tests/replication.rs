@@ -315,14 +315,14 @@ fn sync_replication_snapshot_ack_and_read_replica() {
         "CREATE TABLE items (id BIGINT PRIMARY KEY, label TEXT)",
     );
     query_ok(&primary, "INSERT INTO items VALUES (1, 'before-standby')");
-    let (code, json) = register(&primary, "standby1", &["primary_db"], "sync", "s3cret-sync");
+    let (code, json) = register(&primary, "standby1", &["primary_db"], "sync", "s3cret-sync-0123456789");
     assert_eq!(code, 201, "{}", json.to_string_compact());
     let standby = start_standby(
         standby_dir.clone(),
         "standby1",
         primary.replication_addr().unwrap(),
         &["primary_db"],
-        "s3cret-sync",
+        "s3cret-sync-0123456789",
     );
     wait_connected(&primary, "standby1");
     wait_rows(
@@ -423,13 +423,13 @@ fn sync_standby_paused_never_acks_early_and_down_rejects_before_execute() {
         &primary,
         "CREATE TABLE t (id BIGINT PRIMARY KEY, label TEXT)",
     );
-    register(&primary, "standby1", &["primary_db"], "sync", "s3cret-down");
+    register(&primary, "standby1", &["primary_db"], "sync", "s3cret-down-0123456789");
     let standby = start_standby(
         standby_dir.clone(),
         "standby1",
         primary.replication_addr().unwrap(),
         &["primary_db"],
-        "s3cret-down",
+        "s3cret-down-0123456789",
     );
     wait_connected(&primary, "standby1");
     wait_rows(&standby, "SELECT id FROM t", "[]");
@@ -482,7 +482,7 @@ fn sync_standby_paused_never_acks_early_and_down_rejects_before_execute() {
         "standby1",
         primary.replication_addr().unwrap(),
         &["primary_db"],
-        "s3cret-down",
+        "s3cret-down-0123456789",
     );
     wait_connected(&primary, "standby1");
     query_ok(&primary, "INSERT INTO t VALUES (3, 'back-online')");
@@ -501,13 +501,13 @@ fn async_lag_measured_exposed_and_audited() {
     let standby_dir = temp_dir("lag-standby");
     let primary = start_primary(primary_dir.clone(), "primary1");
     query_ok(&primary, "CREATE TABLE t (id BIGINT PRIMARY KEY)");
-    register(&primary, "standby1", &["primary_db"], "async", "s3cret-lag");
+    register(&primary, "standby1", &["primary_db"], "async", "s3cret-lag-0123456789");
     let standby = start_standby(
         standby_dir.clone(),
         "standby1",
         primary.replication_addr().unwrap(),
         &["primary_db"],
-        "s3cret-lag",
+        "s3cret-lag-0123456789",
     );
     wait_connected(&primary, "standby1");
     admin_post(&standby, "/v1/admin/replication/pause", Json::obj(vec![]));
@@ -661,12 +661,12 @@ fn per_database_isolation_and_extra_database_replication() {
     );
 
     // Standby registered for primary_db only.
-    register(&primary, "standby1", &["primary_db"], "async", "s3cret-iso");
+    register(&primary, "standby1", &["primary_db"], "async", "s3cret-iso-0123456789");
     // Raw HELLO asking for shop with a valid credential: rejected.
     let frame = raw_hello(
         primary.replication_addr().unwrap(),
         "standby1",
-        "s3cret-iso",
+        "s3cret-iso-0123456789",
         &["shop"],
     )
     .expect("error frame");
@@ -682,7 +682,7 @@ fn per_database_isolation_and_extra_database_replication() {
         "standby1",
         primary.replication_addr().unwrap(),
         &["primary_db"],
-        "s3cret-iso",
+        "s3cret-iso-0123456789",
     );
     wait_connected(&primary, "standby1");
     wait_rows(
@@ -710,13 +710,13 @@ fn per_database_isolation_and_extra_database_replication() {
 
     // A second standby registered for shop replicates the extra
     // database (snapshot + streaming).
-    register(&primary, "shop-standby", &["shop"], "async", "s3cret-shop");
+    register(&primary, "shop-standby", &["shop"], "async", "s3cret-shop-0123456789");
     let shop_standby = start_standby(
         shop_dir.clone(),
         "shop-standby",
         primary.replication_addr().unwrap(),
         &["shop"],
-        "s3cret-shop",
+        "s3cret-shop-0123456789",
     );
     wait_connected(&primary, "shop-standby");
     wait_until("shop snapshot applied", Duration::from_secs(15), || {
@@ -763,14 +763,14 @@ fn promotion_fences_old_primary_and_rejoin_catches_up() {
         "standby1",
         &["primary_db"],
         "sync",
-        "s3cret-promo",
+        "s3cret-promo-0123456789",
     );
     let standby = start_standby(
         standby_dir.clone(),
         "standby1",
         primary.replication_addr().unwrap(),
         &["primary_db"],
-        "s3cret-promo",
+        "s3cret-promo-0123456789",
     );
     wait_connected(&primary, "standby1");
     query_ok(
@@ -871,14 +871,14 @@ fn audit_events_and_admin_only_surface() {
         "standby1",
         &["primary_db"],
         "sync",
-        "s3cret-audit",
+        "s3cret-audit-0123456789",
     );
     let standby = start_standby(
         standby_dir.clone(),
         "standby1",
         primary.replication_addr().unwrap(),
         &["primary_db"],
-        "s3cret-audit",
+        "s3cret-audit-0123456789",
     );
     wait_connected(&primary, "standby1");
     query_ok(&primary, "INSERT INTO t VALUES (1)");
@@ -895,7 +895,7 @@ fn audit_events_and_admin_only_surface() {
     for action in ["register", "connect", "sync_ack"] {
         assert!(text.contains(action), "audit missing {action}: {text}");
     }
-    assert!(!text.contains("s3cret-audit"), "secret in audit response");
+    assert!(!text.contains("s3cret-audit-0123456789"), "secret in audit response");
 
     // Admin-only: unauthenticated and readonly-token requests fail.
     let (code, _) = http(
@@ -1104,7 +1104,7 @@ fn mtls_required_plaintext_and_wrong_cert_rejected() {
                 ("id", Json::str("standby1")),
                 ("databases", Json::Array(vec![Json::str("primary_db")])),
                 ("mode", Json::str("sync")),
-                ("secret", Json::str("s3cret-tls")),
+                ("secret", Json::str("s3cret-tls-0123456789")),
                 ("cert_fingerprint", Json::str(client_fingerprint.clone())),
             ])
             .to_string_compact(),
@@ -1121,7 +1121,7 @@ fn mtls_required_plaintext_and_wrong_cert_rejected() {
                 ("id", Json::str("standby2")),
                 ("databases", Json::Array(vec![Json::str("primary_db")])),
                 ("mode", Json::str("async")),
-                ("secret", Json::str("s3cret-tls2")),
+                ("secret", Json::str("s3cret-tls2-0123456789")),
                 ("cert_fingerprint", Json::str(other_fingerprint)),
             ])
             .to_string_compact(),
@@ -1170,7 +1170,7 @@ fn mtls_required_plaintext_and_wrong_cert_rejected() {
     let standby_ca = write_pem(&standby_dir, "ca.pem", &pki.ca_pem);
     let standby_cert = write_pem(&standby_dir, "client-cert.pem", &pki.client_cert_pem);
     let standby_key = write_pem(&standby_dir, "client-key.pem", &pki.client_key_pem);
-    let standby_secret = secret_file(&standby_dir, "s3cret-tls");
+    let standby_secret = secret_file(&standby_dir, "s3cret-tls-0123456789");
     let standby = start(ServerConfig {
         replication_port: Some(0),
         replication_id: Some("standby1".to_string()),
@@ -1220,7 +1220,7 @@ fn mtls_required_plaintext_and_wrong_cert_rejected() {
     let impostor_ca = write_pem(&impostor_dir, "ca.pem", &pki.ca_pem);
     let impostor_cert = write_pem(&impostor_dir, "client-cert.pem", &pki.client_cert_pem);
     let impostor_key = write_pem(&impostor_dir, "client-key.pem", &pki.client_key_pem);
-    let impostor_secret = secret_file(&impostor_dir, "s3cret-tls2");
+    let impostor_secret = secret_file(&impostor_dir, "s3cret-tls2-0123456789");
     let impostor = start(ServerConfig {
         replication_id: Some("standby2".to_string()),
         replication_primary: Some(repl_addr.to_string()),

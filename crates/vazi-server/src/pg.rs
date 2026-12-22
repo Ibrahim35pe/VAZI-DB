@@ -6431,7 +6431,16 @@ pub(crate) fn handle_pg_connection(stream: TcpStream, shared: &Shared) -> Result
     // --- Startup phase (with optional SSLRequest -> TLS upgrade) ---
     let mut stream = ConnStream::plain(stream);
     let startup_settings: Vec<(String, String)>;
+    // Negotiation budget: at most a couple of SSL/GSS requests
+    // before the real startup packet. The per-read handshake
+    // timeout alone lets a peer repeat SSLRequest forever and
+    // hold the connection slot pre-auth.
+    let mut negotiation_packets = 0u32;
     let (username, database) = loop {
+        negotiation_packets += 1;
+        if negotiation_packets > 3 {
+            return Ok(());
+        }
         let packet = match read_startup_packet(&mut stream)? {
             Some(packet) => packet,
             None => return Ok(()),
@@ -6571,8 +6580,12 @@ pub(crate) fn handle_pg_connection(stream: TcpStream, shared: &Shared) -> Result
                 );
                 role
             }
-            Err(_) => {
-                shared.audit("auth", &username, "pg_login", "failure", "");
+            Err(e) => {
+                // Genuine credential failures only: a rate-limited
+                // flood must not flood the audit log.
+                if e.code == vazi_core::ErrorCode::AuthenticationFailed {
+                    shared.audit("auth", &username, "pg_login", "failure", "");
+                }
                 shared.metrics.error();
                 send_error(
                     &mut stream,
@@ -6723,6 +6736,27 @@ fn run_main_loop(shared: &Shared, stream: &mut PgStream, conn: &mut Conn) -> Res
 
         if kind == b'X' {
             break; // Terminate, honoured even while skipping to Sync
+        }
+        // Revocation takes effect on open connections.
+        if !shared.identity_still_valid(&crate::Identity {
+            name: conn.username.clone(),
+            role: conn.role,
+            kind: if shared.config.allow_anonymous {
+                "anonymous"
+            } else {
+                "user"
+            },
+        }) {
+            send_error(
+                stream,
+                "FATAL",
+                &PgError::new(
+                    "28P01",
+                    "identity is no longer valid (user deleted or role changed); reconnect",
+                ),
+            );
+            let _ = stream.flush();
+            break;
         }
         if conn.skipping_to_sync && kind != b'S' {
             continue; // discard until Sync, as PostgreSQL does

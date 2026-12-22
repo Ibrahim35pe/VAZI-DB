@@ -52,7 +52,12 @@
 //!   the shard of the first keyed statement inside `BEGIN`, runs
 //!   `BEGIN`/statements/`COMMIT` on persistent connections to that
 //!   shard's owners, and rejects any statement that would touch a
-//!   different shard (no 2PC in this phase).
+//!   different shard before sending it. There is no 2PC: the
+//!   engine has no durable prepare (an open transaction lives in
+//!   one session and rolls back on disconnect/crash), so a
+//!   coordinator decision could not be honoured by a participant
+//!   that restarted — see `docs/CROSS_SHARD_TXN_2026-12-22.md` for
+//!   the evidence and what a real implementation requires.
 //! * **DDL broadcast**: `CREATE TABLE` for a sharded table (via
 //!   [`ShardRouter::create_sharded_table`], which records the shard
 //!   key in the router's registry — the admin-side registry the
@@ -1975,6 +1980,15 @@ struct Plan {
     scatter: Option<ScatterPlan>,
 }
 
+/// Where a routed write lands, for batch pre-validation (see
+/// [`ShardRouter::planned_write`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlannedWrite {
+    Shard(u32),
+    /// DDL broadcast to every member.
+    Broadcast,
+}
+
 fn unsupported(msg: impl Into<String>) -> VaziError {
     VaziError::new(ErrorCode::NotImplemented, msg.into())
 }
@@ -2430,7 +2444,9 @@ fn analyze_insert(
             Some(s) if s != row_shard => {
                 return Err(unsupported(format!(
                     "multi-row INSERT INTO {:?} spans shards {s} and {row_shard}; \
-                     cross-shard writes are not atomic in this phase — \
+                     cross-shard writes are not atomic (no two-phase commit: \
+                     shard nodes have no durable prepare), so the statement \
+                     was refused before anything was written — \
                      insert per shard (one statement per shard key)",
                     table.name
                 )))
@@ -2464,14 +2480,17 @@ fn analyze_keyed_write(
         }),
         Some(KeyRoute::InList(_)) => Err(unsupported(format!(
             "{verb} on {:?} with a shard-key IN list may span shards; \
-             cross-shard writes are not atomic in this phase — \
+             cross-shard writes are not atomic (no two-phase commit: \
+             shard nodes have no durable prepare), so the statement \
+             was refused before anything was written — \
              use one {verb} per shard key value",
             table.name
         ))),
         None => Err(unsupported(format!(
             "{verb} on sharded table {:?} without a shard-key equality \
-             (WHERE {} = <value>) cannot be routed in this phase: \
-             unkeyed cross-shard writes are not atomic",
+             (WHERE {} = <value>) cannot be routed: unkeyed cross-shard \
+             writes are not atomic (no two-phase commit: shard nodes \
+             have no durable prepare); nothing was written",
             table.name, table.shard_key
         ))),
     }
@@ -3075,6 +3094,33 @@ impl ShardRouter {
             }
             _ => {}
         }
+    }
+
+    /// Placement of a routed write/DDL statement, without sending
+    /// anything to a node: `Ok(None)` for a routed read. The
+    /// server wiring uses this to pre-validate a multi-statement
+    /// request before executing any of it, so a request whose
+    /// writes span shards (or a shard and the local database) is
+    /// refused whole instead of committing its first write and
+    /// failing on a later one — there is no two-phase commit to
+    /// make such a request atomic (shard nodes have no durable
+    /// prepare; see `docs/CROSS_SHARD_TXN_2026-12-22.md`). A
+    /// statement the router would refuse errors here exactly as
+    /// it would at execution.
+    pub(crate) fn planned_write(
+        &self,
+        stmt: &Statement,
+        params: &[Value],
+    ) -> Result<Option<PlannedWrite>> {
+        let inner = self.inner.read().unwrap();
+        let plan = analyze(&inner, stmt, params)?;
+        Ok(match plan.kind {
+            PlanKind::Read => None,
+            PlanKind::Write => Some(PlannedWrite::Shard(
+                plan.shard.expect("write plan has a shard"),
+            )),
+            PlanKind::Ddl => Some(PlannedWrite::Broadcast),
+        })
     }
 
     /// A session for explicit single-shard transactions.
@@ -3689,7 +3735,9 @@ impl ShardRouterSession {
                 return Err(unsupported(
                     "statement without a shard-key equality inside a \
                      transaction would scatter across shards; cross-shard \
-                     transactions are not supported in this phase",
+                     transactions are not supported (no two-phase commit: \
+                     shard nodes have no durable prepare). The statement \
+                     was not executed; the transaction is unchanged",
                 ))
             }
         };
@@ -3701,7 +3749,11 @@ impl ShardRouterSession {
                 return Err(unsupported(format!(
                     "statement routes to shard {shard} but the open transaction \
                      is pinned to shard {pinned}; cross-shard transactions are \
-                     not supported in this phase (COMMIT or ROLLBACK first)"
+                     not supported (no two-phase commit: shard nodes have no \
+                     durable prepare). The statement was not executed and \
+                     nothing was written on shard {shard}; COMMIT or ROLLBACK \
+                     the pinned transaction first, then run it in its own \
+                     transaction"
                 )));
             }
         }

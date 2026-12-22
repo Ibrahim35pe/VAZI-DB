@@ -13,6 +13,11 @@ description = "Vazi DB sharding layer: consistent-hash shard map with epochs, re
 vazi-core = { path = "../vazi-core", version = "0.1.0" }
 vazi-sql = { path = "../vazi-sql", version = "0.1.0" }
 vazi-types = { path = "../vazi-types", version = "0.1.0" }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+
+[dev-dependencies]
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rcgen = "0.13.2"
 
 [lints]
 workspace = true

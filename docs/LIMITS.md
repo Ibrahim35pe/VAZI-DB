@@ -152,7 +152,15 @@ distributed database, and not an analytical engine.
   `--allow-insecure-plaintext-remote`) — trusted private network or
   TLS-terminating proxy only. On loopback, plaintext remains
   possible: passwords/tokens then cross in cleartext locally.
-- TLS has **no CRL/OCSP revocation checking**. Self-signed
+- TLS revocation: optional **CRL checking** for mTLS client
+  certificates (`tls_client_crl`, PEM X.509 CRL bundle from the
+  client CA) and for the replication primary certificate
+  (`replication_tls_crl`), failing closed on listed/unknown
+  status or an expired CRL; CRLs load once at startup (rotate =
+  restart). **No OCSP** checking (rustls has no OCSP client),
+  and no CRL option yet in the client SDKs or on the
+  fingerprint-pinned consensus/shard channels (revoke there via
+  the identity registry / CA rotation). Self-signed
   certificates are for development (clients pin the exact cert);
   there is no insecure/skip-verify client mode. All SDKs (Rust,
   TypeScript, Python, Go, Java, Kotlin, PHP, Swift, Dart, .NET)

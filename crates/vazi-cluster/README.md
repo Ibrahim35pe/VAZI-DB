@@ -8,7 +8,10 @@ Two coordinators share the same placement/routing core:
 - `Cluster` — nodes are local `VaziDb` instances in one process.
 - `NetworkCluster` — owners are independent shard-node processes reached
   over TCP RPC (`vazi-shard-node --id <id> --dir <dir> [--addr host:port]`,
-  optional shared secret via `VAZI_SHARD_SECRET`). The shard map is
+  optional shared secret via `VAZI_SHARD_SECRET`, optional mutual TLS via
+  `--tls-ca/--tls-cert/--tls-key` or `VAZI_CLUSTER_TLS_CA/CERT/KEY` —
+  all-or-none, certificates verified on both sides, no skip-verify; see
+  `docs/CLUSTER_MTLS_2026-12-22.md`). The shard map is
   persistent on the coordinator's disk (`shard-map.vmap`), so its epoch is
   monotonic across coordinator restarts, and a rebalance interrupted by a
   coordinator crash resumes from its persisted intent instead of leaving
@@ -17,8 +20,9 @@ Two coordinators share the same placement/routing core:
   fabricated data.
 
 Honest limits: one coordinator (the map is locally persistent, not
-Raft-replicated), plaintext TCP with an optional shared secret (a gate on a
-trusted network, not encryption or per-node identity), synchronous
+Raft-replicated), plaintext TCP with an optional shared secret when mTLS
+is not configured (a gate on a trusted network, not encryption or
+per-node identity), synchronous
 replication to reachable owners, key→bytes records. Proven on loopback /
 multiple processes on one host, not across independent machines.
 
