@@ -19,6 +19,15 @@ public struct ConnectOptions {
     public var allowRetired: Bool = false
     public var maxFrame: Int = 160 * 1024 * 1024
     public var timeoutSeconds: Int = 10
+    /// CA bundle PEM path; when set, enables TLS (VZP over TLS)
+    /// verified against that bundle. For the server's generated
+    /// self-signed dev certificate, pass its cert.pem (pinning).
+    /// Nil = plain TCP (default). There is no insecure /
+    /// skip-verify option.
+    public var tlsCaPath: String? = nil
+    /// Name verified against the certificate (and sent as SNI);
+    /// nil = host.
+    public var tlsServerName: String? = nil
 
     public init() {}
 }
@@ -39,8 +48,11 @@ public enum Isolation: UInt8 {
 }
 
 /// VZP/1 client: one connection = one pinned session (revision +
-/// lease + transaction). Requests are serialised. Plain TCP only
-/// (TLS planned). POSIX sockets; no third-party dependencies.
+/// lease + transaction). Requests are serialised. Plain TCP by
+/// default; TLS with certificate verification via
+/// `ConnectOptions.tlsCaPath` (see Tls.swift). No third-party
+/// dependencies (OpenSSL system library on Linux, Network +
+/// Security on Apple platforms).
 public final class VaziClient {
     private static let protocolVersion: UInt8 = 1
     private static let hello: UInt8 = 1
@@ -65,6 +77,7 @@ public final class VaziClient {
     private static let errorMsg: UInt8 = 109
 
     private var fd: Int32
+    private var tls: TlsTransport?
     private var maxFrame: Int
     private var closed = false
     private let lock = NSLock()
@@ -80,9 +93,10 @@ public final class VaziClient {
     public private(set) var leaseId: UInt64?
     public private(set) var inTransaction: Bool = false
 
-    private init(fd: Int32, maxFrame: Int) {
+    private init(fd: Int32, maxFrame: Int, tls: TlsTransport? = nil) {
         self.fd = fd
         self.maxFrame = maxFrame
+        self.tls = tls
     }
 
     // -- payload writer/reader (big-endian primitives) ------------------
@@ -277,10 +291,34 @@ public final class VaziClient {
     }
 
     public static func connect(_ options: ConnectOptions) throws -> VaziClient {
-        let fd = try openSocket(
-            host: options.host, port: options.port,
-            timeoutSeconds: options.timeoutSeconds)
-        let client = VaziClient(fd: fd, maxFrame: options.maxFrame)
+        if options.tlsCaPath == nil,
+           let name = options.tlsServerName, !name.isEmpty {
+            // A server name alone must never silently mean plaintext.
+            throw VaziError(
+                code: 1012,
+                message: "tlsServerName is set but tlsCaPath is not: "
+                    + "TLS needs a CA bundle (plain TCP is the default)")
+        }
+        let client: VaziClient
+        if let caPath = options.tlsCaPath {
+            let tls = try TlsTransport.connect(
+                host: options.host, port: options.port,
+                timeoutSeconds: options.timeoutSeconds,
+                caPath: caPath,
+                serverName: (options.tlsServerName?.isEmpty == false)
+                    ? options.tlsServerName! : options.host,
+                openPlainSocket: {
+                    try openSocket(
+                        host: options.host, port: options.port,
+                        timeoutSeconds: options.timeoutSeconds)
+                })
+            client = VaziClient(fd: -1, maxFrame: options.maxFrame, tls: tls)
+        } else {
+            let fd = try openSocket(
+                host: options.host, port: options.port,
+                timeoutSeconds: options.timeoutSeconds)
+            client = VaziClient(fd: fd, maxFrame: options.maxFrame)
+        }
         do {
             var hello = Writer()
             hello.u16(1)
@@ -325,7 +363,11 @@ public final class VaziClient {
             }
             return client
         } catch {
-            Self.posixClose(fd)
+            if let tls = client.tls {
+                tls.close()
+            } else {
+                Self.posixClose(client.fd)
+            }
             throw error
         }
     }
@@ -334,6 +376,9 @@ public final class VaziClient {
     private static var helloMsgType: UInt8 { hello }
 
     private func readExact(_ count: Int) throws -> [UInt8] {
+        if let tls {
+            return try tls.readExact(count)
+        }
         var buffer = [UInt8](repeating: 0, count: count)
         var offset = 0
         while offset < count {
@@ -397,6 +442,10 @@ public final class VaziClient {
             throw VaziError(code: 1012, message: "client is closed")
         }
         let frame = Self.encodeFrame(msgType, payload)
+        if let tls {
+            try tls.writeAll(frame)
+            return
+        }
         var offset = 0
         while offset < frame.count {
             let written = frame.withUnsafeBufferPointer { pointer in
@@ -603,11 +652,19 @@ public final class VaziClient {
         guard !closed else { return }
         closed = true
         let frame = Self.encodeFrame(Self.byeMsg, [])
-        _ = frame.withUnsafeBufferPointer { pointer in
-            Self.rawSend(fd, pointer.baseAddress!, frame.count)
+        if let tls {
+            try? tls.writeAll(frame)
+        } else {
+            _ = frame.withUnsafeBufferPointer { pointer in
+                Self.rawSend(fd, pointer.baseAddress!, frame.count)
+            }
         }
         _ = try? readFrame()
-        Self.posixClose(fd)
+        if let tls {
+            tls.close()
+        } else {
+            Self.posixClose(fd)
+        }
     }
 
     private static func rawSend(

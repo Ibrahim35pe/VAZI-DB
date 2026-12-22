@@ -1,7 +1,11 @@
 // UNTESTED-NO-TOOLCHAIN: see Values.cs / README.md.
 
 using System.Buffers.Binary;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
 namespace Vazi;
@@ -31,6 +35,19 @@ public sealed class ConnectOptions
     public bool AllowRetired { get; init; }
     public int MaxFrame { get; init; } = 160 * 1024 * 1024;
     public TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(10);
+    /// <summary>
+    /// CA bundle PEM path; when set, enables TLS (VZP over TLS)
+    /// verified against that bundle. For the server's generated
+    /// self-signed dev certificate, pass its cert.pem (pinning).
+    /// Null = plain TCP (default). There is no insecure /
+    /// skip-verify option.
+    /// </summary>
+    public string? TlsCaPath { get; init; }
+    /// <summary>
+    /// Name verified against the certificate (and sent as SNI);
+    /// null = Host.
+    /// </summary>
+    public string? TlsServerName { get; init; }
 }
 
 public sealed record QueryResult(
@@ -50,7 +67,8 @@ public enum Isolation
 
 /// <summary>
 /// VZP/1 client: one connection = one pinned session (revision + lease
-/// + transaction). Requests are serialised. Plain TCP only (TLS planned).
+/// + transaction). Requests are serialised. Plain TCP by default; TLS
+/// with certificate verification via ConnectOptions.TlsCaPath.
 /// </summary>
 public sealed class VaziClient : IDisposable
 {
@@ -63,7 +81,7 @@ public sealed class VaziClient : IDisposable
         PongMsg = 108, ErrorMsg = 109;
 
     private readonly TcpClient _tcp;
-    private readonly NetworkStream _stream;
+    private readonly Stream _stream;
     private readonly object _gate = new();
     private int _maxFrame;
     private bool _closed;
@@ -79,13 +97,83 @@ public sealed class VaziClient : IDisposable
     public ulong? LeaseId { get; private set; }
     public bool InTransaction { get; private set; }
 
-    private VaziClient(TcpClient tcp, int maxFrame, TimeSpan timeout)
+    private VaziClient(TcpClient tcp, Stream stream, int maxFrame)
     {
         _tcp = tcp;
-        _stream = tcp.GetStream();
-        _stream.ReadTimeout = (int)timeout.TotalMilliseconds;
-        _stream.WriteTimeout = (int)timeout.TotalMilliseconds;
+        _stream = stream;
         _maxFrame = maxFrame;
+    }
+
+    /// <summary>
+    /// Wrap a connected stream in TLS, verifying the server
+    /// certificate against the CA bundle PEM at TlsCaPath (or the
+    /// pinned self-signed cert itself) and the server name
+    /// (TlsServerName, default Host). Verification is always on;
+    /// the handshake completes before returning.
+    /// </summary>
+    private static Stream WrapTls(NetworkStream inner, ConnectOptions options)
+    {
+        string caPath = options.TlsCaPath!;
+        string pem;
+        try
+        {
+            pem = File.ReadAllText(caPath);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            throw new VaziError(
+                1012, $"cannot read TLS CA bundle {caPath}: {e.Message}");
+        }
+        if (!pem.Contains("-----BEGIN CERTIFICATE-----"))
+        {
+            throw new VaziError(
+                1012, $"no CERTIFICATE block in TLS CA bundle {caPath}");
+        }
+        var trustStore = new X509Certificate2Collection();
+        try
+        {
+            trustStore.ImportFromPem(pem);
+        }
+        catch (CryptographicException e)
+        {
+            throw new VaziError(
+                1012, $"cannot read TLS CA bundle {caPath}: {e.Message}");
+        }
+        if (trustStore.Count == 0)
+        {
+            throw new VaziError(
+                1012, $"no CERTIFICATE block in TLS CA bundle {caPath}");
+        }
+        var chainPolicy = new X509ChainPolicy
+        {
+            TrustMode = X509ChainTrustMode.CustomRootTrust,
+            // No CRL/OCSP checking (matches the server's documented
+            // limit); chain + hostname verification still apply.
+            RevocationMode = X509RevocationMode.NoCheck,
+        };
+        chainPolicy.CustomTrustStore.AddRange(trustStore);
+        string serverName = string.IsNullOrEmpty(options.TlsServerName)
+            ? options.Host
+            : options.TlsServerName;
+        var ssl = new SslStream(inner, leaveInnerStreamOpen: false);
+        try
+        {
+            ssl.AuthenticateAsClient(new SslClientAuthenticationOptions
+            {
+                TargetHost = serverName,
+                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                CertificateChainPolicy = chainPolicy,
+            });
+        }
+        catch (Exception e) when (
+            e is AuthenticationException or IOException)
+        {
+            ssl.Dispose();
+            throw new VaziError(
+                1012,
+                $"TLS handshake/verification failed for {serverName}: {e.Message}");
+        }
+        return ssl;
     }
 
     // -- payload writer/reader (big-endian primitives) ------------------
@@ -272,9 +360,33 @@ public sealed class VaziClient : IDisposable
 
     public static VaziClient Connect(ConnectOptions options)
     {
+        if (options.TlsCaPath is null
+            && !string.IsNullOrEmpty(options.TlsServerName))
+        {
+            // A server name alone must never silently mean plaintext.
+            throw new VaziError(
+                1012,
+                "TlsServerName is set but TlsCaPath is not: TLS needs "
+                + "a CA bundle (plain TCP is the default)");
+        }
         var tcp = new TcpClient();
-        tcp.Connect(options.Host, options.Port);
-        var client = new VaziClient(tcp, options.MaxFrame, options.Timeout);
+        VaziClient client;
+        try
+        {
+            tcp.Connect(options.Host, options.Port);
+            NetworkStream network = tcp.GetStream();
+            network.ReadTimeout = (int)options.Timeout.TotalMilliseconds;
+            network.WriteTimeout = (int)options.Timeout.TotalMilliseconds;
+            Stream stream = options.TlsCaPath is null
+                ? network
+                : WrapTls(network, options);
+            client = new VaziClient(tcp, stream, options.MaxFrame);
+        }
+        catch
+        {
+            tcp.Dispose();
+            throw;
+        }
         try
         {
             byte[] hello = new Writer().U16(1).U16(1)
@@ -635,6 +747,7 @@ public sealed class VaziClient : IDisposable
             }
             finally
             {
+                _stream.Dispose();
                 _tcp.Dispose();
             }
         }

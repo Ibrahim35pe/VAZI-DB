@@ -47,7 +47,26 @@ Errors are `*vazi.Error` with the stable numeric `Code`.
 Plain Go values map as: nil/bool/int16/int32/int64/uint64/float64/
 string/[]byte/time.Time; semantic types are `Money`, `Decimal`,
 `UUID`, `Json`, `Email`, `Phone`, `Percentage`, `GeoPoint`, `Date`,
-`TimeOfDay`. Plain TCP only — TLS is planned (docs/VZP_PROTOCOL.md).
+`TimeOfDay`.
+
+Plain TCP is the default. For TLS (VZP over TLS, as on the server's
+`tls_require` listener), set the CA bundle PEM path: the server
+certificate must chain to a CA in that bundle and match the server
+name (host, or the server-name override). For the server's
+generated self-signed dev certificate, pass its `cert.pem` itself
+(pinning). There is no insecure/skip-verify option; a wrong CA or
+wrong name fails the handshake before any VZP frame is sent.
+Setting only the server name without a CA bundle is an error,
+never silent plaintext.
+
+```go
+client, err := vazi.Connect(vazi.ConnectOptions{
+    Host: "db.example.com", Port: 7654,
+    Username: "admin", Password: os.Getenv("VAZI_PASSWORD"),
+    TLSCAPath: "/path/to/ca.pem", // or the server's cert.pem (pinning)
+    // TLSServerName: "db.example.com", // default: Host
+})
+```
 
 ## Tests (not yet run anywhere)
 

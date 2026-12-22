@@ -465,6 +465,9 @@ pub(crate) struct RouterState {
     /// Database generation the session was opened against; a
     /// snapshot restore bumps it and the session re-opens.
     generation: u64,
+    /// SQL shard-routing session state (inert unless shard
+    /// routing is configured; see `shard_wiring`).
+    pub(crate) shard: crate::shard_wiring::ShardSessionState,
     client_name: String,
     identity: Option<Identity>,
     revision: Option<u64>,
@@ -486,6 +489,7 @@ impl RouterState {
             temp_tables: HashSet::new(),
             temp_on_commit_drop: HashSet::new(),
             generation,
+            shard: crate::shard_wiring::ShardSessionState::default(),
             client_name: client_name.to_string(),
             identity,
             revision,
@@ -494,7 +498,7 @@ impl RouterState {
     }
 
     pub fn in_buffered_txn(&self) -> bool {
-        self.buffer.is_some() || self.repl_buffer.is_some()
+        self.buffer.is_some() || self.repl_buffer.is_some() || self.shard.in_txn()
     }
 
     pub fn with_database(mut self, database: Option<String>) -> Self {
@@ -1262,6 +1266,9 @@ impl Shared {
         if self.replication_enabled() {
             return self.replication.begin_implicit(self, session, router);
         }
+        if self.shard_routing_enabled() && !self.consensus_enabled() {
+            return self.shard_begin_implicit(session, router);
+        }
         if !self.consensus_enabled() || router.buffer.is_some() {
             return Ok(());
         }
@@ -1281,6 +1288,9 @@ impl Shared {
     ) -> Result<Option<QueryResult>> {
         if self.replication_enabled() {
             return self.replication.end_implicit(self, session, router, failed);
+        }
+        if self.shard_routing_enabled() && !self.consensus_enabled() {
+            return self.shard_end_implicit(session, router, failed);
         }
         if !self.consensus_enabled() {
             return Ok(None);
@@ -1313,6 +1323,16 @@ impl Shared {
             return self
                 .replication
                 .execute_replicated(self, session, router, sql, params);
+        }
+        if self.shard_routing_enabled() && !self.consensus_enabled() {
+            // Shard routing (primary database only; extra
+            // databases execute locally inside execute_sharded's
+            // caller check below). Startup refuses
+            // consensus/replication + sharding combinations.
+            if self.shard_applies_to(router) {
+                return self.execute_sharded(session, router, sql, params);
+            }
+            return session.execute(sql, params);
         }
         if !self.consensus_enabled() {
             return session.execute(sql, params);

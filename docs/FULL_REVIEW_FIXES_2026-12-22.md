@@ -104,12 +104,18 @@ auth/tokens uses the checked variant.
 
 ## Honest remaining limits (not fixed, by design or scope)
 
-- **Seven SDKs still have no TLS** (Go, Java, Kotlin, PHP, Swift,
-  Dart, .NET) — documented in each SDK README as "Plain TCP only";
-  implementing seven TLS stacks was out of this pass.
-- **SQL sharding is still not wired into the server product path**
-  (`shard_router` is library/test only); the cluster library itself
-  was hardened, but users cannot use SQL sharding yet.
+- ~~**Seven SDKs still have no TLS**~~ — closed later the same day
+  (2026-12-22): Go, Java, Kotlin, PHP, Swift, Dart and .NET all
+  gained verified TLS (CA-bundle pinning, hostname check, plain TCP
+  still default, no skip-verify) with per-SDK TLS tests. Static
+  review only on this machine (no toolchains); CI is the proof.
+  See `docs/TLS_SHARD_WIRING_2026-12-22.md`.
+- ~~**SQL sharding is still not wired into the server product
+  path**~~ — closed later the same day (2026-12-22):
+  `shard_wiring.rs` routes declared sharded tables on the HTTP,
+  VZP and PG paths (`shard_wiring` tests 6/6 locally, loopback
+  only; shard channel still plaintext + shared secret). See
+  `docs/TLS_SHARD_WIRING_2026-12-22.md`.
 - No WAN / independent-device / power-loss proof for consensus or
   sharding; 10M-row reopen+COUNT still unproven (no retest, per
   Ibrahim's instruction). The project remains pre-production.
@@ -120,7 +126,8 @@ auth/tokens uses the checked variant.
   writes require a quorum by default (degraded mode is explicit
   opt-in); parser chain depth is capped at 64.
 - Dart/Go SDK changes were static-reviewed only (no toolchains on
-  this machine); their CI jobs are the proof.
+  this machine); their CI jobs are the proof. The same applies to
+  the seven-SDK TLS work above.
 
 ## Verification (local, 2026-12-22)
 

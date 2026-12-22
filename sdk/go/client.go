@@ -4,11 +4,14 @@ package vazi
 
 import (
 	"bufio"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"time"
 )
@@ -63,6 +66,15 @@ type ConnectOptions struct {
 	AllowRetired   bool
 	MaxFrame       uint32        // default 160 MiB
 	Timeout        time.Duration // 0 = default 10s (dial + per-request deadline); negative = no deadline
+	// TLSCAPath, when set, enables TLS (VZP over TLS) verified
+	// against the CA bundle PEM at this path. For the server's
+	// generated self-signed dev certificate, pass its cert.pem
+	// (pinning). Empty = plain TCP (default). There is no
+	// insecure/skip-verify option.
+	TLSCAPath string
+	// TLSServerName overrides the name verified against the
+	// certificate (and sent as SNI); default is Host.
+	TLSServerName string
 }
 
 type QueryResult struct {
@@ -100,8 +112,12 @@ func (w *writer) u64(v uint64) *writer {
 	w.buf = append(w.buf, tmp[:]...)
 	return w
 }
-func (w *writer) bytes(b []byte) *writer { w.u32(uint32(len(b))); w.buf = append(w.buf, b...); return w }
-func (w *writer) str(s string) *writer   { return w.bytes([]byte(s)) }
+func (w *writer) bytes(b []byte) *writer {
+	w.u32(uint32(len(b)))
+	w.buf = append(w.buf, b...)
+	return w
+}
+func (w *writer) str(s string) *writer { return w.bytes([]byte(s)) }
 func (w *writer) optU64(v *uint64) *writer {
 	if v == nil {
 		return w.boolean(false)
@@ -134,7 +150,13 @@ func (r *reader) take(n int) ([]byte, error) {
 	r.pos += n
 	return s, nil
 }
-func (r *reader) u8() (byte, error) { b, err := r.take(1); if err != nil { return 0, err }; return b[0], nil }
+func (r *reader) u8() (byte, error) {
+	b, err := r.take(1)
+	if err != nil {
+		return 0, err
+	}
+	return b[0], nil
+}
 func (r *reader) boolean() (bool, error) {
 	v, err := r.u8()
 	if err != nil {
@@ -253,6 +275,30 @@ type Client struct {
 
 var roleNames = map[byte]string{1: "admin", 2: "readwrite", 3: "readonly"}
 
+// tlsClientConfig builds the verifying TLS config for TLSCAPath:
+// the server certificate must chain to a CA in that PEM bundle (or
+// be the pinned self-signed cert itself) and match TLSServerName
+// (default Host). Verification is always on.
+func tlsClientConfig(opts ConnectOptions) (*tls.Config, error) {
+	pem, err := os.ReadFile(opts.TLSCAPath)
+	if err != nil {
+		return nil, &Error{Code: 1012, Message: fmt.Sprintf("cannot read TLS CA bundle %s: %v", opts.TLSCAPath, err)}
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		return nil, &Error{Code: 1012, Message: fmt.Sprintf("no CERTIFICATE block in TLS CA bundle %s", opts.TLSCAPath)}
+	}
+	serverName := opts.TLSServerName
+	if serverName == "" {
+		serverName = opts.Host
+	}
+	return &tls.Config{
+		RootCAs:    pool,
+		ServerName: serverName,
+		MinVersion: tls.VersionTLS12,
+	}, nil
+}
+
 func Connect(opts ConnectOptions) (*Client, error) {
 	if opts.Host == "" {
 		opts.Host = "127.0.0.1"
@@ -272,12 +318,30 @@ func Connect(opts ConnectOptions) (*Client, error) {
 	if opts.Timeout == 0 {
 		opts.Timeout = 10 * time.Second
 	}
+	if opts.TLSCAPath == "" && opts.TLSServerName != "" {
+		// A server name alone must never silently mean plaintext.
+		return nil, &Error{Code: 1012, Message: "TLSServerName is set but TLSCAPath is empty: TLS needs a CA bundle (plain TCP is the default)"}
+	}
 	dialTimeout := opts.Timeout
 	if dialTimeout < 0 {
 		dialTimeout = 0 // negative Timeout disables deadlines
 	}
 	dialer := net.Dialer{Timeout: dialTimeout}
-	conn, err := dialer.Dial("tcp", fmt.Sprintf("%s:%d", opts.Host, opts.Port))
+	addr := net.JoinHostPort(opts.Host, fmt.Sprintf("%d", opts.Port))
+	var conn net.Conn
+	var err error
+	if opts.TLSCAPath != "" {
+		var tlsConfig *tls.Config
+		tlsConfig, err = tlsClientConfig(opts)
+		if err != nil {
+			return nil, err
+		}
+		// Handshake (with certificate + hostname verification)
+		// completes inside Dial; the dialer timeout bounds it.
+		conn, err = tls.DialWithDialer(&dialer, "tcp", addr, tlsConfig)
+	} else {
+		conn, err = dialer.Dial("tcp", addr)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -656,10 +720,10 @@ func (p *PreparedStatement) Close() error {
 
 // Isolation levels for Begin/Transaction.
 const (
-	IsolationDefault         = "default"
-	IsolationReadCommitted   = "read_committed"
-	IsolationRepeatableRead  = "repeatable_read"
-	IsolationSerializable    = "serializable"
+	IsolationDefault        = "default"
+	IsolationReadCommitted  = "read_committed"
+	IsolationRepeatableRead = "repeatable_read"
+	IsolationSerializable   = "serializable"
 )
 
 func (c *Client) Begin(isolation string) error {

@@ -38,6 +38,15 @@ final class ConnectOptions
         public bool $allowRetired = false,
         public int $maxFrame = 160 * 1024 * 1024,
         public float $timeoutSeconds = 10.0,
+        // CA bundle PEM path; when set, enables TLS (VZP over TLS)
+        // verified against that bundle. For the server's generated
+        // self-signed dev certificate, pass its cert.pem (pinning).
+        // Null = plain TCP (default). There is no insecure /
+        // skip-verify option.
+        public ?string $tlsCaPath = null,
+        // Name verified against the certificate (and sent as SNI);
+        // null = host.
+        public ?string $tlsServerName = null,
     ) {
     }
 }
@@ -219,7 +228,8 @@ final class Reader
 
 /**
  * VZP/1 client: one connection = one pinned session (revision + lease
- * + transaction). Plain TCP only (TLS planned).
+ * + transaction). Plain TCP by default; TLS with certificate
+ * verification via $tlsCaPath (see ConnectOptions).
  */
 final class Client
 {
@@ -281,16 +291,100 @@ final class Client
         return [1 => 'admin', 2 => 'readwrite', 3 => 'readonly'][$code] ?? null;
     }
 
-    public static function connect(ConnectOptions $options): self
-    {
-        $errno = 0;
-        $errstr = '';
-        $socket = stream_socket_client(
-            "tcp://{$options->host}:{$options->port}",
+    /**
+     * Open a TLS connection, verifying the server certificate
+     * against the CA bundle PEM at $tlsCaPath (or the pinned
+     * self-signed cert itself) and the server name ($tlsServerName,
+     * default host). Verification is always on; the handshake
+     * completes inside stream_socket_client().
+     *
+     * @return resource|false
+     */
+    private static function connectTls(
+        ConnectOptions $options,
+        int &$errno,
+        string &$errstr
+    ) {
+        $caPath = (string) $options->tlsCaPath;
+        $bundle = @file_get_contents($caPath);
+        if ($bundle === false) {
+            throw new VaziError(
+                1012,
+                "cannot read TLS CA bundle $caPath"
+            );
+        }
+        if (!str_contains($bundle, '-----BEGIN CERTIFICATE-----')) {
+            throw new VaziError(
+                1012,
+                "no CERTIFICATE block in TLS CA bundle $caPath"
+            );
+        }
+        $serverName = ($options->tlsServerName !== null
+            && $options->tlsServerName !== '')
+            ? $options->tlsServerName : $options->host;
+        $cryptoMethod = STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT;
+        if (defined('STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT')) {
+            $cryptoMethod |= STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT;
+        }
+        $context = stream_context_create([
+            'ssl' => [
+                'cafile' => $caPath,
+                'verify_peer' => true,
+                'verify_peer_name' => true,
+                'peer_name' => $serverName,
+                'SNI_enabled' => true,
+                'allow_self_signed' => false,
+                'disable_compression' => true,
+                'crypto_method' => $cryptoMethod,
+            ],
+        ]);
+        $host = $options->host;
+        if (str_contains($host, ':') && !str_starts_with($host, '[')) {
+            $host = "[$host]"; // IPv6 literal
+        }
+        // @: a failed handshake raises a warning; convert it to the
+        // VaziError thrown by connect() instead.
+        return @stream_socket_client(
+            "tls://$host:{$options->port}",
             $errno,
             $errstr,
-            $options->timeoutSeconds
+            $options->timeoutSeconds,
+            STREAM_CLIENT_CONNECT,
+            $context
         );
+    }
+
+    public static function connect(ConnectOptions $options): self
+    {
+        if ($options->tlsCaPath === null
+            && $options->tlsServerName !== null
+            && $options->tlsServerName !== ''
+        ) {
+            // A server name alone must never silently mean plaintext.
+            throw new VaziError(
+                1012,
+                'tlsServerName is set but tlsCaPath is not: TLS needs '
+                . 'a CA bundle (plain TCP is the default)'
+            );
+        }
+        $errno = 0;
+        $errstr = '';
+        if ($options->tlsCaPath !== null) {
+            $socket = self::connectTls($options, $errno, $errstr);
+        } else {
+            $plainHost = $options->host;
+            if (str_contains($plainHost, ':')
+                && !str_starts_with($plainHost, '[')
+            ) {
+                $plainHost = "[$plainHost]"; // IPv6 literal
+            }
+            $socket = stream_socket_client(
+                "tcp://$plainHost:{$options->port}",
+                $errno,
+                $errstr,
+                $options->timeoutSeconds
+            );
+        }
         if ($socket === false) {
             throw new VaziError(1012, "cannot connect: $errstr ($errno)");
         }

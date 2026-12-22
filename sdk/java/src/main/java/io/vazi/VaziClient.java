@@ -17,7 +17,8 @@ import java.util.zip.CRC32;
 /**
  * VZP/1 client: one connection = one pinned session (revision + lease
  * + transaction). Requests are serialised; safe to share between
- * threads. Plain TCP only (TLS planned).
+ * threads. Plain TCP by default; TLS with certificate verification
+ * via {@code tlsCaPath} (see ConnectOptions).
  */
 public final class VaziClient implements AutoCloseable {
     private static final int PROTOCOL_VERSION = 1;
@@ -51,6 +52,17 @@ public final class VaziClient implements AutoCloseable {
         public boolean allowRetired = false;
         public int maxFrame = DEFAULT_MAX_FRAME;
         public int timeoutMillis = 10_000;
+        /**
+         * CA bundle PEM path; when set, enables TLS (VZP over TLS)
+         * verified against that bundle. For the server's generated
+         * self-signed dev certificate, pass its cert.pem (pinning).
+         * Null = plain TCP (default). There is no insecure /
+         * skip-verify option.
+         */
+        public String tlsCaPath;
+        /** Name verified against the certificate (and sent as SNI);
+         *  null = host. */
+        public String tlsServerName;
     }
 
     public record QueryResult(List<String> columns, List<List<Object>> rows,
@@ -188,11 +200,110 @@ public final class VaziClient implements AutoCloseable {
         return frame.toByteArray();
     }
 
+    /**
+     * Wrap a connected socket in TLS, verifying the server
+     * certificate against the CA bundle PEM at {@code tlsCaPath}
+     * (or the pinned self-signed cert itself) and the server name
+     * ({@code tlsServerName}, default host). Verification is
+     * always on; the handshake completes before returning.
+     */
+    private static Socket wrapTls(Socket socket, ConnectOptions options)
+            throws IOException {
+        java.security.KeyStore trustStore;
+        try {
+            trustStore = java.security.KeyStore.getInstance(
+                    java.security.KeyStore.getDefaultType());
+            trustStore.load(null, null);
+            java.security.cert.CertificateFactory factory =
+                    java.security.cert.CertificateFactory.getInstance("X.509");
+            int count = 0;
+            try (java.io.InputStream in =
+                         new java.io.FileInputStream(options.tlsCaPath)) {
+                for (java.security.cert.Certificate cert :
+                        factory.generateCertificates(in)) {
+                    trustStore.setCertificateEntry("vazi-ca-" + count++, cert);
+                }
+            }
+            if (count == 0) {
+                throw new VaziError(1012, "no CERTIFICATE block in TLS CA bundle "
+                        + options.tlsCaPath);
+            }
+        } catch (java.security.GeneralSecurityException e) {
+            throw new VaziError(1012, "cannot read TLS CA bundle "
+                    + options.tlsCaPath + ": " + e.getMessage());
+        } catch (IOException e) {
+            if (e instanceof VaziError vaziError) {
+                throw vaziError;
+            }
+            throw new VaziError(1012, "cannot read TLS CA bundle "
+                    + options.tlsCaPath + ": " + e.getMessage());
+        }
+        javax.net.ssl.SSLContext context;
+        try {
+            javax.net.ssl.TrustManagerFactory trustManagers =
+                    javax.net.ssl.TrustManagerFactory.getInstance(
+                            javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
+            trustManagers.init(trustStore);
+            context = javax.net.ssl.SSLContext.getInstance("TLS");
+            context.init(null, trustManagers.getTrustManagers(), null);
+        } catch (java.security.GeneralSecurityException e) {
+            throw new VaziError(1012, "TLS setup failed: " + e.getMessage());
+        }
+        String serverName = options.tlsServerName != null
+                && !options.tlsServerName.isEmpty()
+                ? options.tlsServerName : options.host;
+        javax.net.ssl.SSLSocket tls = (javax.net.ssl.SSLSocket) context
+                .getSocketFactory()
+                .createSocket(socket, serverName, options.port, true);
+        javax.net.ssl.SSLParameters parameters = tls.getSSLParameters();
+        // Hostname verification against serverName (HTTPS rules).
+        parameters.setEndpointIdentificationAlgorithm("HTTPS");
+        parameters.setProtocols(new String[]{"TLSv1.3", "TLSv1.2"});
+        tls.setSSLParameters(parameters);
+        tls.setSoTimeout(options.timeoutMillis);
+        tls.startHandshake();
+        return tls;
+    }
+
     public static VaziClient connect(ConnectOptions options) throws IOException {
-        Socket socket = new Socket();
-        socket.connect(new java.net.InetSocketAddress(options.host, options.port),
-                options.timeoutMillis);
+        if (options.tlsCaPath == null && options.tlsServerName != null
+                && !options.tlsServerName.isEmpty()) {
+            // A server name alone must never silently mean plaintext.
+            throw new VaziError(1012, "tlsServerName is set but tlsCaPath "
+                    + "is not: TLS needs a CA bundle (plain TCP is the default)");
+        }
+        // Try every resolved address (e.g. localhost may resolve to
+        // ::1 first while the server listens on 127.0.0.1 only),
+        // like the Go/Dart SDKs' dialers.
+        Socket socket = null;
+        IOException lastError = null;
+        for (java.net.InetAddress address :
+                java.net.InetAddress.getAllByName(options.host)) {
+            Socket candidate = new Socket();
+            try {
+                candidate.connect(
+                        new java.net.InetSocketAddress(address, options.port),
+                        options.timeoutMillis);
+                socket = candidate;
+                break;
+            } catch (IOException e) {
+                lastError = e;
+                candidate.close();
+            }
+        }
+        if (socket == null) {
+            throw lastError != null ? lastError
+                    : new VaziError(1012, "cannot resolve " + options.host);
+        }
         socket.setSoTimeout(options.timeoutMillis);
+        if (options.tlsCaPath != null) {
+            try {
+                socket = wrapTls(socket, options);
+            } catch (IOException | RuntimeException e) {
+                socket.close();
+                throw e;
+            }
+        }
         VaziClient client = new VaziClient(socket, options.maxFrame);
         try {
             byte[] hello = new Writer().u16(1).u16(1)

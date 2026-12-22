@@ -42,8 +42,27 @@ await client.close();
 Errors are `VaziError` with the stable numeric `code`. Plain Dart
 values map as: null/bool/int/double/String/Uint8List/DateTime;
 semantic types are `Money/DecimalValue/Uuid/Json/Email/Phone/
-Percentage/GeoPoint/Int16/Int32/UInt64/VaziDate/TimeOfDay`. Plain
-TCP only — TLS is planned (docs/VZP_PROTOCOL.md).
+Percentage/GeoPoint/Int16/Int32/UInt64/VaziDate/TimeOfDay`.
+
+Plain TCP is the default. For TLS (VZP over TLS, as on the server's
+`tls_require` listener), set the CA bundle PEM path: the server
+certificate must chain to a CA in that bundle and match the server
+name (host, or the server-name override). For the server's
+generated self-signed dev certificate, pass its `cert.pem` itself
+(pinning). There is no insecure/skip-verify option; a wrong CA or
+wrong name fails the handshake before any VZP frame is sent.
+Setting only the server name without a CA bundle is an error,
+never silent plaintext.
+
+```dart
+final client = await VaziClient.connect(ConnectOptions(
+  host: 'db.example.com',
+  username: 'admin',
+  password: Platform.environment['VAZI_PASSWORD'],
+  tlsCaPath: '/path/to/ca.pem', // or the server's cert.pem (pinning)
+  // tlsServerName: 'db.example.com', // default: host
+));
+```
 
 ## Tests (not yet run anywhere)
 

@@ -102,48 +102,37 @@
 //! network, not encryption or per-node identity; mTLS is WP-1/WP-2
 //! territory). Proof level: loopback / one host.
 //!
-//! Integration status (WP-9)
+//! Integration status
 //! ----------------------------------------------------------------
-//! 1. Done: registered in `crates/vazi-server/src/lib.rs` as
-//!    `pub mod shard_router;` (compiles against crates
-//!    `vazi-server` already depends on: `vazi-core`, `vazi-sql`,
-//!    `vazi-types`, plus `std`). NOT done: no `ServerConfig`/CLI
-//!    wiring and no client-statement routing in the server yet —
-//!    the router is a library surface today; items 2-5 below are
-//!    the remaining integration steps, in order.
-//! 2. Build the router from the live cluster: take
-//!    `NetworkCluster::shard_map()` (epoch + assignments),
-//!    `NetworkCluster::config().num_shards` and
-//!    `NetworkCluster::members()` (id + addr) and pass them to
-//!    [`RouterShardMap::from_parts`] / [`ShardRouter::new`]. After a
-//!    rebalance, call [`ShardRouter::update_map`] with the new map
-//!    (epoch must not go backwards). If `vazi-server` later gains a
-//!    `vazi-cluster` dependency, a `From<&NetworkCluster>`
-//!    convenience constructor belongs here; the field mapping above
-//!    is the whole of it. [`RouterShardMap::build`] reproduces
-//!    WP-6 placement exactly (same `hash64`, ring and
-//!    `hash64(key) % num_shards` shard function) for standalone use
-//!    and tests.
-//! 3. Run the SQL endpoint on each shard node: preferred is to
-//!    dispatch tags 16..=18 inside `vazi-cluster::remote`'s existing
-//!    `dispatch` to [`ShardSqlNode::handle_frame`], sharing the
-//!    node's one fence state. Until then, [`ShardSqlServer`] can
-//!    serve the same `Arc<VaziDb>` on a second port; point its
-//!    `fence_file` at the node's `shard-fence.txt` (same
-//!    `"{epoch}\n"` format WP-6 persists) and the SQL endpoint
-//!    re-reads it per statement, so fencing raised through either
-//!    endpoint is honoured. The one gap in that interim wiring is
-//!    in-memory fence state raised only in the WP-6 process memory
-//!    before it is persisted — WP-6 persists on every fence raise,
-//!    so the file is authoritative.
-//! 4. Persist the sharded-table registry ([`ShardRouter::tables`])
-//!    alongside the shard map and restore it through
-//!    [`ShardRouter::new`]; registry persistence and
-//!    `ServerConfig`/CLI wiring are WP-9.
-//! 5. Route client statements for registered sharded tables through
-//!    [`ShardRouter::execute`] / [`ShardRouterSession`]; statements
-//!    the router rejects as unregistered belong to the existing
-//!    local/consensus path, unchanged.
+//! Wired into the server client path by `crate::shard_wiring`
+//! (see that module and `docs/SHARDING_MULTI_DB_POOLING.md` for
+//! the full design and honest limits):
+//!
+//! * Coordinator: `ServerConfig` `shard_members` +
+//!   `shard_num_shards` (+ `shard_tables`, epoch, replication
+//!   factor, …; config file / env / CLI) build the router with
+//!   [`RouterShardMap::build`], which reproduces WP-6 placement
+//!   exactly (same `hash64`, ring and `hash64(key) % num_shards`
+//!   shard function), so every coordinator with the same config
+//!   derives the same map. Client statements on declared tables
+//!   route through [`ShardRouterSession`] on VZP/HTTP/PG;
+//!   undeclared tables execute locally, unchanged. Membership
+//!   changes are config + epoch raise + coordinator restart
+//!   today; driving WP-6 online rebalance / [`ShardRouter::
+//!   update_map`] from the server is future work (the handle API
+//!   `ServerHandle::shard_router` exposes the router meanwhile).
+//! * Node: `shard_node_id` + `shard_node_listen` serve the
+//!   server's primary database through [`ShardSqlServer`] with
+//!   `fence_file = <data_dir>/shard-fence.txt`. Dispatching tags
+//!   16..=18 inside `vazi-cluster::remote`'s existing `dispatch`
+//!   (sharing the WP-6 node's one fence state) remains the
+//!   preferred eventual merge; the fence file is authoritative
+//!   in the interim wiring because WP-6 persists on every fence
+//!   raise and this endpoint re-reads it per statement.
+//! * Registry: declared tables come from config
+//!   (`shard_tables`) on every start; column order/types are
+//!   learned from broadcast `CREATE TABLE` statements. There is
+//!   no separate registry persistence file yet.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};

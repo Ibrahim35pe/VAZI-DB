@@ -18,7 +18,9 @@ dependencies: [
 ]
 ```
 
-Zero dependencies; POSIX sockets (Darwin/Linux).
+No third-party dependencies; POSIX sockets for plain TCP
+(Darwin/Linux), TLS via OpenSSL on Linux / Network+Security on
+Apple platforms (see TLS below).
 
 ## Usage
 
@@ -45,8 +47,32 @@ try client.ping() // heartbeat: renews the session lease
 
 Errors are `VaziError` with the stable numeric `code`. Values are
 the `VaziValue` enum (money/decimal carry exact decimal strings for
-the i128 wire form). Plain TCP only — TLS is planned
-(docs/VZP_PROTOCOL.md).
+the i128 wire form).
+
+Plain TCP is the default. For TLS (VZP over TLS, as on the server's
+`tls_require` listener), set the CA bundle PEM path: the server
+certificate must chain to a CA in that bundle and match the server
+name (host, or the server-name override). For the server's
+generated self-signed dev certificate, pass its `cert.pem` itself
+(pinning). There is no insecure/skip-verify option; a wrong CA or
+wrong name fails the handshake before any VZP frame is sent.
+Setting only the server name without a CA bundle is an error,
+never silent plaintext.
+
+```swift
+var options = ConnectOptions()
+options.host = "db.example.com"
+options.username = "admin"
+options.password = ProcessInfo.processInfo.environment["VAZI_PASSWORD"]
+options.tlsCaPath = "/path/to/ca.pem" // or the server's cert.pem (pinning)
+// options.tlsServerName = "db.example.com" // default: host
+let client = try VaziClient.connect(options)
+```
+
+TLS stack: OpenSSL via the `CVaziOpenSSL` system-library target on
+Linux (build-time headers: `libssl-dev` / pkg-config `openssl`;
+linked only on Linux), Network + Security frameworks on Apple
+platforms. No third-party dependencies either way.
 
 ## Tests (not yet run anywhere)
 

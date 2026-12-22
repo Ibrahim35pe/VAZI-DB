@@ -113,21 +113,118 @@ validation on checkout, rollback-on-return, discard). Added:
   UPDATE/DELETE and scatter aggregates are refused with specific
   errors before anything is sent.
 
-Honest limits, current as of Phase 3 integration:
+## Server wiring (`vazi_server::shard_wiring`)
 
-- **One coordinator.** The shard map is locally persistent, *not*
-  Raft-replicated; two coordinators on the same nodes are an
-  operator error the epoch fence only partially contains.
+The router is wired into the server's client path. All three
+frontends (VZP, HTTP query/transactions, PostgreSQL-wire) funnel
+through `Shared::execute_routed`, which routes statements on
+declared sharded tables through a per-session
+`ShardRouterSession` when routing is configured, and executes
+everything else locally exactly as before. With no shard config,
+behaviour is unchanged.
+
+Deployment is the same binary in two roles (they can coexist in
+one process):
+
+- **Shard node**: `shard_node_id` + `shard_node_listen`
+  (CLI `--shard-node-id/--shard-node-listen`, env
+  `VAZI_SHARD_NODE_ID/VAZI_SHARD_NODE_LISTEN`) serves the
+  server's primary database as a shard-node SQL endpoint; the
+  epoch fence persists in `<data_dir>/shard-fence.txt`.
+- **Coordinator**: `shard_members = node-a=host:port,...` +
+  `shard_num_shards` (fixed for the cluster's lifetime, identical
+  on every coordinator) enable routing; `shard_tables =
+  users:id,orders:user_id` declares sharded tables;
+  `shard_replication_factor`, `shard_epoch` (raise on every
+  coordinator when membership changes so stale coordinators are
+  fenced out), `shard_virtual_nodes`, `shard_rpc_timeout_ms`,
+  `shard_max_scatter_rows`, `shard_allow_partial_scatter` tune
+  it. The shared secret comes from `VAZI_SHARD_SECRET` or
+  `shard_secret_file`, never the config file. Placement is the
+  deterministic ring build, so coordinators with the same config
+  derive the same map. `ServerHandle::shard_router()` exposes
+  the router for runtime registration / map updates.
+
+Semantics on the client path:
+
+- A client `CREATE TABLE` for a declared table broadcasts to
+  every member and records the column order/types (enabling
+  column-list-less INSERT routing and PG parameter inference);
+  `CREATE TABLE` for an undeclared name creates a local table.
+  `DROP TABLE` broadcasts and keeps the declaration, so a later
+  `CREATE TABLE` broadcasts again. `ALTER TABLE`/`CREATE INDEX`
+  on declared tables broadcast.
+- Statements referencing a declared table that cannot be routed
+  (TRUNCATE, GRANT/REVOKE, CREATE VIEW/TRIGGER/POLICY over it,
+  COPY as a SQL statement, EXPLAIN, DESCRIBE, JOIN/subquery
+  mixing it with local tables, …) are refused with a specific
+  error — never silently run against the coordinator's local
+  database, which does not hold the sharded data. PG COPY
+  FROM/TO STDIN routes row by row through the routed INSERT /
+  SELECT path.
+- Transactions: `BEGIN` opens a managed transaction (local
+  engine transaction + shard-router session pinned by its first
+  keyed statement). Reads may touch both sides; writes may
+  touch only one side — the first write to the second side is
+  refused (no 2PC between local and shard, nor across shards).
+  Any statement error aborts the transaction (PostgreSQL
+  semantics). The PG extended-protocol implicit batch uses the
+  same managed transaction, so a failed batch rolls its shard
+  writes back at Sync. Savepoints apply to the side that wrote;
+  rolling back past the other side's writes is refused.
+- Auth: authentication, per-database access and role checks run
+  at the coordinator before routing, as for local statements.
+  Table/column grants are *not* enforced on shard nodes (node
+  sessions have no client identity), which is why GRANT on a
+  sharded table is refused. Routing applies to the primary
+  database only; extra named databases execute locally.
+  Consensus mode and leader-follower replication are refused in
+  combination with shard routing/node mode at startup.
+- Degradation is surfaced: a routed outcome with unavailable
+  owners or missing scatter shards appends a
+  `WARNING: shard routing degraded: …` note to the result
+  message (a PG NoticeResponse on the PG path) and logs it.
+- Plaintext policy: a non-loopback member without a shared
+  secret, or a non-loopback `shard_node_listen`, refuses to
+  start unless `allow_insecure_plaintext_remote` is explicitly
+  set (trusted private network); a non-loopback node listener
+  always requires the secret. Even with the secret the channel
+  is plaintext — startup logs that for remote members.
+
+Proven by `crates/vazi-server/tests/shard_wiring.rs`: three node
+servers + one coordinator over loopback, routing proven through
+real HTTP, VZP (incl. protocol prepared statements and
+BEGIN/COMMIT messages) and PG-wire (simple + extended protocol,
+Describe, explicit transaction) clients, plus role enforcement,
+cross-shard/local+shard transaction refusal, degraded-write
+warning surfacing, config validation, and unchanged behaviour
+when routing is off.
+
+Honest limits, current as of the server wiring:
+
+- **One coordinator map, derived from config.** The shard map is
+  not Raft-replicated and there is no online rebalance through
+  the server path yet: changing membership means updating
+  `shard_members`/`shard_epoch` on every coordinator and
+  restarting them (the library `update_map`/`fence_all_nodes`
+  and WP-6 rebalance machinery are not driven by the server).
+  Two coordinators with different configs are an operator error
+  the epoch fence only partially contains.
 - **No Raft per shard and no cross-shard transactions** (no 2PC);
   replicas are synchronous writes to reachable owners. This is
   not a Spanner/Cockroach-class distributed database.
-- **Not wired into the server's client path yet.** `shard_router`
-  is registered as a library module; there is no
-  `ServerConfig`/CLI wiring and client statements are not routed
-  through it today. The remaining integration steps are listed in
-  the module header.
 - Shard-node channel is plaintext TCP with an optional shared
   secret — a gate on a trusted network, not encryption or
-  per-node identity.
+  per-node identity. Anyone holding the secret gets full SQL
+  access to a node's database.
+- Table/column grants, row-level policies, triggers and views
+  over sharded tables are not supported (refused, see above);
+  `SHOW TABLES` lists local tables only, while PG catalog
+  queries also list sharded tables whose types were learned
+  from a broadcast CREATE on this coordinator (a restarted
+  coordinator relearns them on the next CREATE; PG parameter
+  inference for sharded statements needs that). DROP INDEX on a
+  sharded table is not
+  routed. Isolation level of BEGIN is not propagated to nodes.
 - Proven on loopback / multiple processes on one host only; not
   multi-host tested.

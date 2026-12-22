@@ -14,7 +14,8 @@ namespace Vazi.AdoNet;
 /// insensitive): Host (Server, Address, Data Source), Port,
 /// Database (Initial Catalog), Username (User Id, User, Uid),
 /// Password (Pwd), SchemaRevision (Revision), MaxFrame,
-/// Timeout (Connect Timeout; seconds, 0 = no timeout), AllowRetired.
+/// Timeout (Connect Timeout; seconds, 0 = no timeout), AllowRetired,
+/// TlsCaPath (CA bundle PEM; enables verified TLS), TlsServerName.
 /// Unknown keys and invalid values throw <see cref="ArgumentException"/>
 /// at parse time instead of being silently ignored. Keys are stored
 /// under their canonical name, so "Server=x" round-trips as "Host=x".
@@ -50,11 +51,14 @@ public sealed class VaziConnectionStringBuilder : DbConnectionStringBuilder
         ["connecttimeout"] = "Timeout",
         ["connectiontimeout"] = "Timeout",
         ["allowretired"] = "AllowRetired",
+        ["tlscapath"] = "TlsCaPath",
+        ["tlsservername"] = "TlsServerName",
     };
 
     private const string SupportedKeys =
         "Host/Server, Port, Database, Username/User Id, Password, "
-        + "SchemaRevision, MaxFrame, Timeout, AllowRetired";
+        + "SchemaRevision, MaxFrame, Timeout, AllowRetired, "
+        + "TlsCaPath, TlsServerName";
 
     public VaziConnectionStringBuilder()
     {
@@ -209,6 +213,14 @@ public sealed class VaziConnectionStringBuilder : DbConnectionStringBuilder
             case "AllowRetired":
                 ParseBool(canonical, value);
                 break;
+            case "TlsCaPath":
+            case "TlsServerName":
+                if (string.IsNullOrWhiteSpace(
+                        Convert.ToString(value, CultureInfo.InvariantCulture)))
+                {
+                    throw Invalid(canonical, value, "value must not be empty");
+                }
+                break;
         }
     }
 
@@ -315,6 +327,24 @@ public sealed class VaziConnectionStringBuilder : DbConnectionStringBuilder
         set => this["AllowRetired"] = value;
     }
 
+    /// <summary>
+    /// CA bundle PEM path; when set, enables TLS verified against
+    /// that bundle (pin the server's self-signed cert.pem for dev).
+    /// Null = plain TCP. No insecure/skip-verify option exists.
+    /// </summary>
+    public string? TlsCaPath
+    {
+        get => GetStringOrNull("TlsCaPath");
+        set => SetStringOrRemove("TlsCaPath", value);
+    }
+
+    /// <summary>Name verified against the TLS certificate; null = Host.</summary>
+    public string? TlsServerName
+    {
+        get => GetStringOrNull("TlsServerName");
+        set => SetStringOrRemove("TlsServerName", value);
+    }
+
     internal ConnectOptions ToConnectOptions()
     {
         return new ConnectOptions
@@ -327,6 +357,10 @@ public sealed class VaziConnectionStringBuilder : DbConnectionStringBuilder
             SchemaRevision = SchemaRevision,
             MaxFrame = MaxFrame,
             AllowRetired = AllowRetired,
+            TlsCaPath = string.IsNullOrEmpty(TlsCaPath) ? null : TlsCaPath,
+            TlsServerName = string.IsNullOrEmpty(TlsServerName)
+                ? null
+                : TlsServerName,
             Timeout = Timeout == 0
                 ? System.Threading.Timeout.InfiniteTimeSpan
                 : TimeSpan.FromSeconds(Timeout),

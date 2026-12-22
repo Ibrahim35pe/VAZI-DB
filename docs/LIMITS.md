@@ -1,6 +1,7 @@
 # VAZI-DB — known limits (honest list)
 
-Last updated: 2026-12-21 (lazy versions after production-hardening Phase 5).
+Last updated: 2026-12-22 (SDK TLS for seven SDKs + SQL shard wiring;
+see `docs/TLS_SHARD_WIRING_2026-12-22.md`).
 This page states plainly what VAZI-DB does **not** do yet, or does
 only within bounds. If a claim elsewhere contradicts this page, this
 page wins and the other text is a bug. Sources:
@@ -78,11 +79,18 @@ distributed database, and not an analytical engine.
   old primary is alive but unreachable, it can keep writing —
   operational split-brain is possible. Automatic failover is the
   consensus mode, not replication.
-- Sharding: cross-shard transactions are refused (no 2PC),
-  cross-shard JOINs/subqueries/aggregates are refused or bounded
+- Sharding: since 2026-12-22 the SQL router is wired into the
+  server client path (HTTP/VZP/PG via `shard_wiring.rs`, opt-in
+  `shard_members`/`shard_tables`; tests 6/6 on loopback).
+  Cross-shard transactions are refused (no 2PC), cross-shard
+  JOINs/subqueries/aggregates are refused or bounded
   scatter-gather with an explicit row cap; there is no Raft group
-  per shard. This is not a Spanner/CockroachDB-class distributed
-  SQL claim.
+  per shard. Routing covers the primary database only, is refused
+  in combination with consensus/replication modes, table/column
+  grants are not enforced on shard nodes, and the shard channel
+  is plaintext TCP with an optional shared secret (trusted
+  network only). This is not a Spanner/CockroachDB-class
+  distributed SQL claim.
 - Users, tokens, audit log and streaming blobs are **node-local**
   (not replicated by consensus). Multi-database mode is refused in
   consensus mode.
@@ -143,7 +151,13 @@ distributed database, and not an analytical engine.
   possible: passwords/tokens then cross in cleartext locally.
 - TLS has **no CRL/OCSP revocation checking**. Self-signed
   certificates are for development (clients pin the exact cert);
-  there is no insecure/skip-verify client mode.
+  there is no insecure/skip-verify client mode. All SDKs (Rust,
+  TypeScript, Python, Go, Java, Kotlin, PHP, Swift, Dart, .NET)
+  now support verified TLS via a CA-bundle path with plain TCP as
+  the default, but the seven added 2026-12-22 are static-reviewed
+  only (no toolchains on the build machine) until their CI jobs
+  pass; the Swift Apple (Network/Security) path has no
+  fake-server test and is static-review only even in CI.
 - Authorization is deliberately **not strict-SQL default-deny**:
   users never granted anything keep role-baseline access; granting
   makes a user restricted. Admins bypass grants/RLS; embedded

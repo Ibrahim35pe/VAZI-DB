@@ -12,7 +12,9 @@ import java.util.zip.CRC32
 
 /**
  * VZP/1 client: one connection = one pinned session (revision + lease
- * + transaction). Requests are serialised. Plain TCP only (TLS planned).
+ * + transaction). Requests are serialised. Plain TCP by default;
+ * TLS with certificate verification via `tlsCaPath` (see
+ * ConnectOptions).
  */
 class VaziClient private constructor(
     private val socket: Socket,
@@ -33,7 +35,18 @@ class VaziClient private constructor(
         val clientVersion: String = "0.1.0",
         val allowRetired: Boolean = false,
         val maxFrame: Int = DEFAULT_MAX_FRAME,
-        val timeoutMillis: Int = 10_000
+        val timeoutMillis: Int = 10_000,
+        /**
+         * CA bundle PEM path; when set, enables TLS (VZP over TLS)
+         * verified against that bundle. For the server's generated
+         * self-signed dev certificate, pass its cert.pem (pinning).
+         * Null = plain TCP (default). There is no insecure /
+         * skip-verify option.
+         */
+        val tlsCaPath: String? = null,
+        /** Name verified against the certificate (and sent as SNI);
+         *  null = host. */
+        val tlsServerName: String? = null
     )
 
     data class QueryResult(
@@ -186,11 +199,110 @@ class VaziClient private constructor(
             else -> null
         }
 
+        /**
+         * Wrap a connected socket in TLS, verifying the server
+         * certificate against the CA bundle PEM at `tlsCaPath` (or
+         * the pinned self-signed cert itself) and the server name
+         * (`tlsServerName`, default host). Verification is always
+         * on; the handshake completes before returning.
+         */
+        private fun wrapTls(socket: Socket, options: ConnectOptions): Socket {
+            val trustStore = try {
+                val store = java.security.KeyStore.getInstance(
+                    java.security.KeyStore.getDefaultType()
+                )
+                store.load(null, null)
+                val factory = java.security.cert.CertificateFactory
+                    .getInstance("X.509")
+                var count = 0
+                java.io.FileInputStream(options.tlsCaPath).use { input ->
+                    for (cert in factory.generateCertificates(input)) {
+                        store.setCertificateEntry("vazi-ca-${count++}", cert)
+                    }
+                }
+                if (count == 0) {
+                    throw VaziError(
+                        1012,
+                        "no CERTIFICATE block in TLS CA bundle ${options.tlsCaPath}"
+                    )
+                }
+                store
+            } catch (e: VaziError) {
+                throw e
+            } catch (e: Exception) {
+                throw VaziError(
+                    1012,
+                    "cannot read TLS CA bundle ${options.tlsCaPath}: ${e.message}"
+                )
+            }
+            val context = try {
+                val trustManagers = javax.net.ssl.TrustManagerFactory.getInstance(
+                    javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm()
+                )
+                trustManagers.init(trustStore)
+                javax.net.ssl.SSLContext.getInstance("TLS").apply {
+                    init(null, trustManagers.trustManagers, null)
+                }
+            } catch (e: Exception) {
+                throw VaziError(1012, "TLS setup failed: ${e.message}")
+            }
+            val serverName = options.tlsServerName
+                ?.takeIf { it.isNotEmpty() } ?: options.host
+            val tls = context.socketFactory.createSocket(
+                socket, serverName, options.port, true
+            ) as javax.net.ssl.SSLSocket
+            val parameters = tls.sslParameters
+            // Hostname verification against serverName (HTTPS rules).
+            parameters.endpointIdentificationAlgorithm = "HTTPS"
+            parameters.protocols = arrayOf("TLSv1.3", "TLSv1.2")
+            tls.sslParameters = parameters
+            tls.soTimeout = options.timeoutMillis
+            tls.startHandshake()
+            return tls
+        }
+
         fun connect(options: ConnectOptions = ConnectOptions()): VaziClient {
-            val socket = Socket()
-            socket.connect(InetSocketAddress(options.host, options.port), options.timeoutMillis)
-            socket.soTimeout = options.timeoutMillis
-            val client = VaziClient(socket, options.maxFrame)
+            if (options.tlsCaPath == null &&
+                !options.tlsServerName.isNullOrEmpty()
+            ) {
+                // A server name alone must never silently mean plaintext.
+                throw VaziError(
+                    1012,
+                    "tlsServerName is set but tlsCaPath is not: TLS " +
+                        "needs a CA bundle (plain TCP is the default)"
+                )
+            }
+            // Try every resolved address (e.g. localhost may resolve
+            // to ::1 first while the server listens on 127.0.0.1
+            // only), like the Go/Dart SDKs' dialers.
+            var socket: Socket? = null
+            var lastError: IOException? = null
+            for (address in java.net.InetAddress.getAllByName(options.host)) {
+                val candidate = Socket()
+                try {
+                    candidate.connect(
+                        InetSocketAddress(address, options.port),
+                        options.timeoutMillis
+                    )
+                    socket = candidate
+                    break
+                } catch (e: IOException) {
+                    lastError = e
+                    candidate.close()
+                }
+            }
+            var connected = socket ?: throw (lastError
+                ?: VaziError(1012, "cannot resolve ${options.host}"))
+            connected.soTimeout = options.timeoutMillis
+            if (options.tlsCaPath != null) {
+                try {
+                    connected = wrapTls(connected, options)
+                } catch (e: Exception) {
+                    connected.close()
+                    throw e
+                }
+            }
+            val client = VaziClient(connected, options.maxFrame)
             try {
                 val hello = Writer().u16(1).u16(1)
                     .str(options.database ?: "")
@@ -227,7 +339,7 @@ class VaziClient private constructor(
                 }
                 return client
             } catch (e: Exception) {
-                socket.close()
+                connected.close()
                 throw e
             }
         }

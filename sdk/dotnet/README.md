@@ -8,7 +8,11 @@
 > that run on a machine with **no .NET toolchain**, so it has not
 > been compiled or run anywhere yet: implemented + hand-reviewed,
 > compile/test proof pending the next CI rerun (`dotnet test`,
-> including the env-gated live tests). **NOT PUBLISHED** to NuGet.
+> including the env-gated live tests). **TLS support** (`TlsCaPath`,
+> below) was likewise added 2026-12-22 on a machine with no .NET
+> toolchain: implemented + statically reviewed, with TLS tests in
+> `Vazi.Tests/TlsTests.cs`, proof pending CI. **NOT PUBLISHED** to
+> NuGet.
 
 ## Install
 
@@ -43,8 +47,31 @@ client.Ping(); // heartbeat: renews the session lease
 Errors are `VaziError` with the stable numeric `Code`. Plain C#
 values map as: null/bool/short/int/long/ulong/double/decimal/string/
 byte[]/Guid/DateOnly/TimeOnly/DateTimeOffset; semantic types are
-`Money/Json/Email/Phone/Percentage/GeoPoint`. Plain TCP only — TLS
-is planned (docs/VZP_PROTOCOL.md).
+`Money/Json/Email/Phone/Percentage/GeoPoint`.
+
+Plain TCP is the default. For TLS (VZP over TLS, as on the server's
+`tls_require` listener), set the CA bundle PEM path: the server
+certificate must chain to a CA in that bundle and match the server
+name (host, or the server-name override). For the server's
+generated self-signed dev certificate, pass its `cert.pem` itself
+(pinning). There is no insecure/skip-verify option; a wrong CA or
+wrong name fails the handshake before any VZP frame is sent.
+Setting only the server name without a CA bundle is an error,
+never silent plaintext.
+
+```csharp
+using var client = VaziClient.Connect(new ConnectOptions
+{
+    Host = "db.example.com",
+    Username = "admin",
+    Password = Environment.GetEnvironmentVariable("VAZI_PASSWORD"),
+    TlsCaPath = "/path/to/ca.pem", // or the server's cert.pem (pinning)
+    // TlsServerName = "db.example.com", // default: Host
+});
+```
+
+The ADO.NET connection string takes the same settings as
+`TlsCaPath=...;TlsServerName=...` keys.
 
 ## Usage (ADO.NET provider, `Vazi.AdoNet`)
 

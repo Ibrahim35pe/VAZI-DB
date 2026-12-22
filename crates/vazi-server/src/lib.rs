@@ -34,6 +34,7 @@ pub mod multidb;
 pub mod pg;
 pub mod replication;
 pub mod shard_router;
+pub(crate) mod shard_wiring;
 pub mod static_files;
 pub mod tls;
 pub mod tokens;
@@ -256,6 +257,54 @@ pub struct ServerConfig {
     /// `VAZI_REPLICATION_LOG_PRUNE_MARGIN_ENTRIES` still override.
     pub replication_log_retention_entries: u64,
     pub replication_log_prune_margin_entries: u64,
+    /// SQL shard routing, coordinator side (see `shard_wiring`
+    /// and docs/SHARDING_MULTI_DB_POOLING.md). Setting
+    /// `shard_members` (`id=host:port,...`, the shard-node SQL
+    /// endpoints) enables routing of statements on declared
+    /// sharded tables through `shard_router` on every frontend
+    /// (VZP/HTTP/PG); unset = local execution exactly as before.
+    /// Mutually exclusive with consensus and replication modes.
+    pub shard_members: Option<String>,
+    /// Fixed shard count for the cluster's lifetime. Required
+    /// (> 0) when `shard_members` is set; every coordinator must
+    /// agree on it.
+    pub shard_num_shards: u32,
+    /// Owners per shard (synchronous replicas). Default 1.
+    pub shard_replication_factor: usize,
+    /// Shard-map epoch stamped on every routed statement. Raise
+    /// it (on every coordinator) when membership changes so
+    /// stale coordinators are fenced out by the nodes. Default 1.
+    pub shard_epoch: u64,
+    /// Consistent-hash ring points per member. Default 128.
+    pub shard_virtual_nodes: usize,
+    /// Declared sharded tables: `table:shard_key_column,...`.
+    /// Client CREATE TABLE for a declared table broadcasts to
+    /// every member; undeclared tables stay local.
+    pub shard_tables: Option<String>,
+    /// Shared shard secret (env `VAZI_SHARD_SECRET` only, never
+    /// the config file). A gate on a trusted network, not
+    /// encryption: the shard channel is plaintext TCP.
+    pub shard_secret: Option<String>,
+    /// File holding the shared shard secret (alternative to
+    /// env `VAZI_SHARD_SECRET`).
+    pub shard_secret_file: Option<PathBuf>,
+    /// Per-RPC timeout to shard nodes (ms). Default 5000.
+    pub shard_rpc_timeout_ms: u64,
+    /// Row cap for scatter-gather without LIMIT; exceeding it is
+    /// an explicit error. Default 10000.
+    pub shard_max_scatter_rows: usize,
+    /// Return partial scatter results (with a warning) instead
+    /// of erroring when a shard has no reachable owner.
+    /// Default false.
+    pub shard_allow_partial_scatter: bool,
+    /// Shard node side: serve this server's primary database as
+    /// a shard-node SQL endpoint under this node id. Requires
+    /// `shard_node_listen`. Can coexist with coordinator routing
+    /// in the same process.
+    pub shard_node_id: Option<String>,
+    /// Shard node listen address `host:port` (port 0 =
+    /// ephemeral). Requires `shard_node_id`.
+    pub shard_node_listen: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -323,6 +372,19 @@ impl Default for ServerConfig {
             replication_tls_server_name: None,
             replication_log_retention_entries: 1024,
             replication_log_prune_margin_entries: 0,
+            shard_members: None,
+            shard_num_shards: 0,
+            shard_replication_factor: 1,
+            shard_epoch: 1,
+            shard_virtual_nodes: 128,
+            shard_tables: None,
+            shard_secret: None,
+            shard_secret_file: None,
+            shard_rpc_timeout_ms: 5000,
+            shard_max_scatter_rows: 10_000,
+            shard_allow_partial_scatter: false,
+            shard_node_id: None,
+            shard_node_listen: None,
         }
     }
 }
@@ -536,6 +598,42 @@ impl ServerConfig {
                     .parse()
                     .map_err(|_| bad("replication_log_prune_margin_entries"))?
             }
+            "shard_members" => self.shard_members = Some(value.to_string()),
+            "shard_num_shards" => {
+                self.shard_num_shards = value.parse().map_err(|_| bad("shard_num_shards"))?
+            }
+            "shard_replication_factor" => {
+                self.shard_replication_factor =
+                    value.parse().map_err(|_| bad("shard_replication_factor"))?
+            }
+            "shard_epoch" => {
+                self.shard_epoch = value.parse().map_err(|_| bad("shard_epoch"))?
+            }
+            "shard_virtual_nodes" => {
+                self.shard_virtual_nodes =
+                    value.parse().map_err(|_| bad("shard_virtual_nodes"))?
+            }
+            "shard_tables" => self.shard_tables = Some(value.to_string()),
+            "shard_secret_file" => self.shard_secret_file = Some(PathBuf::from(value)),
+            "shard_secret" => {
+                return Err(VaziError::invalid(
+                    "shard_secret must come from VAZI_SHARD_SECRET or shard_secret_file, not the config file",
+                ))
+            }
+            "shard_rpc_timeout_ms" => {
+                self.shard_rpc_timeout_ms =
+                    value.parse().map_err(|_| bad("shard_rpc_timeout_ms"))?
+            }
+            "shard_max_scatter_rows" => {
+                self.shard_max_scatter_rows =
+                    value.parse().map_err(|_| bad("shard_max_scatter_rows"))?
+            }
+            "shard_allow_partial_scatter" => {
+                self.shard_allow_partial_scatter =
+                    parse_bool(value).ok_or_else(|| bad("shard_allow_partial_scatter"))?
+            }
+            "shard_node_id" => self.shard_node_id = Some(value.to_string()),
+            "shard_node_listen" => self.shard_node_listen = Some(value.to_string()),
             "admin_username" => self.admin_username = value.to_string(),
             // Deliberately not accepted from a config file: secrets come
             // from the environment or the CLI, not a file in a repo.
@@ -638,6 +736,21 @@ impl ServerConfig {
                 "VAZI_REPLICATION_LOG_PRUNE_MARGIN_ENTRIES",
                 "replication_log_prune_margin_entries",
             ),
+            ("VAZI_SHARD_MEMBERS", "shard_members"),
+            ("VAZI_SHARD_NUM_SHARDS", "shard_num_shards"),
+            ("VAZI_SHARD_REPLICATION_FACTOR", "shard_replication_factor"),
+            ("VAZI_SHARD_EPOCH", "shard_epoch"),
+            ("VAZI_SHARD_VIRTUAL_NODES", "shard_virtual_nodes"),
+            ("VAZI_SHARD_TABLES", "shard_tables"),
+            ("VAZI_SHARD_SECRET_FILE", "shard_secret_file"),
+            ("VAZI_SHARD_RPC_TIMEOUT_MS", "shard_rpc_timeout_ms"),
+            ("VAZI_SHARD_MAX_SCATTER_ROWS", "shard_max_scatter_rows"),
+            (
+                "VAZI_SHARD_ALLOW_PARTIAL_SCATTER",
+                "shard_allow_partial_scatter",
+            ),
+            ("VAZI_SHARD_NODE_ID", "shard_node_id"),
+            ("VAZI_SHARD_NODE_LISTEN", "shard_node_listen"),
         ];
         for (env, key) in pairs {
             if let Ok(value) = std::env::var(env) {
@@ -658,6 +771,11 @@ impl ServerConfig {
         if let Ok(password) = std::env::var("VAZI_ADMIN_PASSWORD") {
             if !password.is_empty() {
                 self.admin_password = Some(password);
+            }
+        }
+        if let Ok(secret) = std::env::var("VAZI_SHARD_SECRET") {
+            if !secret.is_empty() {
+                self.shard_secret = Some(secret);
             }
         }
     }
@@ -888,6 +1006,120 @@ impl ServerConfig {
                 ));
             }
         }
+        // SQL shard routing / shard node endpoint (shard_wiring).
+        // Each of consensus, replication and sharding claims the
+        // write path; composing them is not proven, so refuse the
+        // combination instead of silently picking one.
+        let shard_coordinator = self.shard_members.is_some();
+        let shard_node = self.shard_node_listen.is_some() || self.shard_node_id.is_some();
+        if (shard_coordinator || shard_node) && self.consensus {
+            return Err(VaziError::invalid(
+                "shard routing / shard node mode and consensus mode are mutually exclusive; enable one (a shard's replica set is not a Raft group in this phase)",
+            ));
+        }
+        if (shard_coordinator || shard_node)
+            && (self.replication_port.is_some() || self.replication_primary.is_some())
+        {
+            return Err(VaziError::invalid(
+                "shard routing / shard node mode and leader-follower replication are mutually exclusive; enable one (routed writes bypass the local database and would not replicate)",
+            ));
+        }
+        if self.shard_node_listen.is_some() != self.shard_node_id.is_some() {
+            return Err(VaziError::invalid(
+                "shard_node_id and shard_node_listen must be configured together",
+            ));
+        }
+        if let Some(id) = &self.shard_node_id {
+            if id.trim().is_empty() {
+                return Err(VaziError::invalid("shard_node_id must not be empty"));
+            }
+        }
+        if !shard_coordinator {
+            if self.shard_tables.is_some() {
+                return Err(VaziError::invalid(
+                    "shard_tables is set but shard_members is not: declared sharded tables need a coordinator (set shard_members and shard_num_shards)",
+                ));
+            }
+            if self.shard_num_shards != 0 {
+                return Err(VaziError::invalid(
+                    "shard_num_shards is set but shard_members is not: set shard_members to enable shard routing, or remove shard_num_shards",
+                ));
+            }
+        } else {
+            let members =
+                shard_wiring::parse_shard_members(self.shard_members.as_deref().unwrap())?;
+            if self.shard_num_shards == 0 {
+                return Err(VaziError::invalid(
+                    "shard routing needs shard_num_shards (> 0, fixed for the cluster's lifetime and identical on every coordinator)",
+                ));
+            }
+            if self.shard_replication_factor == 0 || self.shard_replication_factor > members.len() {
+                return Err(VaziError::invalid(format!(
+                    "shard_replication_factor must be 1..={} (the member count)",
+                    members.len()
+                )));
+            }
+            if self.shard_epoch == 0 {
+                return Err(VaziError::invalid(
+                    "shard_epoch must be >= 1 (raise it when membership changes so stale coordinators are fenced out)",
+                ));
+            }
+            if self.shard_virtual_nodes == 0 {
+                return Err(VaziError::invalid("shard_virtual_nodes must be >= 1"));
+            }
+            if self.shard_rpc_timeout_ms == 0 {
+                return Err(VaziError::invalid("shard_rpc_timeout_ms must be > 0"));
+            }
+            if self.shard_max_scatter_rows == 0 {
+                return Err(VaziError::invalid("shard_max_scatter_rows must be > 0"));
+            }
+            if let Some(tables) = &self.shard_tables {
+                shard_wiring::parse_shard_tables(tables)?;
+            }
+            // Plaintext shard channel: a non-loopback member
+            // without a shared secret is refused unless the
+            // operator explicitly opted into insecure remote
+            // plaintext (trusted private network). With a secret
+            // it is still plaintext data — startup logs that.
+            let has_secret = self.shard_secret.is_some() || self.shard_secret_file.is_some();
+            if !has_secret && !self.allow_insecure_plaintext_remote {
+                for member in &members {
+                    let host = member
+                        .addr
+                        .rsplit_once(':')
+                        .map(|(host, _)| host)
+                        .unwrap_or(member.addr.as_str());
+                    if !Self::host_is_loopback(host) {
+                        return Err(VaziError::invalid(format!(
+                            "refusing to start: shard member {:?} at {:?} is not loopback and no shard secret is configured, so routed SQL and data would cross the network in plaintext with no gate at all. Set VAZI_SHARD_SECRET / shard_secret_file (same secret on every node and coordinator), or — only on a trusted private network — explicitly set allow_insecure_plaintext_remote = true",
+                            member.id, member.addr
+                        )));
+                    }
+                }
+            }
+        }
+        if let Some(listen) = &self.shard_node_listen {
+            let host = listen
+                .rsplit_once(':')
+                .map(|(host, _)| host)
+                .unwrap_or(listen.as_str());
+            let has_secret = self.shard_secret.is_some() || self.shard_secret_file.is_some();
+            if !Self::host_is_loopback(host) && !self.allow_insecure_plaintext_remote {
+                return Err(VaziError::invalid(format!(
+                    "refusing to start: shard_node_listen {listen:?} is not loopback and the shard SQL channel is plaintext TCP (the shared secret is a gate, not encryption), so anyone on the path could read routed SQL/data and a secret holder gets full SQL access to this node's database. Bind a loopback/private address reachable only by coordinators, or — only on a trusted private network — explicitly set allow_insecure_plaintext_remote = true{}",
+                    if has_secret {
+                        ""
+                    } else {
+                        " and set VAZI_SHARD_SECRET / shard_secret_file"
+                    }
+                )));
+            }
+            if !Self::host_is_loopback(host) && !has_secret {
+                return Err(VaziError::invalid(format!(
+                    "refusing to start: shard_node_listen {listen:?} is not loopback and no shard secret is configured, so anyone who can reach it gets full SQL access to this node's database. Set VAZI_SHARD_SECRET / shard_secret_file"
+                )));
+            }
+        }
         if !(1000..=auth::MAX_PBKDF2_ITERATIONS).contains(&self.pbkdf2_iterations) {
             return Err(VaziError::invalid(format!(
                 "pbkdf2_iterations must be 1000..={} (default 210000)",
@@ -1052,6 +1284,16 @@ pub(crate) struct Shared {
     /// Leader-follower replication runtime (inert when not
     /// configured; see `replication` module).
     pub replication: Arc<replication::ReplicationRuntime>,
+    /// SQL shard router when coordinator routing is configured
+    /// (`shard_members`); None = local execution (see
+    /// `shard_wiring`).
+    pub shard_router: Option<Arc<shard_router::ShardRouter>>,
+    /// Column (name, type display) of declared sharded tables,
+    /// learned from broadcast CREATE TABLE statements. The PG
+    /// frontend uses it for parameter-type inference and
+    /// Describe, since the local catalog does not hold sharded
+    /// tables. Keyed by lowercase table name.
+    pub shard_table_columns: Mutex<std::collections::HashMap<String, Vec<(String, String)>>>,
 }
 
 impl Shared {
@@ -1290,6 +1532,11 @@ pub struct ServerHandle {
     pub pg_addr: Option<std::net::SocketAddr>,
     /// Raft consensus listen address, in consensus mode.
     pub consensus_addr: Option<std::net::SocketAddr>,
+    /// Shard-node SQL endpoint address, when this server serves
+    /// its primary database as a shard node
+    /// (`shard_node_id`/`shard_node_listen`).
+    pub shard_node_addr: Option<std::net::SocketAddr>,
+    shard_node_server: Option<shard_router::ShardSqlServer>,
     shutdown: Arc<AtomicBool>,
     joins: Vec<std::thread::JoinHandle<()>>,
     /// Database handle as opened at startup. In consensus mode a
@@ -1374,6 +1621,16 @@ impl ServerHandle {
         self.shared.databases.revoke(database, identity)
     }
 
+    /// The shard router when coordinator routing is configured.
+    /// Embedding/admin API: register additional sharded tables,
+    /// inspect the map, or adopt a new map after a membership
+    /// change (`update_map` + raise `shard_epoch` in config so a
+    /// restart keeps the fence). Client statements on registered
+    /// tables route through this router on every frontend.
+    pub fn shard_router(&self) -> Option<Arc<shard_router::ShardRouter>> {
+        self.shared.shard_router.clone()
+    }
+
     /// Replication listen address when this node is a primary
     /// with a listener (see `replication` module).
     pub fn replication_addr(&self) -> Option<std::net::SocketAddr> {
@@ -1455,6 +1712,9 @@ impl ServerHandle {
             runtime.shutdown();
         }
         self.shared.replication.shutdown();
+        if let Some(node_server) = self.shard_node_server.take() {
+            node_server.shutdown();
+        }
         // Release the data-directory lock explicitly; the database
         // handle in this struct drops right after.
         drop(self._dir_lock.take());
@@ -1718,6 +1978,96 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
     )?;
     static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
     let replication_runtime = replication::ReplicationRuntime::new(&config)?;
+    // SQL shard routing (coordinator) + shard node endpoint.
+    // Both are opt-in; validate() refused consensus/replication
+    // combinations and unsafe plaintext exposure. The node
+    // endpoint wraps this server's primary database; its fence
+    // persists in <data_dir>/shard-fence.txt (WP-6 format).
+    let shard_router = shard_wiring::build_router(&config)?;
+    if let Some(router) = &shard_router {
+        let members = router.members();
+        let remote: Vec<&str> = members
+            .iter()
+            .filter(|member| {
+                let host = member
+                    .addr
+                    .rsplit_once(':')
+                    .map(|(host, _)| host)
+                    .unwrap_or(member.addr.as_str());
+                !ServerConfig::host_is_loopback(host)
+            })
+            .map(|member| member.id.as_str())
+            .collect();
+        log(
+            "info",
+            "shard_routing_enabled",
+            &format!(
+                "epoch={} num_shards={} members={} tables={} msg=\"statements on declared sharded tables route to shard nodes on VZP/HTTP/PG; other statements execute locally\"",
+                router.epoch(),
+                router.shard_map().num_shards,
+                members
+                    .iter()
+                    .map(|m| format!("{}={}", m.id, m.addr))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                router
+                    .tables()
+                    .iter()
+                    .map(|t| format!("{}:{}", t.name, t.shard_key))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        );
+        if !remote.is_empty() {
+            log(
+                "warn",
+                "shard_channel_plaintext_remote",
+                &format!(
+                    "members={} msg=\"SECURITY WARNING: the shard SQL channel is plaintext TCP; the shared secret is a gate, not encryption, so routed SQL and data to non-loopback members cross the network readable. Use a trusted private network\"",
+                    remote.join(",")
+                ),
+            );
+        }
+    }
+    let shard_node_server = match (&config.shard_node_id, &config.shard_node_listen) {
+        (Some(node_id), Some(listen)) => {
+            let secret = shard_wiring::resolve_shard_secret(&config)?;
+            if secret.is_none() {
+                log(
+                    "warn",
+                    "shard_node_open_no_secret",
+                    &format!(
+                        "node={node_id} listen={listen} msg=\"SECURITY WARNING: shard node endpoint has no shared secret; anyone who can reach it gets full SQL access to this node's database (loopback development only)\""
+                    ),
+                );
+            }
+            let node = Arc::new(shard_router::ShardSqlNode::new(
+                node_id.clone(),
+                db.clone(),
+                shard_router::ShardSqlNodeOptions {
+                    secret,
+                    fence_file: Some(config.data_dir.join("shard-fence.txt")),
+                },
+            )?);
+            // Generous IO timeout: pinned transaction connections
+            // idle between statements must not be dropped by the
+            // node while the client thinks.
+            let server = shard_router::ShardSqlServer::start(
+                node,
+                listen,
+                config.max_connections,
+                Duration::from_secs(3600),
+            )?;
+            log(
+                "info",
+                "shard_node_listening",
+                &format!("node={node_id} addr={} database={}", server.addr(), db_name),
+            );
+            Some(server)
+        }
+        _ => None,
+    };
+    let shard_node_addr = shard_node_server.as_ref().map(|server| server.addr());
     let shared = Arc::new(Shared {
         db_handle,
         db_generation,
@@ -1739,6 +2089,8 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
         tls_cert_path: tls_cert_path.clone(),
         wal_archive_last_error: Mutex::new(None),
         replication: replication_runtime,
+        shard_router,
+        shard_table_columns: Mutex::new(std::collections::HashMap::new()),
     });
     // Replication recovery + listener/follower before any client
     // listener accepts: a primary that cannot bind its
@@ -1807,6 +2159,8 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
         http_addr,
         pg_addr,
         consensus_addr,
+        shard_node_addr,
+        shard_node_server,
         shutdown,
         joins,
         db,

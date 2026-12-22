@@ -37,6 +37,15 @@ class ConnectOptions {
   /// destroyed — a late response would desynchronise the
   /// protocol — and the client must be reconnected.
   final Duration? readTimeout;
+  /// CA bundle PEM path; when set, enables TLS (VZP over TLS)
+  /// verified against that bundle. For the server's generated
+  /// self-signed dev certificate, pass its cert.pem (pinning).
+  /// Null = plain TCP (default). There is no insecure /
+  /// skip-verify option.
+  final String? tlsCaPath;
+  /// Name verified against the certificate (and sent as SNI);
+  /// null = host.
+  final String? tlsServerName;
 
   const ConnectOptions({
     this.host = '127.0.0.1',
@@ -51,6 +60,8 @@ class ConnectOptions {
     this.maxFrame = 160 * 1024 * 1024,
     this.timeout = const Duration(seconds: 10),
     this.readTimeout,
+    this.tlsCaPath,
+    this.tlsServerName,
   });
 }
 
@@ -189,8 +200,9 @@ class _Reader {
 }
 
 /// VZP/1 client: one connection = one pinned session (revision +
-/// lease + transaction). Requests are serialised. Plain TCP only
-/// (TLS planned).
+/// lease + transaction). Requests are serialised. Plain TCP by
+/// default; TLS with certificate verification via
+/// [ConnectOptions.tlsCaPath].
 class VaziClient {
   static const int _protocolVersion = 1;
   static const int _hello = 1;
@@ -282,12 +294,67 @@ class VaziClient {
     }
   }
 
-  static Future<VaziClient> connect(ConnectOptions options) async {
-    final socket = await Socket.connect(
+  /// Open the transport: plain TCP, or TLS verified against the CA
+  /// bundle PEM at [ConnectOptions.tlsCaPath] (or the pinned
+  /// self-signed cert itself) and the server name
+  /// ([ConnectOptions.tlsServerName], default host). Verification
+  /// is always on; the handshake completes before returning.
+  static Future<Socket> _openSocket(ConnectOptions options) async {
+    if (options.tlsCaPath == null &&
+        options.tlsServerName != null &&
+        options.tlsServerName!.isNotEmpty) {
+      // A server name alone must never silently mean plaintext.
+      throw VaziError(1012,
+          'tlsServerName is set but tlsCaPath is not: TLS needs a '
+          'CA bundle (plain TCP is the default)');
+    }
+    final plain = await Socket.connect(
       options.host,
       options.port,
       timeout: options.timeout,
     );
+    final caPath = options.tlsCaPath;
+    if (caPath == null) {
+      return plain;
+    }
+    try {
+      final String bundle;
+      try {
+        bundle = await File(caPath).readAsString();
+      } catch (e) {
+        throw VaziError(1012, 'cannot read TLS CA bundle $caPath: $e');
+      }
+      if (!bundle.contains('-----BEGIN CERTIFICATE-----')) {
+        throw VaziError(
+            1012, 'no CERTIFICATE block in TLS CA bundle $caPath');
+      }
+      // withTrustedRoots: false (the default) so only the supplied
+      // bundle is trusted, matching the other SDKs.
+      final context = SecurityContext()
+        ..setTrustedCertificates(caPath);
+      final serverName =
+          (options.tlsServerName?.isNotEmpty ?? false)
+              ? options.tlsServerName!
+              : options.host;
+      try {
+        return await SecureSocket.secure(
+          plain,
+          host: serverName,
+          context: context,
+        ).timeout(options.timeout);
+      } catch (e) {
+        throw VaziError(1012,
+            'TLS handshake/verification failed for $serverName: $e');
+      }
+    } catch (e) {
+      plain.destroy();
+      if (e is VaziError) rethrow;
+      throw VaziError(1012, 'TLS setup failed: $e');
+    }
+  }
+
+  static Future<VaziClient> connect(ConnectOptions options) async {
+    final socket = await _openSocket(options);
     final client = VaziClient._(
         socket, options.maxFrame, options.readTimeout ?? options.timeout);
     try {
@@ -346,7 +413,13 @@ class VaziClient {
 
   Future<Uint8List> _readExact(int count) async {
     while (_buffer.length < count) {
-      if (!await _incoming.moveNext()) {
+      final bool hasNext;
+      try {
+        hasNext = await _incoming.moveNext();
+      } on SocketException catch (e) {
+        throw VaziError(1012, 'connection closed by server: $e');
+      }
+      if (!hasNext) {
         throw const VaziError(1012, 'connection closed by server');
       }
       _buffer.addAll(_incoming.current);

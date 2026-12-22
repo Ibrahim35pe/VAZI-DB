@@ -17,7 +17,32 @@ let package = Package(
         .library(name: "Vazi", targets: ["Vazi"])
     ],
     targets: [
-        .target(name: "Vazi"),
-        .testTarget(name: "VaziTests", dependencies: ["Vazi"]),
+        // OpenSSL bindings for the TLS transport on Linux only;
+        // Apple platforms use Network + Security and never link
+        // this target. Build-time headers: libssl-dev (Debian/
+        // Ubuntu) via pkg-config "openssl".
+        .systemLibrary(
+            name: "CVaziOpenSSL",
+            path: "Sources/CVaziOpenSSL",
+            pkgConfig: "openssl",
+            providers: [
+                .apt(["libssl-dev"]),
+                .brew(["openssl@3"]),
+            ]),
+        .target(
+            name: "Vazi",
+            dependencies: [
+                .byName(
+                    name: "CVaziOpenSSL",
+                    condition: .when(platforms: [.linux])),
+            ]),
+        .testTarget(
+            name: "VaziTests",
+            dependencies: [
+                "Vazi",
+                .byName(
+                    name: "CVaziOpenSSL",
+                    condition: .when(platforms: [.linux])),
+            ]),
     ]
 )

@@ -174,6 +174,48 @@ fn run(args: &[String]) -> Result<(), String> {
                     .map_err(|e| e.to_string())?;
                 i += 2;
             }
+            "--shard-members" => {
+                config.shard_members = Some(value(i)?);
+                i += 2;
+            }
+            "--shard-num-shards" => {
+                config
+                    .set("shard_num_shards", &value(i)?)
+                    .map_err(|e| e.to_string())?;
+                i += 2;
+            }
+            "--shard-replication-factor" => {
+                config
+                    .set("shard_replication_factor", &value(i)?)
+                    .map_err(|e| e.to_string())?;
+                i += 2;
+            }
+            "--shard-epoch" => {
+                config
+                    .set("shard_epoch", &value(i)?)
+                    .map_err(|e| e.to_string())?;
+                i += 2;
+            }
+            "--shard-tables" => {
+                config.shard_tables = Some(value(i)?);
+                i += 2;
+            }
+            "--shard-secret-file" => {
+                config.shard_secret_file = Some(PathBuf::from(value(i)?));
+                i += 2;
+            }
+            "--shard-allow-partial-scatter" => {
+                config.shard_allow_partial_scatter = true;
+                i += 1;
+            }
+            "--shard-node-id" => {
+                config.shard_node_id = Some(value(i)?);
+                i += 2;
+            }
+            "--shard-node-listen" => {
+                config.shard_node_listen = Some(value(i)?);
+                i += 2;
+            }
             "--rate-limit" => {
                 config.rate_limit_per_minute =
                     value(i)?.parse().map_err(|_| "invalid --rate-limit")?;
@@ -181,7 +223,7 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             "--help" | "-h" => {
                 println!(
-                    "vazi-server {}\nusage: vazi-server [--config file] [--host H] [--port P] [--http-port P|off] [--pg-port P|off] [--rate-limit N] [--data-dir D] [--database NAME] [--allow-anonymous] [--allow-insecure-plaintext-remote] [--consensus-id N --consensus-listen HOST:PORT --consensus-peers 1=HOST:PORT,2=HOST:PORT,... [--consensus-secret-file PATH] [--consensus-tls-cert PATH --consensus-tls-key PATH --consensus-identity-file PATH]] [--replication-port P --replication-id ID [--replication-primary HOST:PORT --replication-databases DB,...] [--replication-secret-file PATH] [--replication-sync-policy fail|block] [--replication-tls-require] [--replication-tls-ca PATH] [--replication-tls-cert PATH --replication-tls-key PATH] [--replication-log-retention-entries N] [--replication-log-prune-margin-entries N]]\nenv: VAZI_HOST VAZI_PORT VAZI_HTTP_PORT VAZI_PG_PORT VAZI_RATE_LIMIT_PER_MINUTE VAZI_DATA_DIR VAZI_DATABASE VAZI_ADMIN_USER VAZI_ADMIN_PASSWORD VAZI_ALLOW_ANONYMOUS VAZI_ALLOW_INSECURE_PLAINTEXT_REMOTE VAZI_AUTH_MAX_CONCURRENT VAZI_AUTH_FAILURE_LIMIT_PER_MINUTE VAZI_CONSENSUS VAZI_CONSENSUS_ID VAZI_CONSENSUS_LISTEN VAZI_CONSENSUS_PEERS VAZI_CONSENSUS_SECRET VAZI_CONSENSUS_SECRET_FILE VAZI_CONSENSUS_TLS_CERT VAZI_CONSENSUS_TLS_KEY VAZI_CONSENSUS_IDENTITY_FILE VAZI_REPLICATION_PORT VAZI_REPLICATION_ID VAZI_REPLICATION_PRIMARY VAZI_REPLICATION_DATABASES VAZI_REPLICATION_SECRET VAZI_REPLICATION_SECRET_FILE VAZI_REPLICATION_SYNC_POLICY VAZI_REPLICATION_TLS_REQUIRE VAZI_REPLICATION_TLS_CA VAZI_REPLICATION_LOG_RETENTION_ENTRIES VAZI_REPLICATION_LOG_PRUNE_MARGIN_ENTRIES",
+                    "vazi-server {}\nusage: vazi-server [--config file] [--host H] [--port P] [--http-port P|off] [--pg-port P|off] [--rate-limit N] [--data-dir D] [--database NAME] [--allow-anonymous] [--allow-insecure-plaintext-remote] [--consensus-id N --consensus-listen HOST:PORT --consensus-peers 1=HOST:PORT,2=HOST:PORT,... [--consensus-secret-file PATH] [--consensus-tls-cert PATH --consensus-tls-key PATH --consensus-identity-file PATH]] [--replication-port P --replication-id ID [--replication-primary HOST:PORT --replication-databases DB,...] [--replication-secret-file PATH] [--replication-sync-policy fail|block] [--replication-tls-require] [--replication-tls-ca PATH] [--replication-tls-cert PATH --replication-tls-key PATH] [--replication-log-retention-entries N] [--replication-log-prune-margin-entries N]] [--shard-members id=HOST:PORT,id=HOST:PORT --shard-num-shards N [--shard-replication-factor N] [--shard-epoch N] [--shard-tables table:key,table:key] [--shard-secret-file PATH] [--shard-allow-partial-scatter]] [--shard-node-id ID --shard-node-listen HOST:PORT]\nenv: VAZI_HOST VAZI_PORT VAZI_HTTP_PORT VAZI_PG_PORT VAZI_RATE_LIMIT_PER_MINUTE VAZI_DATA_DIR VAZI_DATABASE VAZI_ADMIN_USER VAZI_ADMIN_PASSWORD VAZI_ALLOW_ANONYMOUS VAZI_ALLOW_INSECURE_PLAINTEXT_REMOTE VAZI_AUTH_MAX_CONCURRENT VAZI_AUTH_FAILURE_LIMIT_PER_MINUTE VAZI_CONSENSUS VAZI_CONSENSUS_ID VAZI_CONSENSUS_LISTEN VAZI_CONSENSUS_PEERS VAZI_CONSENSUS_SECRET VAZI_CONSENSUS_SECRET_FILE VAZI_CONSENSUS_TLS_CERT VAZI_CONSENSUS_TLS_KEY VAZI_CONSENSUS_IDENTITY_FILE VAZI_REPLICATION_PORT VAZI_REPLICATION_ID VAZI_REPLICATION_PRIMARY VAZI_REPLICATION_DATABASES VAZI_REPLICATION_SECRET VAZI_REPLICATION_SECRET_FILE VAZI_REPLICATION_SYNC_POLICY VAZI_REPLICATION_TLS_REQUIRE VAZI_REPLICATION_TLS_CA VAZI_REPLICATION_LOG_RETENTION_ENTRIES VAZI_REPLICATION_LOG_PRUNE_MARGIN_ENTRIES VAZI_SHARD_MEMBERS VAZI_SHARD_NUM_SHARDS VAZI_SHARD_REPLICATION_FACTOR VAZI_SHARD_EPOCH VAZI_SHARD_TABLES VAZI_SHARD_SECRET VAZI_SHARD_SECRET_FILE VAZI_SHARD_NODE_ID VAZI_SHARD_NODE_LISTEN",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());

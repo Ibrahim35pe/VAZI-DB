@@ -729,6 +729,57 @@ fn catalog_view(shared: &Shared) -> CatalogView {
             unique: index.unique,
         });
     }
+    // Declared sharded tables live on the shard nodes, not in
+    // the local catalog. Surface the ones whose column types
+    // were learned from a broadcast CREATE TABLE so PG
+    // parameter-type inference and Describe work for routed
+    // statements (synthetic ids far above local table ids).
+    if let Some(router) = &shared.shard_router {
+        let learned = shared.shard_table_columns.lock().unwrap();
+        for (index, table) in router.tables().into_iter().enumerate() {
+            if view.table(&table.name).is_some() {
+                continue;
+            }
+            let Some(columns) = learned.get(&table.name.to_ascii_lowercase()) else {
+                continue;
+            };
+            let columns = columns
+                .iter()
+                .enumerate()
+                .map(|(i, (name, display))| {
+                    let (oid, data_type, udt_name, typlen, typmod, char_len, precision, scale) =
+                        type_info_from_display(display);
+                    ColInfo {
+                        name: name.clone(),
+                        oid,
+                        data_type,
+                        udt_name,
+                        typlen,
+                        typmod,
+                        nullable: true,
+                        primary_key: false,
+                        unique: false,
+                        default_text: None,
+                        identity: false,
+                        generated: false,
+                        dropped: false,
+                        attnum: (i + 1) as i16,
+                        field_id: 0,
+                        char_max_len: char_len,
+                        numeric_precision: precision,
+                        numeric_scale: scale,
+                    }
+                })
+                .collect();
+            view.tables.push(TableInfo {
+                id: 900_000 + index as u64,
+                name: table.name,
+                columns,
+                foreign_keys: Vec::new(),
+                checks: Vec::new(),
+            });
+        }
+    }
     for v in &catalog.views {
         view.views.push(ViewInfo {
             name: v.name.clone(),
@@ -5542,6 +5593,24 @@ impl Conn {
             )?)),
             Kind::Scalar(items) => Ok(Some(items.iter().map(scalar_column_desc).collect())),
             Kind::Sql(_) if prepared.is_select_like() => {
+                // Sharded SELECT: the local catalog does not hold
+                // the table and a NULL-parameter probe cannot
+                // route by shard key, so derive column names from
+                // the shard registry (types reported as text).
+                if let Some(columns) = shared.shard_describe_columns(&prepared.sql) {
+                    return Ok(Some(
+                        columns
+                            .into_iter()
+                            .map(|(name, ty)| {
+                                let oid = ty
+                                    .as_deref()
+                                    .map(|display| type_info_from_display(display).0)
+                                    .unwrap_or(25);
+                                ColDesc::text(name, oid)
+                            })
+                            .collect(),
+                    ));
+                }
                 if contains_volatile(&prepared.sql) {
                     return Ok(derive_row_desc(shared, prepared));
                 }
@@ -5890,7 +5959,10 @@ impl Conn {
     /// proposes as one atomic batch at Sync; a barrier failure
     /// (no quorum) errors the batch instead of writing locally.
     fn begin_extended_batch(&mut self, shared: &Shared) -> FlowResult<()> {
-        if shared.consensus_enabled() || shared.replication_enabled() {
+        if shared.consensus_enabled()
+            || shared.replication_enabled()
+            || shared.shard_routing_enabled()
+        {
             if !self.session.in_transaction() && !self.router.in_buffered_txn() {
                 shared
                     .begin_implicit_batch(&mut self.session, &mut self.router)
@@ -5930,8 +6002,13 @@ impl Conn {
             let failed = self.batch_failed;
             self.implicit_txn = false;
             self.batch_failed = false;
-            if shared.consensus_enabled() || shared.replication_enabled() {
-                // Commit = propose the buffered batch atomically;
+            if shared.consensus_enabled()
+                || shared.replication_enabled()
+                || shared.shard_routing_enabled()
+            {
+                // Commit = propose the buffered batch atomically
+                // (consensus/replication) or commit the managed
+                // local+shard transaction (shard routing);
                 // failure is reported to the client at Sync.
                 match shared.end_implicit_batch(&mut self.session, &mut self.router, failed) {
                     Ok(Some(result)) => {
