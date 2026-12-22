@@ -996,8 +996,19 @@ pub(crate) struct RestTxn {
     pub database: Option<String>,
     pub session: Session,
     pub router: consensus::RouterState,
+}
+
+/// One REST transaction in the registry. The registry map lock is
+/// held only to clone this `Arc`; SQL execution serializes on the
+/// per-transaction mutex, so one slow REST query no longer blocks
+/// every other REST transaction (begin/status/finish/sweep).
+pub(crate) struct RestTxnEntry {
     pub owner: String,
-    pub expires_at: Instant,
+    pub expires_at: Mutex<Instant>,
+    /// Set when finished/expired: a query that cloned the entry
+    /// just before removal must not execute afterwards.
+    pub closed: AtomicBool,
+    pub txn: Mutex<RestTxn>,
 }
 
 pub(crate) struct Shared {
@@ -1020,13 +1031,15 @@ pub(crate) struct Shared {
     pub metrics: Metrics,
     pub started_at: Instant,
     /// REST transactions by id (Phase 9).
-    pub rest_txns: Mutex<HashMap<String, RestTxn>>,
+    pub rest_txns: Mutex<HashMap<String, Arc<RestTxnEntry>>>,
     /// Streaming blob store under <data_dir>/blobs (see blob module).
     pub blobs: blob::BlobStore,
     /// Fixed-window rate limiter: key -> (window_start_unix_secs, count).
     pub rate_windows: Mutex<HashMap<String, (u64, u32)>>,
-    /// WebSocket broadcast subscribers: (id, channel, sender of JSON text).
-    pub broadcast: Mutex<Vec<(u64, String, std::sync::mpsc::Sender<String>)>>,
+    /// WebSocket broadcast subscribers: (id, channel, bounded
+    /// sender of JSON text). A subscriber that does not drain is
+    /// pruned on a full queue instead of buffering without bound.
+    pub broadcast: Mutex<Vec<(u64, String, std::sync::mpsc::SyncSender<String>)>>,
     pub next_subscriber: AtomicU64,
     /// Phase B TLS server config (None = plaintext listeners).
     pub tls: Option<Arc<rustls::ServerConfig>>,
@@ -1096,10 +1109,12 @@ impl Shared {
     }
 
     /// Push a JSON text message to WebSocket subscribers of `channel`
-    /// ("migrations" / "server"). Dead subscribers are pruned.
+    /// ("migrations" / "server"). Dead or non-draining subscribers
+    /// are pruned (bounded queue, never blocks the broadcaster).
     pub fn broadcast(&self, channel: &str, message: String) {
         let mut subscribers = self.broadcast.lock().unwrap();
-        subscribers.retain(|(_, ch, sender)| ch != channel || sender.send(message.clone()).is_ok());
+        subscribers
+            .retain(|(_, ch, sender)| ch != channel || sender.try_send(message.clone()).is_ok());
     }
 
     /// Authenticate an HTTP-style request: `Authorization: Bearer
@@ -1243,6 +1258,16 @@ impl Shared {
         options.allow_retired = allow_retired;
         options.lease_ttl_millis = self.config.lease_ttl_millis;
         let mut session = db.connect(options)?;
+        if !self.databases.is_registered(db.database_name(), &db) {
+            session.disconnect();
+            return Err(VaziError::new(
+                ErrorCode::UndefinedTable,
+                format!(
+                    "database {:?} was dropped while the session was opening",
+                    db.database_name()
+                ),
+            ));
+        }
         if let Some(identity) = identity {
             session.set_identity(&identity.name, identity.role == Role::Admin);
         }
@@ -2422,6 +2447,16 @@ fn open_session(shared: &Shared, conn: &Connection) -> Result<Session> {
     options.allow_retired = hello.allow_retired;
     options.lease_ttl_millis = shared.config.lease_ttl_millis;
     let mut session = db.connect(options)?;
+    if !shared.databases.is_registered(db.database_name(), &db) {
+        session.disconnect();
+        return Err(VaziError::new(
+            ErrorCode::UndefinedTable,
+            format!(
+                "database {:?} was dropped while the session was opening",
+                db.database_name()
+            ),
+        ));
+    }
     if let (Some(username), Some(role)) = (&conn.username, conn.role) {
         session.set_identity(username, role == Role::Admin);
     }
@@ -2608,9 +2643,29 @@ fn handle_query_message(
                 }
                 return Err(e);
             } // also validates syntax via parse_all
-            let id = conn.next_prepared;
-            conn.next_prepared += 1;
             let param_count = count_parameters(&sql);
+            if param_count > vazi_protocol::MAX_PARAMETERS {
+                return Err(VaziError::invalid(format!(
+                    "statement has more than {} parameters",
+                    vazi_protocol::MAX_PARAMETERS
+                )));
+            }
+            // Bounded prepared-statement cache per connection
+            // (count and total SQL bytes): PREPARE in a loop must
+            // not grow server memory without limit.
+            const MAX_PREPARED_PER_CONNECTION: usize = 1024;
+            const MAX_PREPARED_BYTES_PER_CONNECTION: usize = 16 * 1024 * 1024;
+            let prepared_bytes: usize = conn.prepared.values().map(|s| s.len()).sum();
+            if conn.prepared.len() >= MAX_PREPARED_PER_CONNECTION
+                || prepared_bytes.saturating_add(sql.len()) > MAX_PREPARED_BYTES_PER_CONNECTION
+            {
+                return Err(VaziError::new(
+                    ErrorCode::RateLimited,
+                    "too many prepared statements on this connection; CLOSE_PREPARED some first",
+                ));
+            }
+            let id = conn.next_prepared;
+            conn.next_prepared = conn.next_prepared.wrapping_add(1).max(1);
             conn.prepared.insert(id, sql);
             let mut w = Writer::new();
             w.u64(id).u32(param_count as u32);

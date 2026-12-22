@@ -91,7 +91,7 @@ use vazi_core::{
 };
 use vazi_crypto::{AeadKey, Argon2Params};
 use vazi_types::{decode_record, encode_record, encoded_record_len, Record};
-use vazi_wal::{replay_each_with_key, WalOp, WalWriter};
+use vazi_wal::{replay_each_with_key, CommitTracker, WalOp, WalWriter};
 
 pub use btree::{BPlusTree, UniqueIndex};
 
@@ -422,6 +422,11 @@ pub struct Database {
     /// reads) so they land once space is freed. Checkpoint must
     /// never truncate the WAL while this is non-empty.
     pending_apply: Vec<StagedOp>,
+    /// Set when WAL recovery stopped at corruption (see
+    /// `vazi_wal::ReplaySummary`): what was discarded and whether
+    /// committed work after the corrupt frame was unreachable.
+    /// `None` on a clean or plain torn-tail recovery.
+    wal_corruption_warning: Option<String>,
 }
 
 /// fsync a directory so a rename inside it is durable (Unix; a
@@ -642,7 +647,7 @@ impl Database {
         let legacy_files_existed = ["data", "users", "tokens"]
             .iter()
             .any(|name| dir.join(format!("{name}.evora")).exists());
-        vazi_core::migrate_legacy_data_files(dir);
+        vazi_core::migrate_legacy_data_files_checked(dir)?;
         if legacy_files_existed {
             // The legacy rename(s) above must be durable before
             // anything else relies on the new names.
@@ -690,12 +695,30 @@ impl Database {
         // old path read the whole file and materialised every
         // decoded entry before applying any of them). Pass 2 below
         // re-scans and applies committed ops one at a time.
-        let mut committed_txns: HashSet<TxnId> = HashSet::new();
+        let mut commit_tracker = CommitTracker::new();
         let replayed = replay_each_with_key(&wal_path, key.as_ref(), &mut |entry| {
-            if entry.op == WalOp::Commit {
-                committed_txns.insert(entry.txn);
-            }
+            commit_tracker.observe(&entry);
         })?;
+        // Corruption is not a routine torn tail: say so loudly and
+        // keep the warning on the handle for callers to surface.
+        // Recovery still proceeds with the valid prefix (refusing
+        // to open would strand the recoverable committed work),
+        // but discarded bytes are never silent.
+        let wal_corruption_warning = replayed.corruption_offset.map(|offset| {
+            let msg = format!(
+                "WAL corruption at offset {offset}: discarding {} byte(s) from there{}; \
+                 committed transactions after that point could not be recovered — \
+                 restore from backup if data is missing",
+                replayed.discarded_bytes,
+                if replayed.mid_file_corruption {
+                    " (mid-file: later frames exist but are unreachable)"
+                } else {
+                    ""
+                }
+            );
+            eprintln!("vazi: WARNING: {msg}");
+            msg
+        });
         let pm = PageManager::open_with_key(&data_path, key.clone(), new_header)?;
         let mut pool = BufferPool::new(pm, config.buffer_pool_pages);
 
@@ -1023,6 +1046,7 @@ impl Database {
             promote_on_access: true,
             access: AccessTracker::default(),
             pending_apply: Vec::new(),
+            wal_corruption_warning,
         };
 
         // Validate overflow chains now that the pool is usable. A stub
@@ -1039,12 +1063,15 @@ impl Database {
         let mut wal_rewrites: HashSet<RecordId> = HashSet::new();
         let mut apply_error: Option<VaziError> = None;
         {
-            let committed = &committed_txns;
+            let committed = &commit_tracker;
             let rewrites = &mut wal_rewrites;
             let err_slot = &mut apply_error;
             let db_ref = &mut db;
             replay_each_with_key(&wal_path, cold_key.as_ref(), &mut |entry| {
-                if err_slot.is_some() || !committed.contains(&entry.txn) {
+                // Position matters: only ops inside an incarnation
+                // a Commit frame closes apply (not ops after a
+                // Commit/Abort for the same txn id).
+                if err_slot.is_some() || !committed.is_committed_op(&entry) {
                     return;
                 }
                 let applied = match &entry.op {
@@ -1182,6 +1209,12 @@ impl Database {
     /// failure (see `pending_apply`); 0 in normal operation.
     pub fn pending_apply_count(&self) -> usize {
         self.pending_apply.len()
+    }
+    /// Warning recorded when this open's WAL recovery stopped at
+    /// corruption and discarded bytes (see the field docs). `None`
+    /// means clean recovery or a plain torn tail.
+    pub fn wal_corruption_warning(&self) -> Option<&str> {
+        self.wal_corruption_warning.as_deref()
     }
     /// Offline conversion: encrypt an existing plaintext database in
     /// place (Phase B). Checkpoints first (so the WAL is empty), then
@@ -1386,6 +1419,15 @@ impl Database {
 
     pub fn update(&mut self, txn: TxnId, record_id: RecordId, record: Record) -> Result<()> {
         self.check_record_size(&record)?;
+        // Validate the transaction BEFORE appending to the WAL: an
+        // unknown txn used to write a Put frame and only then fail
+        // in staged_mut, polluting the WAL with an orphan op.
+        if !self.txns.contains_key(&txn) {
+            return Err(VaziError::new(
+                ErrorCode::TxnNotFound,
+                format!("transaction {} not active", txn.0),
+            ));
+        }
         if !self.exists_visible(txn, record_id) {
             return Err(VaziError::not_found(format!(
                 "record {} does not exist",
@@ -1400,6 +1442,12 @@ impl Database {
     }
 
     pub fn delete(&mut self, txn: TxnId, record_id: RecordId) -> Result<()> {
+        if !self.txns.contains_key(&txn) {
+            return Err(VaziError::new(
+                ErrorCode::TxnNotFound,
+                format!("transaction {} not active", txn.0),
+            ));
+        }
         if !self.exists_visible(txn, record_id) {
             return Err(VaziError::not_found(format!(
                 "record {} does not exist",
@@ -1999,6 +2047,20 @@ impl Database {
     // ------------------------------------------------------------------
 
     pub fn checkpoint(&mut self) -> Result<()> {
+        // Never truncate the WAL under an active transaction: its
+        // Begin/Put/Delete frames live only in the WAL, so
+        // truncating them and later appending just a Commit frame
+        // would lose the whole transaction on crash (replay would
+        // see a Commit with no ops, and the heap apply is not yet
+        // flushed). Refuse, like vacuum/demotion; the caller
+        // commits or aborts first, then checkpoints.
+        if !self.txns.is_empty() {
+            return Err(VaziError::invalid(format!(
+                "checkpoint requires no active storage transactions ({} active); \
+                 commit or abort them first",
+                self.txns.len()
+            )));
+        }
         // Never truncate the WAL over committed-but-unapplied ops
         // (disk-full deferral): apply them first, or fail cleanly
         // with the WAL intact for reopen/retry.
@@ -2137,54 +2199,87 @@ impl Database {
 
     fn vacuum_pass(&mut self, records: &[(RecordId, Record)]) -> Result<()> {
         let new_gen = self.generation + 1;
-        let old_heap = std::mem::take(&mut self.heap_pages);
-        // Overflow pages of the old generation are found by scanning:
-        // every page that is not meta/index/free/old-heap and holds a
-        // current-generation overflow image is old-generation data.
-        let index_page_set: HashSet<PageId> =
-            self.index_pages.values().flatten().copied().collect();
-        let free_set: HashSet<PageId> = self.free_pages.iter().copied().collect();
-        let mut old_overflow: Vec<PageId> = Vec::new();
-        for pid in 1..self.page_count() {
-            let page_id = PageId(pid);
-            if index_page_set.contains(&page_id)
-                || free_set.contains(&page_id)
-                || old_heap.contains(&page_id)
-            {
-                continue;
+        // Snapshot every piece of in-memory state the pass mutates
+        // before the meta swap. A failure mid-rewrite (disk full
+        // allocating new-generation pages is the realistic one)
+        // used to leave generation switched and the index cleared/
+        // partial in memory: a later checkpoint would then persist
+        // that partial generation and truncate the WAL, making the
+        // loss durable. Old-generation pages are untouched until
+        // the swap, so restoring this snapshot makes the failed
+        // pass a no-op in memory as well as on disk. Pages written
+        // for the aborted generation become orphans (reused via
+        // the restored free list, which invalidates before reuse,
+        // or reclaimed by the next vacuum/open generation scan).
+        let saved_generation = self.generation;
+        let saved_index = self.index.clone();
+        let saved_heap = self.heap_pages.clone();
+        let saved_free = self.free_pages.clone();
+        let saved_free_set = self.free_page_set.clone();
+        let saved_cold = self.cold.snapshot_entries();
+        let old_heap = saved_heap.clone();
+        let pre_swap = (|db: &mut Self| -> Result<Vec<PageId>> {
+            // Overflow pages of the old generation are found by
+            // scanning: every page that is not meta/index/free/
+            // old-heap and holds a current-generation overflow
+            // image is old-generation data.
+            let index_page_set: HashSet<PageId> =
+                db.index_pages.values().flatten().copied().collect();
+            let free_set: HashSet<PageId> = db.free_pages.iter().copied().collect();
+            let mut old_overflow: Vec<PageId> = Vec::new();
+            for pid in 1..db.page_count() {
+                let page_id = PageId(pid);
+                if index_page_set.contains(&page_id)
+                    || free_set.contains(&page_id)
+                    || old_heap.contains(&page_id)
+                {
+                    continue;
+                }
+                let img = db.pool.fetch(page_id)?;
+                db.pool.unpin(page_id);
+                if !page::is_zero_page(&img)
+                    && matches!(page::page_type(&img), Ok(PageType::Overflow))
+                    && page::page_generation(&img) == db.generation
+                {
+                    old_overflow.push(page_id);
+                }
             }
-            let img = self.pool.fetch(page_id)?;
-            self.pool.unpin(page_id);
-            if !page::is_zero_page(&img)
-                && matches!(page::page_type(&img), Ok(PageType::Overflow))
-                && page::page_generation(&img) == self.generation
-            {
-                old_overflow.push(page_id);
+            // Write the new generation. Allocation reuses free
+            // pages first, then appends; old-generation pages are
+            // untouched until swap.
+            db.generation = new_gen;
+            db.heap_pages.clear();
+            db.index.clear();
+            for (rid, record) in records {
+                db.apply_put(*rid, record)?;
             }
-        }
-
-        // Write the new generation. Allocation reuses free pages first,
-        // then appends; old-generation pages are untouched until swap.
-        self.generation = new_gen;
-        self.index.clear();
-        let mut result: Result<()> = Ok(());
-        for (rid, record) in records {
-            if let Err(e) = self.apply_put(*rid, record) {
-                result = Err(e);
-                break;
+            // New generation durable BEFORE the meta swap. The swap
+            // itself is the dual-meta persist: alternate copy first
+            // (fsync), then primary (fsync) — a crash in between
+            // recovers the new generation from the alternate copy,
+            // and the old-generation pages are still on disk either
+            // way until freed below. If persist fails after the
+            // alternate copy landed, reopen may pick the (complete,
+            // flushed) new generation, while this handle restores
+            // the old one and a later checkpoint re-persists it
+            // with a higher sequence — old pages are still intact
+            // either way, so both resolutions are consistent.
+            db.pool.flush_all()?;
+            db.persist_meta(db.checkpoint_lsn, new_gen)?;
+            Ok(old_overflow)
+        })(self);
+        let old_overflow = match pre_swap {
+            Ok(old_overflow) => old_overflow,
+            Err(e) => {
+                self.generation = saved_generation;
+                self.index = saved_index;
+                self.heap_pages = saved_heap;
+                self.free_pages = saved_free;
+                self.free_page_set = saved_free_set;
+                self.cold.restore_entries(saved_cold);
+                return Err(e);
             }
-        }
-        // On error: surface it. The meta generation was not swapped,
-        // so a reopen recovers the old generation intact.
-        result?;
-        // New generation durable BEFORE the meta swap. The swap
-        // itself is the dual-meta persist: alternate copy first
-        // (fsync), then primary (fsync) — a crash in between
-        // recovers the new generation from the alternate copy,
-        // and the old-generation pages are still on disk either
-        // way until freed below.
-        self.pool.flush_all()?;
-        self.persist_meta(self.checkpoint_lsn, new_gen)?;
+        };
 
         // Free old-generation pages and truncate trailing free pages.
         for page_id in old_heap.into_iter().chain(old_overflow) {
@@ -2332,7 +2427,15 @@ impl Database {
                 "overflow chain length {total} exceeds limit"
             )));
         }
-        let mut out = Vec::with_capacity(total as usize);
+        // Bound by what the file could actually hold, and grow as
+        // pages are read: `total` comes from a stub and must not
+        // force a hard-cap-sized allocation up front.
+        if total > self.page_count().saturating_mul(OVERFLOW_CHUNK as u64) {
+            return Err(VaziError::corrupt(format!(
+                "overflow chain length {total} exceeds data file capacity"
+            )));
+        }
+        let mut out = Vec::with_capacity((total as usize).min(1024 * 1024));
         let mut current = first;
         let mut seen: HashSet<PageId> = HashSet::new();
         while current.0 != 0 {
@@ -2960,12 +3063,23 @@ fn parse_index_body(img: &[u8]) -> Result<(u64, u32, u64, IndexPageBodyOwned)> {
         *pos += n;
         Ok(s)
     };
+    // Count fields are untrusted page input: every entry needs
+    // bytes inside this one page, so bound counts by page capacity
+    // before allocating (a crafted count used to pre-allocate
+    // gigabytes from an 8 KiB page).
+    let body_capacity = PAGE_SIZE - INDEX_BODY_OFFSET;
+    if count > body_capacity / 8 {
+        return Err(VaziError::corrupt("index page entry count out of bounds"));
+    }
     let body = if header.level == 0 {
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
             let klen = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
             let key = take(&mut pos, klen)?.to_vec();
             let rcount = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
+            if rcount > (PAGE_SIZE - pos) / 8 {
+                return Err(VaziError::corrupt("index page row count out of bounds"));
+            }
             let mut rows = Vec::with_capacity(rcount);
             for _ in 0..rcount {
                 rows.push(u64::from_le_bytes(take(&mut pos, 8)?.try_into().unwrap()));
@@ -3838,5 +3952,97 @@ mod tests {
             assert_rows(&mut db, &ids);
             db.checkpoint().unwrap();
         }
+    }
+    #[test]
+    fn checkpoint_refuses_active_txn_and_unknown_txn_writes_no_wal() {
+        let dir = temp_dir("checkpoint-active");
+        let mut db = Database::open(&dir).unwrap();
+        let id = db.insert(rec("a", 1)).unwrap();
+        db.checkpoint().unwrap();
+
+        // Unknown txn update/delete: error BEFORE any WAL append.
+        let wal_before = db.wal_bytes();
+        assert!(db.update(TxnId(999), id, rec("b", 2)).is_err());
+        assert!(db.delete(TxnId(999), id).is_err());
+        assert_eq!(db.wal_bytes(), wal_before, "orphan WAL frames written");
+
+        // Checkpoint during an active txn would truncate its
+        // Begin/Put frames; it must refuse and leave the WAL whole,
+        // so the commit that follows survives a crash.
+        let txn = db.begin().unwrap();
+        let id2 = db.put(txn, rec("c", 3)).unwrap();
+        assert!(db.checkpoint().is_err());
+        db.commit(txn).unwrap();
+        db.simulate_crash();
+        let mut db = Database::open(&dir).unwrap();
+        assert!(db.get(id).unwrap().is_some());
+        assert!(
+            db.get(id2).unwrap().is_some(),
+            "commit after refused checkpoint lost"
+        );
+        db.checkpoint().unwrap();
+    }
+
+    #[test]
+    fn failed_vacuum_pass_restores_in_memory_state() {
+        // Disk-full during the new-generation rewrite/flush must
+        // leave generation, index, heap and cold entries exactly
+        // as before — a later checkpoint must not persist a
+        // partial generation.
+        let dir = temp_dir("vacuum-fail");
+        let mut db = Database::open(&dir).unwrap();
+        let mut ids = Vec::new();
+        for i in 0..20 {
+            ids.push(db.insert(rec(&format!("r{i}"), i)).unwrap());
+        }
+        db.demote_records(&[ids[0]]).unwrap();
+        assert!(db.is_cold(ids[0]));
+        db.checkpoint().unwrap();
+        let records = db.scan().unwrap();
+        let generation_before = db.generation;
+        let count_before = db.record_count();
+
+        db.cold_deferred = true;
+        db.pool.set_write_budget_for_tests(Some(0));
+        let result = db.vacuum_pass(&records);
+        db.pool.set_write_budget_for_tests(None);
+        db.cold_deferred = false;
+        assert!(result.is_err(), "vacuum pass should fail on ENOSPC");
+        assert_eq!(db.generation, generation_before);
+        assert_eq!(db.record_count(), count_before);
+        assert!(db.is_cold(ids[0]), "cold entry lost by failed vacuum");
+        for id in &ids {
+            assert!(db.get(*id).unwrap().is_some(), "record {} lost", id.0);
+        }
+        // Checkpoint after the failure persists the OLD complete
+        // state; reopen proves nothing was truncated away.
+        db.checkpoint().unwrap();
+        drop(db);
+        let mut db = Database::open(&dir).unwrap();
+        assert_eq!(db.record_count(), count_before);
+        assert_eq!(db.scan().unwrap().len(), count_before);
+    }
+
+    #[test]
+    fn wal_mid_corruption_surfaces_warning_and_recovers_prefix() {
+        let dir = temp_dir("wal-midcorrupt");
+        {
+            let mut db = Database::open(&dir).unwrap();
+            db.insert(rec("a", 1)).unwrap();
+            db.insert(rec("b", 2)).unwrap();
+            db.insert(rec("c", 3)).unwrap();
+            // No checkpoint: all three live only in the WAL.
+        }
+        // Corrupt a byte early in the WAL (first frames), leaving
+        // later committed frames unreachable.
+        let wal_path = dir.join("wal.log");
+        let mut data = std::fs::read(&wal_path).unwrap();
+        data[20] ^= 0xFF;
+        std::fs::write(&wal_path, &data).unwrap();
+        let db = Database::open(&dir).unwrap();
+        let warning = db
+            .wal_corruption_warning()
+            .expect("corruption must surface, not silently truncate");
+        assert!(warning.contains("corruption"), "{warning}");
     }
 }

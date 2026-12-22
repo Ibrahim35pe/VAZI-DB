@@ -130,7 +130,11 @@ pub fn compress(data: &[u8]) -> Vec<u8> {
 /// Any structural problem (truncation, bad offset, length mismatch)
 /// is an error, never a partial result.
 pub fn decompress(data: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-    let mut out: Vec<u8> = Vec::with_capacity(expected_len);
+    // Bounded initial capacity: `expected_len` comes from stored
+    // metadata (WAL frame / cold manifest) and a small crafted
+    // input must not force a huge up-front allocation. The output
+    // still grows to exactly `expected_len` as tokens decode.
+    let mut out: Vec<u8> = Vec::with_capacity(expected_len.min(64 * 1024));
     let mut pos = 0usize;
     while pos < data.len() {
         let tag = data[pos];
@@ -138,7 +142,9 @@ pub fn decompress(data: &[u8], expected_len: usize) -> Result<Vec<u8>> {
         match tag {
             TAG_LITERAL => {
                 let len = read_varint(data, &mut pos)? as usize;
-                if len > expected_len - out.len().min(expected_len) || pos + len > data.len() {
+                if len > expected_len - out.len().min(expected_len)
+                    || len > data.len() - pos.min(data.len())
+                {
                     return Err(VaziError::encoding(
                         "compressed data: literal overruns expected length",
                     ));

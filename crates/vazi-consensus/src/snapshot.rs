@@ -26,6 +26,18 @@ use std::path::{Path, PathBuf};
 
 pub const SNAPSHOT_MAGIC: &[u8; 9] = b"VAZISNAP1";
 
+/// Default cap on a streamed snapshot's announced total length
+/// (64 GiB): a disk-fill guard against a peer announcing an
+/// unbounded transfer. Operators with larger state machines raise
+/// it via `ClusterConfig::with_max_snapshot_bytes`.
+pub const DEFAULT_MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+/// Smallest accepted streamed-snapshot chunk. Tiny chunks multiply
+/// per-chunk RPCs, CRCs and sidecar entries without bound (a
+/// 1-byte chunk size turns a 1 GiB snapshot into a billion
+/// chunks), so they are refused at Begin.
+pub const MIN_STREAM_CHUNK_BYTES: usize = 4096;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotMeta {
     pub last_included_index: LogIndex,
@@ -95,7 +107,7 @@ impl Snapshot {
         if member_count > 10_000 {
             return Err("snapshot member count implausible".to_string());
         }
-        let mut members = Vec::with_capacity(member_count);
+        let mut members = Vec::with_capacity(member_count.min(1024));
         for _ in 0..member_count {
             let id = u64::from_le_bytes(take(data, &mut pos, 8)?.try_into().unwrap());
             let addr_len =
@@ -494,7 +506,7 @@ impl<'a> FrameReader<'a> {
         if count > 10_000 {
             return Err("stream frame member count implausible".to_string());
         }
-        let mut members = Vec::with_capacity(count);
+        let mut members = Vec::with_capacity(count.min(1024));
         for _ in 0..count {
             let id = self.u64()?;
             let addr_len = self.u32()? as usize;
@@ -522,9 +534,10 @@ impl<'a> FrameReader<'a> {
 }
 
 fn validate_chunk_size(chunk_size: usize) -> Result<(), String> {
-    if chunk_size == 0 || chunk_size > MAX_STREAM_CHUNK_BYTES {
+    if !(MIN_STREAM_CHUNK_BYTES..=MAX_STREAM_CHUNK_BYTES).contains(&chunk_size) {
         return Err(format!(
-            "stream chunk size {chunk_size} out of range 1..={MAX_STREAM_CHUNK_BYTES}"
+            "stream chunk size {chunk_size} out of range \
+             {MIN_STREAM_CHUNK_BYTES}..={MAX_STREAM_CHUNK_BYTES}"
         ));
     }
     Ok(())
@@ -665,7 +678,7 @@ fn parse_envelope_header(file: &mut std::fs::File) -> Result<EnvelopeHeader, Str
     if member_count > 10_000 {
         return Err("snapshot member count implausible".to_string());
     }
-    let mut members = Vec::with_capacity(member_count);
+    let mut members = Vec::with_capacity(member_count.min(1024));
     for _ in 0..member_count {
         let id = read_u64(file, &mut pos)?;
         let addr_len = read_u32(file, &mut pos)? as usize;
@@ -1013,7 +1026,7 @@ impl Default for StreamReceiverConfig {
         StreamReceiverConfig {
             sync: true,
             retention: 3,
-            max_total_len: None,
+            max_total_len: Some(DEFAULT_MAX_SNAPSHOT_BYTES),
         }
     }
 }
@@ -1465,5 +1478,52 @@ impl StreamReceiver {
         drop(self.tmp_file);
         drop(self.sidecar_file);
         discard_partial_stream(&raft_dir, index);
+    }
+}
+
+#[cfg(test)]
+mod stream_limit_tests {
+    use super::*;
+
+    fn begin(total_len: u64, chunk_size: u32) -> StreamBegin {
+        StreamBegin {
+            meta: SnapshotMeta {
+                last_included_index: 7,
+                last_included_term: 1,
+                members: vec![(1, None)],
+            },
+            total_len,
+            total_crc32: 0,
+            chunk_size,
+        }
+    }
+
+    #[test]
+    fn streamed_snapshot_size_and_chunk_limits() {
+        let dir = std::env::temp_dir().join(format!(
+            "vazi-snapshot-stream-limits-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Default receiver config is bounded.
+        assert_eq!(
+            StreamReceiverConfig::default().max_total_len,
+            Some(DEFAULT_MAX_SNAPSHOT_BYTES)
+        );
+        // Oversize announcement refused before writing anything.
+        let config = StreamReceiverConfig {
+            max_total_len: Some(1024),
+            ..StreamReceiverConfig::default()
+        };
+        assert!(StreamReceiver::begin(&dir, begin(2048, 4096), config).is_err());
+        // Tiny chunks refused (chunk-count amplification).
+        assert!(
+            StreamReceiver::begin(&dir, begin(1024, 1), StreamReceiverConfig::default()).is_err()
+        );
+        assert!(
+            StreamReceiver::begin(&dir, begin(1024, 4095), StreamReceiverConfig::default())
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

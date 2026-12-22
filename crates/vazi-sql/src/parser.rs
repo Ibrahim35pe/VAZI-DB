@@ -4547,19 +4547,42 @@ impl Parser {
     pub fn parse_expr(&mut self) -> Result<Expr> {
         // Nesting depth limit: adversarial parentheses/NOT/COALESCE
         // chains must error, not overflow the stack (fuzz-found).
-        self.depth += 1;
-        if self.depth > 64 {
-            self.depth -= 1;
-            return Err(self.err("expression nesting too deep (limit 64)"));
-        }
+        self.enter_depth()?;
         let result = self.parse_or();
         self.depth -= 1;
         result
     }
 
+    /// Shared recursion budget for every recursive descent path that
+    /// does not go through `parse_expr` (NOT / unary / power chains):
+    /// each level consumes one unit, so a chain of thousands errors
+    /// cleanly instead of overflowing the stack in the parser, the
+    /// evaluator, or `Expr` drop.
+    fn enter_depth(&mut self) -> Result<()> {
+        self.depth += 1;
+        if self.depth > 64 {
+            self.depth -= 1;
+            return Err(self.err("expression nesting too deep (limit 64)"));
+        }
+        Ok(())
+    }
+
+    /// Left-associative binary/postfix chains build a left-deep tree
+    /// whose depth equals the chain length; cap the length so eval /
+    /// drop recursion stays bounded.
+    fn check_chain(&self, len: usize) -> Result<()> {
+        if len > 64 {
+            return Err(self.err("expression chain too long (limit 64 operators)"));
+        }
+        Ok(())
+    }
+
     fn parse_or(&mut self) -> Result<Expr> {
         let mut left = self.parse_and()?;
+        let mut chain = 0usize;
         while self.eat_kw("or") {
+            chain += 1;
+            self.check_chain(chain)?;
             let right = self.parse_and()?;
             left = Expr::Binary {
                 op: BinaryOp::Or,
@@ -4572,7 +4595,10 @@ impl Parser {
 
     fn parse_and(&mut self) -> Result<Expr> {
         let mut left = self.parse_not()?;
+        let mut chain = 0usize;
         while self.eat_kw("and") {
+            chain += 1;
+            self.check_chain(chain)?;
             let right = self.parse_not()?;
             left = Expr::Binary {
                 op: BinaryOp::And,
@@ -4585,10 +4611,12 @@ impl Parser {
 
     fn parse_not(&mut self) -> Result<Expr> {
         if self.eat_kw("not") {
-            let expr = self.parse_not()?;
+            self.enter_depth()?;
+            let result = self.parse_not();
+            self.depth -= 1;
             return Ok(Expr::Unary {
                 op: UnaryOp::Not,
-                expr: Box::new(expr),
+                expr: Box::new(result?),
             });
         }
         self.parse_comparison()
@@ -4765,7 +4793,10 @@ impl Parser {
     /// Bitwise operators (& | # << >>), Postgres precedence below +/-.
     fn parse_bitwise(&mut self) -> Result<Expr> {
         let mut left = self.parse_additive()?;
+        let mut chain = 0usize;
         loop {
+            chain += 1;
+            self.check_chain(chain)?;
             let op = if self.eat_symbol("&") {
                 BinaryOp::BitAnd
             } else if self.eat_symbol("|") {
@@ -4791,7 +4822,10 @@ impl Parser {
 
     fn parse_additive(&mut self) -> Result<Expr> {
         let mut left = self.parse_multiplicative()?;
+        let mut chain = 0usize;
         loop {
+            chain += 1;
+            self.check_chain(chain)?;
             let op = if self.eat_symbol("+") {
                 BinaryOp::Add
             } else if self.eat_symbol("-") {
@@ -4813,7 +4847,10 @@ impl Parser {
 
     fn parse_multiplicative(&mut self) -> Result<Expr> {
         let mut left = self.parse_unary()?;
+        let mut chain = 0usize;
         loop {
+            chain += 1;
+            self.check_chain(chain)?;
             let op = if self.eat_symbol("*") {
                 BinaryOp::Mul
             } else if self.eat_symbol("/") {
@@ -4835,15 +4872,20 @@ impl Parser {
 
     fn parse_unary(&mut self) -> Result<Expr> {
         if self.eat_symbol("~") {
-            let expr = self.parse_unary()?;
+            self.enter_depth()?;
+            let result = self.parse_unary();
+            self.depth -= 1;
             return Ok(Expr::Unary {
                 op: UnaryOp::BitNot,
-                expr: Box::new(expr),
+                expr: Box::new(result?),
             });
         }
         if self.eat_symbol("-") {
             // -(2^2): power binds tighter than unary minus (Postgres).
-            let expr = self.parse_power()?;
+            self.enter_depth()?;
+            let result = self.parse_power();
+            self.depth -= 1;
+            let expr = result?;
             // Fold negative numeric literals.
             if let Expr::Literal(Value::Int64(x)) = expr {
                 return Ok(Expr::Literal(Value::Int64(-x)));
@@ -4860,7 +4902,10 @@ impl Parser {
             });
         }
         if self.eat_symbol("+") {
-            return self.parse_unary();
+            self.enter_depth()?;
+            let result = self.parse_unary();
+            self.depth -= 1;
+            return result;
         }
         self.parse_power()
     }
@@ -4869,7 +4914,10 @@ impl Parser {
     fn parse_power(&mut self) -> Result<Expr> {
         let left = self.parse_postfix()?;
         if self.eat_symbol("^") {
-            let right = self.parse_unary()?;
+            self.enter_depth()?;
+            let result = self.parse_unary();
+            self.depth -= 1;
+            let right = result?;
             return Ok(Expr::Binary {
                 op: BinaryOp::Power,
                 left: Box::new(left),
@@ -4882,7 +4930,10 @@ impl Parser {
     /// Postfix JSON extraction and casts: `a -> 'k' ->> 0`, `x::INT`.
     fn parse_postfix(&mut self) -> Result<Expr> {
         let mut expr = self.parse_primary()?;
+        let mut chain = 0usize;
         loop {
+            chain += 1;
+            self.check_chain(chain)?;
             if self.eat_symbol("->>") {
                 let path = self.parse_primary()?;
                 expr = Expr::JsonOp {

@@ -147,13 +147,17 @@ class RestClient:
         password: Optional[str] = None,
         timeout: float = 30.0,
         tls_ca_path: Optional[str] = None,
+        max_response_bytes: int = 512 * 1024 * 1024,
     ):
         self.host = host
         self.port = port
         self.token = token
         self.username = username
         self.password = password
+        # Total per-request deadline in seconds (checked between
+        # body chunks as well as passed to urlopen).
         self.timeout = timeout
+        self.max_response_bytes = max_response_bytes
         # Phase B: CA bundle PEM enables HTTPS with verification.
         self.tls_ca_path = tls_ca_path
 
@@ -205,6 +209,7 @@ class RestClient:
             if self.tls_ca_path
             else None
         )
+        deadline = time.monotonic() + self.timeout if self.timeout else None
         try:
             with urllib.request.urlopen(
                 req, timeout=self.timeout, context=context
@@ -212,14 +217,51 @@ class RestClient:
                 return (
                     response.status,
                     {k.lower(): v for k, v in response.headers.items()},
-                    response.read(),
+                    self._read_bounded(response, deadline),
                 )
         except urllib.error.HTTPError as error:
             return (
                 error.code,
                 {k.lower(): v for k, v in error.headers.items()},
-                error.read(),
+                self._read_bounded(error, deadline),
             )
+
+    def _read_bounded(self, stream, deadline) -> bytes:
+        """Read a response body in chunks under the total deadline
+        and the max_response_bytes cap (never an unbounded
+        whole-body read)."""
+        declared = stream.headers.get("Content-Length")
+        if declared is not None:
+            try:
+                if int(declared) > self.max_response_bytes:
+                    raise VaziError(
+                        1014,
+                        f"HTTP response body of {declared} bytes exceeds "
+                        f"client bound {self.max_response_bytes}",
+                    )
+            except ValueError:
+                pass
+        chunks = []
+        received = 0
+        while True:
+            if deadline is not None and time.monotonic() > deadline:
+                raise VaziError(9001, "REST request timed out (total deadline exceeded)")
+            # read1 returns available bytes without waiting to
+            # fill the buffer, so the deadline check above runs
+            # between trickled pieces.
+            read_chunk = getattr(stream, "read1", stream.read)
+            chunk = read_chunk(64 * 1024)
+            if not chunk:
+                break
+            received += len(chunk)
+            if received > self.max_response_bytes:
+                raise VaziError(
+                    1014,
+                    f"HTTP response body exceeds client bound "
+                    f"{self.max_response_bytes} bytes",
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
 
     def health(self) -> dict:
         return self.request("GET", "/v1/health")

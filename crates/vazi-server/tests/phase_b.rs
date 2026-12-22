@@ -163,7 +163,12 @@ fn rest_grants_hot_backup_metrics_and_auth_audit() {
         assert!(metrics.get(field).is_some(), "metrics missing {field}");
     }
     assert_eq!(metrics.get("wal_health").unwrap().as_str(), Some("ok"));
+    // Detailed health is admin-only; public health is liveness.
     let (status, health) = http(addr, "GET", "/v1/health", None, None);
+    assert_eq!(status, 200);
+    assert!(health.get("disk_available_bytes").is_none());
+    assert!(health.get("wal_health").is_none());
+    let (status, health) = http(addr, "GET", "/v1/health", Some(&admin), None);
     assert_eq!(status, 200);
     assert!(health.get("disk_available_bytes").is_some());
     assert!(health.get("wal_health").is_some());
@@ -368,5 +373,96 @@ fn hot_backup_includes_committed_blobs() {
     );
 
     handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Hot backup of a tiered database: cold/* must be listed in
+/// files=/SHA256SUMS with a cold= totals line and sealed under
+/// encryption, not merely copied beside the manifest (a
+/// restore-by-list would drop demoted records otherwise).
+#[test]
+fn hot_backup_includes_cold_tier() {
+    let dir = temp_dir("hot-cold");
+    let payload = "hot-cold-payload-".repeat(100);
+    {
+        let db = vazi_sql::VaziDb::open(&dir).unwrap();
+        let mut session = db.session();
+        session
+            .execute(
+                "CREATE TABLE archive (id BIGINT PRIMARY KEY, body TEXT)",
+                &[],
+            )
+            .unwrap();
+        session
+            .execute(
+                "INSERT INTO archive VALUES (1, $1)",
+                &[vazi_types::Value::Text(payload.clone())],
+            )
+            .unwrap();
+        assert!(db.demote_table("archive").unwrap() >= 1);
+    }
+    assert!(dir.join("cold").join("manifest").exists());
+
+    let config = ServerConfig {
+        port: 0,
+        http_port: Some(0),
+        pg_port: None,
+        data_dir: dir.clone(),
+        database: None,
+        argon2_m_kib: 256,
+        argon2_t_cost: 1,
+        argon2_p_lanes: 1,
+        admin_password: Some(ADMIN_PW.to_string()),
+        ..Default::default()
+    };
+    let handle = start(config).unwrap();
+    let addr = handle.http_addr.unwrap();
+    let admin = basic("admin", ADMIN_PW);
+
+    let backup_dir = dir.join("hot-backup-cold");
+    let body =
+        Json::obj(vec![("dest", Json::str(backup_dir.display().to_string()))]).to_string_compact();
+    let (status, resp) = http(addr, "POST", "/v1/admin/backup", Some(&admin), Some(&body));
+    assert_eq!(status, 201, "{resp:?}");
+    let manifest = std::fs::read_to_string(backup_dir.join("manifest.txt")).unwrap();
+    assert!(manifest.contains("cold="), "{manifest}");
+    assert!(manifest.contains("cold/manifest"), "{manifest}");
+    assert!(manifest.contains("cold/seg-"), "{manifest}");
+    let sums = std::fs::read_to_string(backup_dir.join("SHA256SUMS")).unwrap();
+    assert!(sums.contains("cold/manifest"), "{sums}");
+    assert!(sums.contains("cold/seg-"), "{sums}");
+    assert!(backup_dir.join("cold").join("manifest").exists());
+
+    // Encrypted hot backup seals the cold tier too.
+    std::env::set_var("VAZI_BACKUP_PASSPHRASE", "hot-cold-pass");
+    let enc_dir = dir.join("hot-backup-cold-enc");
+    let body = Json::obj(vec![
+        ("dest", Json::str(enc_dir.display().to_string())),
+        ("encrypt", Json::Bool(true)),
+    ])
+    .to_string_compact();
+    let (status, resp) = http(addr, "POST", "/v1/admin/backup", Some(&admin), Some(&body));
+    std::env::remove_var("VAZI_BACKUP_PASSPHRASE");
+    assert_eq!(status, 201, "{resp:?}");
+    assert!(enc_dir.join("cold").join("manifest.enc").exists());
+    assert!(
+        !enc_dir.join("cold").join("manifest").exists(),
+        "cold manifest left in plaintext beside sealed heap"
+    );
+    let manifest = std::fs::read_to_string(enc_dir.join("manifest.txt")).unwrap();
+    assert!(manifest.contains("cold/manifest.enc"), "{manifest}");
+
+    handle.shutdown();
+    // The plain hot backup opens standalone and the cold row reads.
+    let db = vazi_sql::VaziDb::open(&backup_dir).unwrap();
+    let mut session = db.session();
+    let result = session
+        .execute("SELECT body FROM archive WHERE id = 1", &[])
+        .unwrap();
+    assert_eq!(
+        format!("{:?}", result.rows[0][0]),
+        format!("Text({payload:?})")
+    );
+    drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

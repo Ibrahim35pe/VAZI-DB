@@ -336,6 +336,13 @@ fn multi_database_isolation_grants_and_lifecycle() {
         text.contains("\"shop\"") && text.contains("\"blog\"") && text.contains("alice"),
         "{text}"
     );
+    // Alice's list contains only databases she may access
+    // (primary + granted shop), never blog's schema summary.
+    let (status, json) = http(http_addr, "GET", "/v1/databases", &alice, None);
+    assert_eq!(status, 200);
+    let text = json.to_string_compact();
+    assert!(text.contains("\"shop\""), "{text}");
+    assert!(!text.contains("\"blog\""), "{text}");
     assert_eq!(
         http(http_addr, "GET", "/v1/databases/shop", &alice, None).0,
         200

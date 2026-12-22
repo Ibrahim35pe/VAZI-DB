@@ -281,6 +281,8 @@ fn node_failure_promotes_replica_and_recovery_resyncs() {
             .unwrap();
     }
     // Kill a node: with RF=2 every shard still has a live owner.
+    // Below-quorum ack is an explicit opt-in (default: majority).
+    cluster.set_allow_degraded_writes(true);
     cluster.fail_node("a").unwrap();
     for i in 0..200 {
         assert_eq!(
@@ -381,4 +383,136 @@ fn node_data_survives_reopen() {
             format!("v{i}").into_bytes()
         );
     }
+}
+
+// ---- 2026-12-22 full-review regressions --------------------------------
+
+#[test]
+fn write_below_quorum_not_acked_by_default() {
+    let (_base, cluster) = make_cluster("quorum", 2, &["a", "b", "c"]);
+    cluster.put("k", b"v1").unwrap();
+    let (_shard, owners) = cluster.route("k");
+    cluster.fail_node(&owners[0]).unwrap();
+    // RF=2 majority is both owners: one down = no ack by default.
+    let err = cluster.put("k", b"v2").unwrap_err();
+    assert!(err.message.contains("not acknowledged"), "{err}");
+    // Explicit degraded opt-in acks on the survivor.
+    cluster.set_allow_degraded_writes(true);
+    cluster.put("k", b"v2").unwrap();
+    assert_eq!(cluster.get("k").unwrap().unwrap(), b"v2");
+}
+
+#[test]
+fn version_counter_reseeds_above_existing_records() {
+    let base = temp_dir("reseed");
+    let nodes: Vec<Arc<Node>> = ["a", "b", "c"]
+        .iter()
+        .map(|id| Node::open(*id, &base.join(id)).unwrap())
+        .collect();
+    let cluster = Cluster::new(config(2), nodes.clone()).unwrap();
+    let v1 = cluster.put("k", b"v1").unwrap();
+    drop(cluster);
+    // Recreated coordinator over the same nodes: its counter must
+    // start above v1, not reissue it (which upserts would drop).
+    let cluster = Cluster::new(config(2), nodes).unwrap();
+    let v2 = cluster.put("k", b"v2").unwrap();
+    assert!(v2 > v1, "version went backwards: {v1} -> {v2}");
+    assert_eq!(cluster.get("k").unwrap().unwrap(), b"v2");
+}
+
+#[test]
+fn absurd_fence_version_and_epoch_rejected() {
+    let (_base, cluster) = make_cluster("absurd", 2, &["a", "b", "c"]);
+    let node = cluster.node("a").unwrap();
+    assert!(node.try_fence(u64::MAX).is_err());
+    assert!(node.try_fence(1_000_000).is_err());
+    assert_eq!(node.fenced_epoch(), 1);
+    let rec = vazi_cluster::Record {
+        key: "k".to_string(),
+        value: b"v".to_vec(),
+        version: u64::MAX,
+        epoch: 1,
+        deleted: false,
+    };
+    assert!(node.put_record(&rec).is_err());
+    let rec = vazi_cluster::Record {
+        version: 10,
+        epoch: u64::MAX,
+        ..rec.clone()
+    };
+    assert!(node.put_record(&rec).is_err());
+    let rec = vazi_cluster::Record {
+        version: 10,
+        epoch: 1_000_000,
+        ..rec
+    };
+    assert!(node.put_record(&rec).is_err());
+}
+
+#[test]
+fn concurrent_fence_persistence_never_lowers() {
+    use vazi_cluster::ShardNode;
+    let base = temp_dir("fence-race");
+    let node = Node::open("a", &base.join("a")).unwrap();
+    node.fence(1);
+    let mut handles = Vec::new();
+    for epoch in 2..=33u64 {
+        let node = node.clone();
+        handles.push(std::thread::spawn(move || {
+            ShardNode::fence(node.as_ref(), epoch).unwrap()
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(node.fenced_epoch(), 33);
+    let persisted: u64 = std::fs::read_to_string(base.join("a").join("shard-fence.txt"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(persisted, 33, "persisted fence went backwards");
+}
+
+#[test]
+fn cleanup_merges_newest_only_copy_before_deleting() {
+    // RF=1: removing the sole owner moves the shard. A newer
+    // version landing only on the removed owner after the copy
+    // phase (injected via the progress hook) must be merged onto
+    // the new owner by cleanup, never deleted as the newest copy.
+    let (_base, cluster) = make_cluster("cleanup-newest", 1, &["a", "b", "c"]);
+    // Find a key owned by "a".
+    let mut key = String::new();
+    for i in 0..1000 {
+        let candidate = format!("ck:{i}");
+        if cluster.route(&candidate).1 == vec!["a".to_string()] {
+            key = candidate;
+            break;
+        }
+    }
+    assert!(!key.is_empty());
+    let shard = cluster.shard_of(&key);
+    cluster.put(&key, b"old").unwrap();
+    let plan = cluster.plan_remove_node("a").unwrap();
+    let removed_node = cluster.node("a").unwrap();
+    let epoch = cluster.epoch() + 1;
+    let mut injected = false;
+    cluster
+        .execute_rebalance(plan, &mut |moved_shard, _done, _total| {
+            if moved_shard == shard && !injected {
+                injected = true;
+                removed_node
+                    .put_record(&vazi_cluster::Record {
+                        key: key.clone(),
+                        value: b"newest".to_vec(),
+                        version: 1_000_000,
+                        epoch,
+                        deleted: false,
+                    })
+                    .unwrap();
+            }
+        })
+        .unwrap();
+    assert!(injected, "progress hook never saw the shard move");
+    assert_eq!(cluster.get(&key).unwrap().unwrap(), b"newest");
 }

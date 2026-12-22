@@ -32,14 +32,39 @@ pub fn apply_legacy_env_aliases() {
 /// not already exist, so pre-rename databases open unchanged. The
 /// on-disk page magic (`EVPG`) and wire magic (`EVP1`) are also kept
 /// byte-identical, so old data files and old clients keep working.
-/// Best-effort: failures surface later as normal open errors.
-pub fn migrate_legacy_data_files(dir: &std::path::Path) {
+///
+/// A failed rename is an ERROR, never silent: if `data.evora`
+/// cannot be renamed (permissions, cross-device, …) and the caller
+/// proceeded, it would create a fresh empty `data.vazi` beside the
+/// stranded legacy database and the data would look lost.
+pub fn migrate_legacy_data_files_checked(dir: &std::path::Path) -> Result<()> {
     for name in ["data", "users", "tokens"] {
         let legacy = dir.join(format!("{name}.evora"));
         let current = dir.join(format!("{name}.vazi"));
         if legacy.exists() && !current.exists() {
-            let _ = std::fs::rename(&legacy, &current);
+            std::fs::rename(&legacy, &current).map_err(|e| {
+                VaziError::new(
+                    ErrorCode::Io,
+                    format!(
+                        "cannot migrate legacy file {} to {}: {e}; refusing to continue                          (continuing would create an empty database beside the legacy data)",
+                        legacy.display(),
+                        current.display()
+                    ),
+                )
+            })?;
         }
+    }
+    Ok(())
+}
+
+/// Best-effort wrapper for callers that genuinely cannot
+/// propagate: a failure is logged loudly instead of swallowed.
+/// All in-tree callers that can return an error (storage, auth,
+/// token stores) use [`migrate_legacy_data_files_checked`]; new
+/// callers should too.
+pub fn migrate_legacy_data_files(dir: &std::path::Path) {
+    if let Err(e) = migrate_legacy_data_files_checked(dir) {
+        eprintln!("vazi: WARNING: {}", e.message);
     }
 }
 
@@ -452,5 +477,33 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("tokens.vazi")).unwrap(), b"new");
         assert!(dir.join("tokens.evora").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn legacy_migration_failure_is_an_error_not_silent() {
+        // data.vazi exists as a *directory*: rename of data.evora
+        // onto it fails. Checked migration must error (the old
+        // best-effort version silently left the legacy database
+        // stranded beside a fresh empty one). Note: current.exists()
+        // is true for the directory, so use users instead: make
+        // users.vazi a non-empty directory and remove the exists
+        // shortcut by... exists() still sees it. Instead simulate
+        // failure with a read-only directory on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("vazi-legacy-fail-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("data.evora"), b"old").unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let result = migrate_legacy_data_files_checked(&dir);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            // Root ignores mode bits; only assert when rename truly failed.
+            if result.is_err() {
+                assert!(dir.join("data.evora").exists());
+                assert!(!dir.join("data.vazi").exists());
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

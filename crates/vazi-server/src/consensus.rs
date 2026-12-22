@@ -617,6 +617,18 @@ fn is_ddl(stmt: &Statement) -> bool {
             | Statement::CreatePartition { .. }
             | Statement::Grant { .. }
             | Statement::Revoke { .. }
+            // Schema/policy/function/procedure DDL mutates the
+            // catalog exactly like table DDL: it must replicate
+            // (consensus) / be refused on a standby (replication),
+            // never execute locally only.
+            | Statement::CreateSchema { .. }
+            | Statement::DropSchema { .. }
+            | Statement::CreatePolicy { .. }
+            | Statement::DropPolicy { .. }
+            | Statement::CreateFunction { .. }
+            | Statement::DropFunction { .. }
+            | Statement::CreateProcedure { .. }
+            | Statement::DropProcedure { .. }
     )
 }
 
@@ -632,7 +644,13 @@ pub(crate) fn classify(stmt: &Statement, router: &RouterState) -> Class {
         Statement::ShowTables
         | Statement::ShowTriggers
         | Statement::ShowGrants(_)
+        | Statement::ShowSchemas
+        | Statement::ShowPolicies(_)
+        | Statement::ShowFunctions
         | Statement::Describe(_) => Class::Local { barrier: true },
+        // A procedure body can write: CALL is a replicated write
+        // (refused on a replication standby), never local-only.
+        Statement::Call { .. } => Class::Write { ddl: false },
         Statement::Explain { analyze, inner, .. } => {
             if *analyze && !matches!(**inner, Statement::Select(_)) {
                 Class::Reject(
@@ -1494,5 +1512,33 @@ mod tests {
         assert!(parse_consensus_peers("1=host").is_err());
         assert!(parse_consensus_peers("1=host:notaport").is_err());
         assert!(parse_consensus_peers("1=127.0.0.1:7701,1=127.0.0.1:7702").is_err());
+    }
+
+    #[test]
+    fn classify_replicates_schema_policy_function_procedure_and_call() {
+        let router = RouterState::new("test", None, None, false, 0);
+        for sql in [
+            "CREATE SCHEMA app",
+            "DROP SCHEMA app",
+            "CREATE POLICY p ON t USING (id = 1)",
+            "DROP POLICY p ON t",
+            "CREATE FUNCTION f(x BIGINT) RETURNS BIGINT LANGUAGE sql IMMUTABLE AS 'SELECT $1'",
+            "DROP FUNCTION f",
+            "CREATE PROCEDURE p() BEGIN INSERT INTO t VALUES (1); END",
+            "DROP PROCEDURE p",
+        ] {
+            let stmts = parse_all(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(
+                classify(&stmts[0], &router),
+                Class::Write { ddl: true },
+                "{sql} must replicate as DDL, not execute locally"
+            );
+        }
+        let stmts = parse_all("CALL p()").unwrap();
+        assert_eq!(
+            classify(&stmts[0], &router),
+            Class::Write { ddl: false },
+            "CALL must replicate as a write"
+        );
     }
 }

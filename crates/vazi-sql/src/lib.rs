@@ -299,21 +299,30 @@ fn load_leases(dir: &Path) -> Result<LeaseRegistry> {
     Ok(registry)
 }
 
+#[derive(Default)]
+pub(crate) struct DdlTxnState {
+    /// Lease id of the session holding the DDL transaction.
+    owner: Option<u64>,
+    /// Committed catalog+schema snapshot from when it opened.
+    committed: Option<(Catalog, vazi_schema::SchemaStore)>,
+}
+
 pub struct VaziDb {
     pub(crate) engine: Arc<MvccEngine>,
     pub(crate) meta: Mutex<Meta>,
     pub(crate) leases: Mutex<LeaseRegistry>,
     /// Phase 9 durable change log (see `changes` module docs).
     pub(crate) change_log: changes::ChangeLog,
-    /// Phase C: lease id of the session holding a DDL transaction
-    /// (meta persistence deferred until its COMMIT/ROLLBACK).
-    ddl_txn_owner: Mutex<Option<u64>>,
-    /// Committed catalog+schema snapshot taken when a DDL
-    /// transaction opens. While present, non-owner sessions and
-    /// public catalog/schema readers see this snapshot instead of
-    /// the live (uncommitted) meta — DDL isolation. Cleared on
-    /// COMMIT (after persist) and on ROLLBACK/disconnect.
-    ddl_committed: Mutex<Option<(Catalog, vazi_schema::SchemaStore)>>,
+    /// Phase C DDL-transaction state, guarded by ONE mutex so owner
+    /// and committed snapshot change atomically: a finishing
+    /// transaction can never clear a successor's snapshot, and a
+    /// successor can never claim the slot before the snapshot is
+    /// cleared. While `committed` is present, non-owner sessions
+    /// and public catalog/schema readers see that snapshot instead
+    /// of the live (uncommitted) meta — DDL isolation.
+    /// Lock order everywhere: `meta` first, then `ddl_txn`
+    /// (persist_meta already runs under the meta lock).
+    ddl_txn: Mutex<DdlTxnState>,
     /// Phase D sidecar state (contracts/TTL/materialized views/capture).
     pub(crate) phase_d: Mutex<phase_d::PhaseDState>,
     pub(crate) phase_f: Mutex<phase_f::PhaseFState>,
@@ -495,10 +504,9 @@ impl VaziDb {
                 grants: grant_store,
             }),
             leases: Mutex::new(load_leases(dir)?),
-            ddl_txn_owner: Mutex::new(None),
-            ddl_committed: Mutex::new(None),
-            phase_d: Mutex::new(phase_d::PhaseDState::load(dir)),
-            phase_f: Mutex::new(phase_f::PhaseFState::load(dir)),
+            ddl_txn: Mutex::new(DdlTxnState::default()),
+            phase_d: Mutex::new(phase_d::PhaseDState::load(dir)?),
+            phase_f: Mutex::new(phase_f::PhaseFState::load(dir)?),
             max_sessions: std::sync::atomic::AtomicUsize::new(0),
             advisory_locks: Mutex::new(HashMap::new()),
             row_locks: Mutex::new(HashMap::new()),
@@ -530,19 +538,42 @@ impl VaziDb {
         &self.engine
     }
 
-    /// Committed pre-DDL-transaction snapshot, while one is open.
-    pub(crate) fn ddl_committed_snapshot(&self) -> Option<(Catalog, vazi_schema::SchemaStore)> {
-        self.ddl_committed.lock().unwrap().clone()
+    /// Lease id holding the open DDL transaction, if any.
+    pub(crate) fn ddl_txn_owner(&self) -> Option<u64> {
+        self.ddl_txn.lock().unwrap().owner
+    }
+
+    /// Catalog+schema as committed readers see them, read
+    /// atomically (meta lock, then ddl_txn lock — the global lock
+    /// order): during an open DDL transaction this is the
+    /// pre-transaction snapshot, never the owner's uncommitted
+    /// meta, and the snapshot/meta pair can never straddle the
+    /// transaction opening or closing.
+    pub(crate) fn committed_catalog_and_schema(&self) -> (Catalog, vazi_schema::SchemaStore) {
+        let meta = self.meta.lock().unwrap();
+        let state = self.ddl_txn.lock().unwrap();
+        match &state.committed {
+            Some((catalog, schema)) => (catalog.clone(), schema.clone()),
+            None => (meta.catalog.clone(), meta.schema.clone()),
+        }
+    }
+
+    /// Active revision as committed readers see it (atomic, see
+    /// [`Self::committed_catalog_and_schema`]).
+    pub(crate) fn committed_active_revision_id(&self) -> Option<vazi_core::RevisionId> {
+        let meta = self.meta.lock().unwrap();
+        let state = self.ddl_txn.lock().unwrap();
+        match &state.committed {
+            Some((_, schema)) => schema.active_id(),
+            None => meta.schema.active_id(),
+        }
     }
 
     /// Catalog as committed readers see it: during an open DDL
     /// transaction this is the pre-transaction snapshot, never the
     /// owner's uncommitted catalog.
     pub fn catalog_snapshot(&self) -> Catalog {
-        if let Some((catalog, _)) = self.ddl_committed_snapshot() {
-            return catalog;
-        }
-        self.meta.lock().unwrap().catalog.clone()
+        self.committed_catalog_and_schema().0
     }
 
     /// Current catalog version (see the field docs). Observable via
@@ -573,10 +604,7 @@ impl VaziDb {
     // -- Phase 4 schema API -------------------------------------------------
 
     pub fn schema_store(&self) -> vazi_schema::SchemaStore {
-        if let Some((_, schema)) = self.ddl_committed_snapshot() {
-            return schema;
-        }
-        self.meta.lock().unwrap().schema.clone()
+        self.committed_catalog_and_schema().1
     }
 
     pub fn schema_revisions(&self) -> Vec<vazi_schema::SchemaRevision> {
@@ -691,7 +719,7 @@ impl VaziDb {
         // owning session COMMITs (persist current meta) or ROLLBACKs
         // (restore snapshot, then persist). A crash before COMMIT
         // therefore reopens with the pre-transaction catalog.
-        if self.ddl_txn_owner.lock().unwrap().is_some() {
+        if self.ddl_txn.lock().unwrap().owner.is_some() {
             return Ok(());
         }
         self.persist_meta_now(meta)
@@ -764,20 +792,31 @@ impl VaziDb {
     }
 
     pub fn sweep_expired_leases_at(&self, now_micros: i64) -> usize {
-        let mut registry = self.leases.lock().unwrap();
-        let before = registry.leases.len();
-        registry
-            .leases
-            .retain(|_, lease| lease.expires_at_micros > now_micros);
-        let live: std::collections::HashSet<u64> = registry.leases.keys().copied().collect();
-        registry.persisted_expiry.retain(|id, _| live.contains(id));
-        let swept = before - registry.leases.len();
-        if swept > 0 {
-            // Best-effort: on failure the stale leases stay on disk
-            // until expiry (fail-closed for retirement).
-            let _ = persist_leases_to(&self.data_dir, &registry);
+        let swept_ids: Vec<u64> = {
+            let mut registry = self.leases.lock().unwrap();
+            let swept: Vec<u64> = registry
+                .leases
+                .values()
+                .filter(|lease| lease.expires_at_micros <= now_micros)
+                .map(|lease| lease.id)
+                .collect();
+            registry
+                .leases
+                .retain(|_, lease| lease.expires_at_micros > now_micros);
+            let live: std::collections::HashSet<u64> = registry.leases.keys().copied().collect();
+            registry.persisted_expiry.retain(|id, _| live.contains(id));
+            if !swept.is_empty() {
+                // Best-effort: on failure the stale leases stay on disk
+                // until expiry (fail-closed for retirement).
+                let _ = persist_leases_to(&self.data_dir, &registry);
+            }
+            swept
+        };
+        // Expired sessions lose their advisory locks with the lease.
+        for id in &swept_ids {
+            self.release_advisory_locks(*id);
         }
-        swept
+        swept_ids.len()
     }
 
     /// Active client leases (expired ones are swept first).
@@ -924,6 +963,19 @@ impl VaziDb {
         self.change_log.wait_since(since, table, limit, timeout)
     }
 
+    /// Fallible [`Self::wait_changes_since`]: a corrupt change-log
+    /// segment is an error, never an empty page that looks like
+    /// "no events". Client-facing feeds must use this.
+    pub fn try_wait_changes_since(
+        &self,
+        since: u64,
+        table: Option<&str>,
+        limit: usize,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<ChangeEvent>> {
+        self.change_log.try_wait_since(since, table, limit, timeout)
+    }
+
     /// Append committed pending changes to the durable log. Called by
     /// sessions right after the data transaction commits.
     pub(crate) fn append_changes(
@@ -1006,12 +1058,20 @@ impl VaziDb {
                 ));
             }
         }
-        let committed_schema = self.ddl_committed_snapshot().map(|(_, schema)| schema);
         let (pinned, ttl_millis) = {
-            let meta = self.meta.lock().unwrap();
-            // During an open DDL transaction a new connection pins
+            // Atomic committed view (meta -> ddl_txn lock order):
+            // during an open DDL transaction a new connection pins
             // and validates against the committed schema, never the
-            // owner's uncommitted revision.
+            // owner's uncommitted revision, even if the transaction
+            // opens or closes concurrently with this connect.
+            let meta = self.meta.lock().unwrap();
+            let committed_schema = self
+                .ddl_txn
+                .lock()
+                .unwrap()
+                .committed
+                .as_ref()
+                .map(|(_, schema)| schema.clone());
             let schema = committed_schema.as_ref().unwrap_or(&meta.schema);
             let ttl = options
                 .lease_ttl_millis
@@ -1136,22 +1196,43 @@ impl VaziDb {
     /// Register every catalog index with the engine. Registration loads
     /// validated on-disk B+Tree pages when current (see
     /// `engine.index_stats` for the observable source per index).
+    ///
+    /// Infallible by design: callers include database open, DDL that
+    /// has already persisted its catalog, and DDL-rollback paths that
+    /// cannot return errors, so a registration failure (e.g. a
+    /// corrupt version payload) must not wedge or half-apply them.
+    /// It is never silent, though: every failure is logged to
+    /// stderr and the audit log with the index identity, because an
+    /// unregistered index means its uniqueness/lookup guarantees
+    /// are not being enforced until a later sync succeeds.
     pub(crate) fn sync_indexes(&self) {
-        let meta = self.meta.lock().unwrap();
-        for idx in &meta.catalog.indexes {
-            // Partial/expression indexes are enforced in the SQL layer;
-            // registering them as plain indexes would wrongly reject
-            // rows outside the predicate / with distinct expressions.
-            if idx.predicate_sql.is_some() || idx.expression_sql.is_some() {
-                continue;
+        let mut failures: Vec<String> = Vec::new();
+        {
+            let meta = self.meta.lock().unwrap();
+            for idx in &meta.catalog.indexes {
+                // Partial/expression indexes are enforced in the SQL layer;
+                // registering them as plain indexes would wrongly reject
+                // rows outside the predicate / with distinct expressions.
+                if idx.predicate_sql.is_some() || idx.expression_sql.is_some() {
+                    continue;
+                }
+                if let Err(e) = self.engine.try_register_index(EngineIndex {
+                    id: idx.id,
+                    name: idx.name.clone(),
+                    table_id: idx.table_id,
+                    fields: idx.field_ids.clone(),
+                    unique: idx.unique,
+                }) {
+                    failures.push(format!(
+                        "index {} (id {}, table_id {}, unique={}) failed to register: {}",
+                        idx.name, idx.id, idx.table_id, idx.unique, e.message
+                    ));
+                }
             }
-            self.engine.register_index(EngineIndex {
-                id: idx.id,
-                name: idx.name.clone(),
-                table_id: idx.table_id,
-                fields: idx.field_ids.clone(),
-                unique: idx.unique,
-            });
+        }
+        for failure in &failures {
+            eprintln!("vazi: WARNING: sync_indexes: {failure}");
+            self.audit("schema", "vazi-sql", "sync_indexes", "failure", failure);
         }
     }
 
@@ -1433,6 +1514,9 @@ impl Drop for Session {
         }
         self.drop_all_temp_tables();
         if let Some(lease_id) = self.lease_id.take() {
+            // Advisory locks are session-scoped: dropping the
+            // session without disconnect() must not leak them.
+            self.db.release_advisory_locks(lease_id);
             self.db.release_lease(lease_id);
         }
     }
@@ -1549,6 +1633,9 @@ impl Session {
                 registry.persisted_expiry.remove(&lease_id);
                 let _ = persist_leases_to(&self.db.data_dir, &registry);
                 drop(registry);
+                // An expired lease ends the session: its advisory
+                // locks must not leak under the dead lease id.
+                self.db.release_advisory_locks(lease_id);
                 self.lease_id = None;
                 Err(VaziError::new(
                     ErrorCode::SessionLease,
@@ -1568,24 +1655,22 @@ impl Session {
         // pre-transaction catalog while a DDL transaction is open;
         // the owner (ddl_snapshot held) reads the live catalog.
         let mut catalog = if self.ddl_snapshot.is_none() {
-            match self.db.ddl_committed_snapshot() {
-                Some((committed_catalog, committed_schema)) => match self.pinned_revision {
-                    Some(rev) if Some(rev) != committed_schema.active_id() => {
-                        match committed_schema.revision(rev) {
-                            Ok(snapshot) => {
-                                let mut catalog = vazi_schema::catalog_from_revision(
-                                    snapshot,
-                                    &committed_catalog,
-                                );
-                                preserve_advanced(&committed_catalog, &mut catalog);
-                                catalog
-                            }
-                            Err(_) => committed_catalog,
+            // Atomic committed pair: the catalog/schema a non-owner
+            // sees can never straddle a DDL transaction opening.
+            let (committed_catalog, committed_schema) = self.db.committed_catalog_and_schema();
+            match self.pinned_revision {
+                Some(rev) if Some(rev) != committed_schema.active_id() => {
+                    match committed_schema.revision(rev) {
+                        Ok(snapshot) => {
+                            let mut catalog =
+                                vazi_schema::catalog_from_revision(snapshot, &committed_catalog);
+                            preserve_advanced(&committed_catalog, &mut catalog);
+                            catalog
                         }
+                        Err(_) => committed_catalog,
                     }
-                    _ => committed_catalog,
-                },
-                None => self.db.effective_catalog(self.pinned_revision),
+                }
+                _ => committed_catalog,
             }
         } else {
             self.db.effective_catalog(self.pinned_revision)
@@ -1693,28 +1778,26 @@ impl Session {
             return Ok(());
         }
         let me = self.lease_id.unwrap_or(0);
-        {
-            let mut owner = self.db.ddl_txn_owner.lock().unwrap();
-            match *owner {
-                Some(other) if other != me => {
-                    return Err(VaziError::new(
-                        ErrorCode::SchemaConflict,
-                        "another session holds an open DDL transaction; retry after it commits or rolls back",
-                    ));
-                }
-                _ => *owner = Some(me),
-            }
-        }
+        // Claim + snapshot + publish atomically under meta -> ddl_txn
+        // (global lock order): no reader can observe the slot taken
+        // without the committed snapshot, or vice versa. Any
+        // existing owner is another session (this session holds no
+        // snapshot yet), even if lease ids collide at 0.
         let meta = self.db.meta.lock().unwrap();
+        let mut state = self.db.ddl_txn.lock().unwrap();
+        if state.owner.is_some() {
+            return Err(VaziError::new(
+                ErrorCode::SchemaConflict,
+                "another session holds an open DDL transaction; retry after it commits or rolls back",
+            ));
+        }
+        state.owner = Some(me);
+        state.committed = Some((meta.catalog.clone(), meta.schema.clone()));
         self.ddl_snapshot = Some((
             meta.catalog.clone(),
             meta.schema.clone(),
             self.pinned_revision,
         ));
-        // Publish the committed snapshot before any DDL mutation:
-        // from here until COMMIT/ROLLBACK, other sessions read
-        // this, not the live meta the owner is about to change.
-        *self.db.ddl_committed.lock().unwrap() = Some((meta.catalog.clone(), meta.schema.clone()));
         Ok(())
     }
 
@@ -1725,15 +1808,22 @@ impl Session {
         if self.ddl_snapshot.is_none() {
             return Ok(());
         }
+        let me = self.lease_id.unwrap_or(0);
         {
+            // Persist, then release owner+snapshot atomically under
+            // meta -> ddl_txn: a successor can only claim the slot
+            // after both are cleared, so this clear can never wipe
+            // a successor's snapshot. On persist failure the state
+            // stays intact so the caller can roll back.
             let meta = self.db.meta.lock().unwrap();
-            // persist_meta_now bypasses the deferral; on failure the
-            // snapshot stays intact so the caller can roll back.
             self.db.persist_meta_now(&meta)?;
+            let mut state = self.db.ddl_txn.lock().unwrap();
+            if state.owner == Some(me) {
+                state.owner = None;
+                state.committed = None;
+            }
         }
         self.ddl_snapshot = None;
-        *self.db.ddl_txn_owner.lock().unwrap() = None;
-        *self.db.ddl_committed.lock().unwrap() = None;
         // Other sessions may have cached plans against the
         // committed snapshot; force re-binding against the newly
         // committed catalog.
@@ -1747,25 +1837,31 @@ impl Session {
         let Some((catalog, schema, pinned)) = self.ddl_snapshot.take() else {
             return;
         };
-        let old_index_ids: Vec<u64> = {
+        let me = self.lease_id.unwrap_or(0);
+        let (old_index_ids, persist_error) = {
+            // Restore + persist + release owner/snapshot atomically
+            // under meta -> ddl_txn, so no successor snapshot can be
+            // wiped and no reader sees a half-restored catalog.
             let mut meta = self.db.meta.lock().unwrap();
             let old: Vec<u64> = meta.catalog.indexes.iter().map(|i| i.id).collect();
             meta.catalog = catalog;
             meta.schema = schema;
-            *self.db.ddl_txn_owner.lock().unwrap() = None;
-            if let Err(e) = self.db.persist_meta_now(&meta) {
-                // In-memory state is already restored; surface via audit
-                // (rollback paths here cannot return errors).
-                drop(meta);
-                *self.db.ddl_committed.lock().unwrap() = None;
-                self.db
-                    .audit("schema", "ddl-rollback", "persist", "failure", &e.message);
-                self.pinned_revision = pinned;
-                return;
+            let persist_error = self.db.persist_meta_now(&meta).err();
+            let mut state = self.db.ddl_txn.lock().unwrap();
+            if state.owner == Some(me) {
+                state.owner = None;
+                state.committed = None;
             }
-            old
+            (old, persist_error)
         };
-        *self.db.ddl_committed.lock().unwrap() = None;
+        if let Some(e) = persist_error {
+            // In-memory state is already restored; surface via audit
+            // (rollback paths here cannot return errors).
+            self.db
+                .audit("schema", "ddl-rollback", "persist", "failure", &e.message);
+            self.pinned_revision = pinned;
+            return;
+        }
         let current: Vec<u64> = self
             .db
             .meta
@@ -1792,10 +1888,7 @@ impl Session {
     fn ensure_pin(&mut self) {
         if self.pinned_revision.is_none() {
             self.pinned_revision = if self.ddl_snapshot.is_none() {
-                match self.db.ddl_committed_snapshot() {
-                    Some((_, schema)) => schema.active_id(),
-                    None => self.db.active_revision_id(),
-                }
+                self.db.committed_active_revision_id()
             } else {
                 self.db.active_revision_id()
             };
@@ -2083,7 +2176,7 @@ impl Session {
             // mutate the catalog under deferred persistence).
             if self.txn.is_some() {
                 self.begin_ddl_txn()?;
-            } else if let Some(owner) = *self.db.ddl_txn_owner.lock().unwrap() {
+            } else if let Some(owner) = self.db.ddl_txn_owner() {
                 if Some(owner) != self.lease_id {
                     return Err(VaziError::new(
                         ErrorCode::SchemaConflict,
@@ -2118,64 +2211,207 @@ impl Session {
             }
         }
         // Phase B grant enforcement (identity sessions only). A
-        // statement whose target is one of this session's TEMP tables
-        // needs no grant (the session owns it); mixed temp+permanent
-        // statements still go through the checker with the overlay.
-        let temp_owned_stmt = match &stmt {
-            Statement::Insert { table, select, .. } => {
-                self.temp_table(table).is_some() && select.is_none()
+        // statement touching only this session's TEMP tables (and
+        // non-table SRFs) needs no grant — but only when nothing
+        // inside it can reach permanent data: no subqueries, no
+        // table-reading SRFs (graph_traverse/vector_search(_ann),
+        // whatever their arguments), no sensitive functions
+        // (nextval/setval/advisory locks), in any clause (projections,
+        // WHERE, SET, VALUES, RETURNING, ON CONFLICT, SRF arguments,
+        // CTAS joins/unions/CTEs, ...). Anything else goes through
+        // the grant checker with the session overlay.
+        let plain = grants::expr_is_plain;
+        let plain_opt = |e: &Option<Expr>| e.as_ref().map(plain).unwrap_or(true);
+        let plain_returning = |r: &Option<Vec<parser::Projection>>| {
+            r.as_ref()
+                .map(|ps| {
+                    ps.iter().all(|p| match p {
+                        parser::Projection::Star(_) => true,
+                        parser::Projection::Expr(e, _) => plain(e),
+                    })
+                })
+                .unwrap_or(true)
+        };
+        // A table reference is temp-safe when it is one of this
+        // session's TEMP tables or a non-table SRF with plain args.
+        let ref_temp_safe =
+            |r: &parser::TableRef, ctes: &std::collections::HashSet<String>| match &r.func_args {
+                Some(args) => {
+                    !matches!(
+                        r.name.as_str(),
+                        "graph_traverse" | "vector_search" | "vector_search_ann"
+                    ) && args.iter().all(plain)
+                }
+                None => {
+                    ctes.contains(&r.name.to_ascii_lowercase())
+                        || self.temp_table(&r.name).is_some()
+                }
+            };
+        fn select_temp_safe(
+            select: &SelectStmt,
+            ctes_in: &std::collections::HashSet<String>,
+            ref_safe: &dyn Fn(&parser::TableRef, &std::collections::HashSet<String>) -> bool,
+            plain: &dyn Fn(&Expr) -> bool,
+        ) -> bool {
+            let mut ctes = ctes_in.clone();
+            for cte in &select.ctes {
+                let mut inner = ctes.clone();
+                if cte.recursive {
+                    inner.insert(cte.name.to_ascii_lowercase());
+                }
+                if !select_temp_safe(&cte.select, &inner, ref_safe, plain) {
+                    return false;
+                }
+                ctes.insert(cte.name.to_ascii_lowercase());
             }
-            Statement::Update { table, from, .. } => {
+            if !select
+                .unions
+                .iter()
+                .all(|(_, _, part)| select_temp_safe(part, &ctes, ref_safe, plain))
+            {
+                return false;
+            }
+            // FROM-less SELECT (SELECT 1) touches no table.
+            let from_safe = select.from.name.is_empty() || ref_safe(&select.from, &ctes);
+            from_safe
+                && select
+                    .joins
+                    .iter()
+                    .all(|j| ref_safe(&j.table, &ctes) && plain(&j.on))
+                && select.projections.iter().all(|p| match p {
+                    parser::Projection::Star(_) => true,
+                    parser::Projection::Expr(e, _) => plain(e),
+                })
+                && select.where_.as_ref().map(plain).unwrap_or(true)
+                && select.group_by.iter().all(plain)
+                && select.having.as_ref().map(plain).unwrap_or(true)
+                && select.order_by.iter().all(|(e, _, _)| plain(e))
+                && select.limit.as_ref().map(plain).unwrap_or(true)
+                && select.offset.as_ref().map(plain).unwrap_or(true)
+        }
+        let select_safe = |select: &SelectStmt| {
+            select_temp_safe(
+                select,
+                &std::collections::HashSet::new(),
+                &ref_temp_safe,
+                &plain,
+            )
+        };
+        let column_spec_plain = |c: &ColumnSpec| {
+            plain_opt(&c.default)
+                && c.check.as_ref().map(|(_, e)| plain(e)).unwrap_or(true)
+                && plain_opt(&c.generated)
+                && c.references.is_none()
+        };
+        let temp_owned_stmt = match &stmt {
+            Statement::Insert {
+                table,
+                rows,
+                select,
+                returning,
+                on_conflict,
+                ..
+            } => {
+                self.temp_table(table).is_some()
+                    && select.is_none()
+                    && rows.iter().flatten().all(plain)
+                    && plain_returning(returning)
+                    && match on_conflict {
+                        None => true,
+                        Some(parser::OnConflict::DoNothing { .. }) => true,
+                        Some(parser::OnConflict::DoUpdate { sets, where_, .. }) => {
+                            sets.iter().all(|(_, e)| plain(e)) && plain_opt(where_)
+                        }
+                    }
+            }
+            Statement::Update {
+                table,
+                sets,
+                from,
+                where_,
+                returning,
+                ..
+            } => {
                 self.temp_table(table).is_some()
                     && from
                         .iter()
-                        .all(|t| t.func_args.is_some() || self.temp_table(&t.name).is_some())
+                        .all(|t| ref_temp_safe(t, &std::collections::HashSet::new()))
+                    && sets.iter().all(|(_, e)| plain(e))
+                    && plain_opt(where_)
+                    && plain_returning(returning)
             }
-            Statement::Delete { table, using, .. } => {
+            Statement::Delete {
+                table,
+                using,
+                where_,
+                returning,
+                ..
+            } => {
                 self.temp_table(table).is_some()
                     && using
                         .iter()
-                        .all(|t| t.func_args.is_some() || self.temp_table(&t.name).is_some())
+                        .all(|t| ref_temp_safe(t, &std::collections::HashSet::new()))
+                    && plain_opt(where_)
+                    && plain_returning(returning)
             }
             Statement::Select(select) => {
-                // graph_traverse/vector_search read real tables named
-                // by literal arguments: never temp-owned, grants apply.
-                let srf_reads_table = |r: &parser::TableRef| {
-                    r.func_args.is_some()
-                        && matches!(r.name.as_str(), "graph_traverse" | "vector_search")
-                };
-                !select.from.name.is_empty()
-                    && !srf_reads_table(&select.from)
-                    && (select.from.func_args.is_some()
-                        || self.temp_table(&select.from.name).is_some())
-                    && select.joins.iter().all(|j| {
-                        !srf_reads_table(&j.table)
-                            && (j.table.func_args.is_some()
-                                || self.temp_table(&j.table.name).is_some())
-                    })
-                    && select.unions.is_empty()
-                    && select.ctes.is_empty()
+                // A bare SELECT with no FROM is not temp-owned (the
+                // checker still gates sensitive functions in it).
+                !select.from.name.is_empty() && select_safe(select)
             }
             Statement::Truncate { tables, .. } => {
                 tables.iter().all(|t| self.temp_table(t).is_some())
             }
-            Statement::CreateTable { temp, .. } => *temp,
-            Statement::CreateTableAs { temp, select, .. } => {
+            Statement::CreateTable {
+                temp,
+                columns,
+                constraints,
+                partition_by,
+                ..
+            } => {
                 *temp
-                    && (select.from.name.is_empty()
-                        || select.from.func_args.is_some()
-                        || self.temp_table(&select.from.name).is_some())
+                    && partition_by.is_none()
+                    && columns.iter().all(column_spec_plain)
+                    && constraints.iter().all(|c| match c {
+                        parser::TableConstraint::Check { expr, .. } => plain(expr),
+                        parser::TableConstraint::ForeignKey { .. } => false,
+                        _ => true,
+                    })
             }
+            Statement::CreateTableAs { temp, select, .. } => *temp && select_safe(select),
             Statement::DropTable { name, .. } => self.temp_table(name).is_some(),
-            Statement::AlterTable { name, .. } => self.temp_table(name).is_some(),
-            Statement::CreateIndex { table, .. } => self.temp_table(table).is_some(),
+            Statement::AlterTable { name, action } => {
+                self.temp_table(name).is_some()
+                    && match action {
+                        AlterAction::AddColumn(c) => column_spec_plain(c),
+                        AlterAction::SetDefault { default, .. } => plain(default),
+                        AlterAction::AddConstraint(_) => false,
+                        _ => true,
+                    }
+            }
+            Statement::CreateIndex {
+                table,
+                predicate,
+                expression,
+                ..
+            } => self.temp_table(table).is_some() && plain_opt(predicate) && plain_opt(expression),
             _ => false,
         };
         if !temp_owned_stmt {
             let catalog = self.session_catalog();
             let meta = self.db.meta.lock().unwrap();
-            if let Err(e) = grants::check_statement(&meta.grants, self.identity(), &catalog, &stmt)
-            {
+            let exempt: std::collections::HashSet<String> = self
+                .temp_tables
+                .iter()
+                .map(|t| t.table.name.to_ascii_lowercase())
+                .collect();
+            if let Err(e) = grants::check_statement_exempt(
+                &meta.grants,
+                self.identity(),
+                &catalog,
+                &stmt,
+                &exempt,
+            ) {
                 drop(meta);
                 self.db.audit(
                     "permission",
@@ -2665,6 +2901,11 @@ impl Session {
                         .view(table)
                         .map(|v| v.columns.iter().map(|c| c.to_ascii_lowercase()).collect())
                 })
+                // Sequences are grantable objects too: SELECT on a
+                // sequence enables nextval/currval for restricted
+                // users, UPDATE enables setval (see grants.rs).
+                // They have no columns, so column grants error below.
+                .or_else(|| catalog.sequence(table).map(|_| Vec::new()))
                 .ok_or_else(|| {
                     VaziError::new(
                         ErrorCode::UndefinedTable,
@@ -2694,6 +2935,7 @@ impl Session {
                 .table(table)
                 .map(|t| t.name.clone())
                 .or_else(|| catalog.view(table).map(|v| v.name.clone()))
+                .or_else(|| catalog.sequence(table).map(|seq| seq.name.clone()))
                 .unwrap_or_else(|| table.to_string())
         };
         let mut meta = self.db.meta.lock().unwrap();
@@ -4546,15 +4788,34 @@ impl Session {
             self.db.persist_meta(&meta)?;
         }
         self.db.temp_table_ids.lock().unwrap().insert(created.id);
+        let mut registered: Vec<u64> = Vec::new();
         for idx in &indexes {
             if idx.predicate_sql.is_none() && idx.expression_sql.is_none() {
-                self.db.engine.register_index(EngineIndex {
+                if let Err(e) = self.db.engine.try_register_index(EngineIndex {
                     id: idx.id,
                     name: idx.name.clone(),
                     table_id: idx.table_id,
                     fields: idx.field_ids.clone(),
                     unique: idx.unique,
-                });
+                }) {
+                    // The temp table is not installed in the session
+                    // yet: unregister whatever this loop registered
+                    // and release the temp-table id, then surface
+                    // the failure instead of creating a table whose
+                    // indexes silently do not exist.
+                    for id in registered {
+                        self.db.engine.unregister_index(id);
+                    }
+                    self.db.release_temp_table_id(created.id);
+                    return Err(VaziError::new(
+                        e.code,
+                        format!(
+                            "CREATE TEMP TABLE {name}: index {} (id {}) failed to register: {}",
+                            idx.name, idx.id, e.message
+                        ),
+                    ));
+                }
+                registered.push(idx.id);
             }
         }
         self.temp_tables.push(TempTable {
@@ -4690,13 +4951,24 @@ impl Session {
             include_field_ids: include_ids,
         };
         if def.predicate_sql.is_none() && def.expression_sql.is_none() {
-            self.db.engine.register_index(EngineIndex {
-                id: def.id,
-                name: def.name.clone(),
-                table_id: def.table_id,
-                fields: def.field_ids.clone(),
-                unique: def.unique,
-            });
+            self.db
+                .engine
+                .try_register_index(EngineIndex {
+                    id: def.id,
+                    name: def.name.clone(),
+                    table_id: def.table_id,
+                    fields: def.field_ids.clone(),
+                    unique: def.unique,
+                })
+                .map_err(|e| {
+                    VaziError::new(
+                        e.code,
+                        format!(
+                            "CREATE INDEX {name} on temp table {table_name}: index failed to register: {}",
+                            e.message
+                        ),
+                    )
+                })?;
         }
         self.temp_tables[pos].indexes.push(def);
         Ok(QueryResult::message("CREATE INDEX"))
@@ -5517,19 +5789,39 @@ impl Session {
                 self.db.engine.unregister_index(*id);
             }
         }
+        let mut register_error: Option<VaziError> = None;
         for idx in &new_indexes {
             if idx.predicate_sql.is_none() && idx.expression_sql.is_none() {
-                self.db.engine.register_index(EngineIndex {
+                if let Err(e) = self.db.engine.try_register_index(EngineIndex {
                     id: idx.id,
                     name: idx.name.clone(),
                     table_id: idx.table_id,
                     fields: idx.field_ids.clone(),
                     unique: idx.unique,
-                });
+                }) {
+                    // Keep registering the rest and install the new
+                    // session state below (the catalog-side ids are
+                    // already persisted), then surface the first
+                    // failure: returning early here would leave the
+                    // session describing the pre-ALTER table while
+                    // the engine holds a mix of old/new indexes.
+                    if register_error.is_none() {
+                        register_error = Some(VaziError::new(
+                            e.code,
+                            format!(
+                                "ALTER TABLE {name}: index {} (id {}) failed to register: {}",
+                                idx.name, idx.id, e.message
+                            ),
+                        ));
+                    }
+                }
             }
         }
         self.temp_tables[pos].table = new_table.clone();
         self.temp_tables[pos].indexes = new_indexes;
+        if let Some(e) = register_error {
+            return Err(e);
+        }
         if let Some(def) = backfill {
             if def.default.is_some()
                 || def.default_expr.is_some()

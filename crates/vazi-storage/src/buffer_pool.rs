@@ -63,6 +63,20 @@ impl EncHeader {
     }
 
     fn encode(&self, key: &AeadKey) -> Result<Vec<u8>> {
+        // Never write a header the reader would reject or misread:
+        // salt must fit its 32-byte field (a longer salt used to
+        // overwrite the params region / panic), meet the KDF
+        // minimum, and params must be in the accepted range. This
+        // matters on the raw-key path, where nothing derives a key
+        // and invalid config params previously went straight to
+        // disk, creating a database that could not be reopened.
+        if !(8..=32).contains(&self.salt.len()) {
+            return Err(VaziError::invalid(format!(
+                "encryption header salt must be 8..=32 bytes, got {}",
+                self.salt.len()
+            )));
+        }
+        self.params.validate()?;
         let mut out = vec![0u8; ENC_HEADER_SIZE as usize];
         out[0..13].copy_from_slice(ENC_MAGIC);
         out[13] = self.salt.len() as u8;
@@ -96,16 +110,14 @@ impl EncHeader {
             t_cost: u32_at(base + 4),
             p_lanes: u32_at(base + 8),
         };
-        // Stored KDF parameters are untrusted input (corrupt or
-        // crafted file): cap them before any key derivation so
-        // opening a database cannot be turned into a huge
-        // allocation / multi-minute Argon2 run.
-        params.validate().map_err(|e| {
-            VaziError::corrupt(format!(
-                "encrypted data file: KDF parameters out of accepted range ({})",
-                e.message
-            ))
-        })?;
+        // Stored KDF parameters are untrusted input, but they are
+        // only *used* on the passphrase path, where derive_key
+        // validates them (caps) before any allocation/derivation.
+        // Rejecting them here would also brick raw-key opens —
+        // where salt/params are meaningless — over tampered or
+        // legacy header bytes the key-check does not cover. The
+        // key-check blob remains the authority for both paths:
+        // wrong params derive a wrong key and fail it.
         let check_at = base + 12;
         let sealed_len =
             u16::from_le_bytes(raw[check_at..check_at + 2].try_into().unwrap()) as usize;
@@ -930,6 +942,12 @@ impl BufferPool {
     pub fn truncate_to(&mut self, pages: u64) -> Result<()> {
         self.frames.retain(|id, _| id.0 < pages);
         self.pm.truncate_pages(pages)
+    }
+
+    /// Test-only: arm the page manager's ENOSPC fault injection.
+    #[cfg(test)]
+    pub(crate) fn set_write_budget_for_tests(&mut self, budget: Option<u64>) {
+        self.pm.write_budget = budget;
     }
 
     pub fn dirty_count(&self) -> usize {

@@ -211,10 +211,15 @@ class RestClient {
     // Phase B TLS: options.tlsCaPath enables HTTPS with verification.
     this.tlsCaPath = options.tlsCaPath || null;
     this.tlsServerName = options.tlsServerName || null;
-    // Client-side request timeout (ms). The server has no statement
-    // cancellation API: on timeout the HTTP request is aborted locally
-    // and the statement may still execute server-side.
-    this.timeoutMs = options.timeoutMs || null;
+    // Client-side TOTAL request timeout (ms): DNS/connect/write/
+    // read under one deadline (socket inactivity alone lets a
+    // trickling peer extend it indefinitely). Default 30s; pass
+    // 0 or null explicitly to disable. The server has no statement
+    // cancellation API: on timeout the HTTP request is aborted
+    // locally and the statement may still execute server-side.
+    this.timeoutMs = options.timeoutMs === undefined ? 30000 : options.timeoutMs;
+    // Largest response body buffered. Default 512 MiB.
+    this.maxResponseBytes = options.maxResponseBytes ?? 512 * 1024 * 1024;
     this.isRestClient = true;
   }
 
@@ -251,11 +256,19 @@ class RestClient {
    * buffered whole, so use only for bounded payloads (blob chunks
    * are capped at 8 MiB by the server). */
   _rawRequest(method, path, payload, headers = {}, options = {}) {
-    const timeoutMs = options.timeoutMs ?? this.timeoutMs;
+    const timeoutMs = 'timeoutMs' in options ? options.timeoutMs : this.timeoutMs;
+    const maxResponseBytes = options.maxResponseBytes ?? this.maxResponseBytes;
     const signal = options.signal || null;
     return new Promise((resolve, reject) => {
       let settled = false;
-      const done = (fn, value) => { if (!settled) { settled = true; fn(value); } };
+      let timer = null;
+      const done = (fn, value) => {
+        if (!settled) {
+          settled = true;
+          if (timer) clearTimeout(timer);
+          fn(value);
+        }
+      };
       const transport = this.tlsCaPath ? https : http;
       const req = transport.request(
         {
@@ -277,7 +290,19 @@ class RestClient {
         },
         (res) => {
           const chunks = [];
-          res.on('data', (chunk) => chunks.push(chunk));
+          let received = 0;
+          res.on('data', (chunk) => {
+            received += chunk.length;
+            if (received > maxResponseBytes) {
+              req.destroy();
+              done(reject, new VaziRestError(1014,
+                `HTTP response body exceeds client bound ${maxResponseBytes} bytes`,
+                res.statusCode));
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on('error', (err) => done(reject, err));
           res.on('end', () => done(resolve, {
             status: res.statusCode,
             headers: res.headers,
@@ -287,12 +312,14 @@ class RestClient {
       );
       req.on('error', (err) => done(reject, err));
       if (timeoutMs) {
-        req.setTimeout(timeoutMs, () => {
+        // Total deadline timer (not socket inactivity).
+        timer = setTimeout(() => {
           req.destroy();
           done(reject, new VaziTimeoutError(
             `client-side timeout after ${timeoutMs}ms waiting for ${method} ${path}; `
             + 'the server has no statement cancellation, so the statement may still execute'));
-        });
+        }, timeoutMs);
+        if (timer.unref) timer.unref();
       }
       if (signal) {
         const onAbort = () => {

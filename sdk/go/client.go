@@ -61,8 +61,8 @@ type ConnectOptions struct {
 	ClientName     string  // default "vazi-go"
 	ClientVersion  string  // default "0.1.0"
 	AllowRetired   bool
-	MaxFrame       uint32        // default 16 MiB
-	Timeout        time.Duration // default 10s; 0 = no deadline after dial
+	MaxFrame       uint32        // default 160 MiB
+	Timeout        time.Duration // 0 = default 10s (dial + per-request deadline); negative = no deadline
 }
 
 type QueryResult struct {
@@ -190,7 +190,13 @@ func (r *reader) values() ([]interface{}, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]interface{}, 0, n)
+	// Cap initial capacity: a hostile count must not force a huge
+	// preallocation (each value needs >= 4 length bytes anyway).
+	capHint := n
+	if capHint > 1024 {
+		capHint = 1024
+	}
+	out := make([]interface{}, 0, capHint)
 	for i := uint32(0); i < n; i++ {
 		b, err := r.bytes()
 		if err != nil {
@@ -266,7 +272,11 @@ func Connect(opts ConnectOptions) (*Client, error) {
 	if opts.Timeout == 0 {
 		opts.Timeout = 10 * time.Second
 	}
-	dialer := net.Dialer{Timeout: opts.Timeout}
+	dialTimeout := opts.Timeout
+	if dialTimeout < 0 {
+		dialTimeout = 0 // negative Timeout disables deadlines
+	}
+	dialer := net.Dialer{Timeout: dialTimeout}
 	conn, err := dialer.Dial("tcp", fmt.Sprintf("%s:%d", opts.Host, opts.Port))
 	if err != nil {
 		return nil, err
@@ -448,6 +458,8 @@ func (c *Client) send(msgType byte, payload []byte) error {
 	}
 	if c.timeout > 0 {
 		_ = c.conn.SetDeadline(time.Now().Add(c.timeout))
+	} else {
+		_ = c.conn.SetDeadline(time.Time{})
 	}
 	_, err := c.conn.Write(encodeFrame(msgType, payload))
 	return err
@@ -470,7 +482,14 @@ func (c *Client) readResult() (*QueryResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	columns := make([]string, 0, ncols)
+	if int64(ncols) > int64(len(payload))/4 {
+		return nil, &Error{Code: 1012, Message: "column count exceeds result frame size"}
+	}
+	capHint := ncols
+	if capHint > 1024 {
+		capHint = 1024
+	}
+	columns := make([]string, 0, capHint)
 	for i := uint32(0); i < ncols; i++ {
 		name, err := r.str()
 		if err != nil {

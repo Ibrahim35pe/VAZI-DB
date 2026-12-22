@@ -12,8 +12,13 @@
 //!   stamped with that epoch and synchronously applied to every
 //!   reachable owner.
 //! * An owner that is *unreachable* (transport failure) is skipped
-//!   and reported in [`PutReport::unavailable`] — the write is acked
-//!   only if at least one owner applied it. An owner that answers
+//!   and reported in [`PutReport::unavailable`] — by default the
+//!   write is acked only if a **majority of its owner set** applied
+//!   it (RF=2: both owners; RF=3: two). Acking below quorum
+//!   requires the explicit `allow_degraded_writes` opt-in. A
+//!   quorum-failed write may already have applied on some owners
+//!   and can become visible: error means "not acknowledged", not
+//!   "absent". An owner that answers
 //!   with an application error (above all: stale-epoch fencing,
 //!   meaning this coordinator's map is behind) hard-fails the write:
 //!   acking it would be split-brain.
@@ -34,7 +39,8 @@
 //! Honest limits: one coordinator (the map is locally persistent,
 //! not Raft-replicated — see [`crate::map`]); plaintext TCP with an
 //! optional shared secret (see [`crate::remote`]); synchronous
-//! replication to reachable owners, no quorum/async mode; records
+//! replication to reachable owners with majority-quorum acks by
+//! default (degraded ack is opt-in); records
 //! are key→bytes (SQL routing is WP-7). Proof level: loopback /
 //! multiple processes on one host.
 
@@ -56,6 +62,9 @@ use vazi_core::{ErrorCode, Result, VaziError};
 /// streams page by page instead of materialising the shard.
 const COPY_PAGE: usize = 128;
 
+/// Versions reserved (and persisted as the floor) per block.
+const VERSION_RESERVE_BLOCK: u64 = 1 << 20;
+
 /// Coordinator options.
 #[derive(Debug, Clone)]
 pub struct NetworkClusterOptions {
@@ -69,6 +78,11 @@ pub struct NetworkClusterOptions {
     /// the cluster refusing writes with a clear "resume required"
     /// error until [`NetworkCluster::resume_pending_rebalance`].
     pub resume_pending_on_bootstrap: bool,
+    /// Acknowledge writes that reach fewer than a majority of
+    /// owners. Default false: below-quorum writes error instead
+    /// of acking on a single surviving replica. Enabling trades
+    /// durability for availability explicitly.
+    pub allow_degraded_writes: bool,
 }
 
 impl Default for NetworkClusterOptions {
@@ -77,6 +91,7 @@ impl Default for NetworkClusterOptions {
             secret: None,
             rpc_timeout: Duration::from_secs(5),
             resume_pending_on_bootstrap: true,
+            allow_degraded_writes: false,
         }
     }
 }
@@ -112,6 +127,9 @@ pub struct NetworkCluster {
     /// resume attempt failed). Writes refuse while this is set.
     pending: RwLock<Option<PendingRebalance>>,
     next_version: AtomicU64,
+    /// Highest version covered by the persisted version-floor
+    /// reservation; crossing it persists a new reservation block.
+    version_reserved_until: AtomicU64,
     membership_lock: Mutex<()>,
     /// Same routing gate as the local cluster: puts/gets hold the
     /// read side; cutover + catch-up + cleanup hold the write side.
@@ -219,6 +237,15 @@ impl NetworkCluster {
             })
             .collect();
 
+        // Version seed: wall-clock based, but never at or below
+        // the persisted reservation floor — a restart with a
+        // rolled-back clock must not reissue versions nodes hold.
+        // Reserve a block ahead and persist it before serving.
+        let floor = store.load_version_floor()?;
+        let seed = seed_version().max(floor.saturating_add(1)).max(1);
+        let reserved_until = seed.saturating_add(VERSION_RESERVE_BLOCK);
+        store.save_version_floor(reserved_until)?;
+
         let cluster = Arc::new(NetworkCluster {
             config,
             store,
@@ -228,12 +255,8 @@ impl NetworkCluster {
             map: RwLock::new(map),
             rebalancing: RwLock::new(None),
             pending: RwLock::new(None),
-            // Versions must stay comparable across coordinator
-            // restarts: seed from wall-clock millis so a restarted
-            // coordinator never reissues a version a node already
-            // holds (which version-checked upserts would silently
-            // drop). Monotonic within the process via the atomic.
-            next_version: AtomicU64::new(seed_version()),
+            next_version: AtomicU64::new(seed),
+            version_reserved_until: AtomicU64::new(reserved_until),
             membership_lock: Mutex::new(()),
             routing_gate: RwLock::new(()),
             fence_confirmed: RwLock::new(HashMap::new()),
@@ -397,7 +420,8 @@ impl NetworkCluster {
         let _gate = self.routing_gate.read().unwrap();
         self.check_no_pending()?;
         let shard = self.shard_of(key);
-        let version = self.next_version.fetch_add(1, Ordering::SeqCst);
+        let mut version = self.next_version.fetch_add(1, Ordering::SeqCst);
+        self.reserve_version_block(version)?;
         // Same retry discipline as the local cluster: a rebalance
         // opening its dual-write window can fence an owner past the
         // epoch a just-resolved write carries; re-resolve and
@@ -418,6 +442,7 @@ impl NetworkCluster {
             let mut acked = Vec::new();
             let mut unavailable = Vec::new();
             let mut hard_err = None;
+            let mut version_rejected: Option<Record> = None;
             for owner in &owners {
                 let Some(remote) = self.remote(owner) else {
                     unavailable.push((owner.clone(), "no address known".to_string()));
@@ -434,12 +459,66 @@ impl NetworkCluster {
                     }
                 }
                 match remote.put_record(&record) {
-                    Ok(_) => acked.push(owner.clone()),
+                    Ok(true) => acked.push(owner.clone()),
+                    Ok(false) => {
+                        // Owner already holds this/newer version:
+                        // identical = idempotent ack, otherwise
+                        // our counter is behind the data and acking
+                        // would silently drop the write.
+                        match remote.get_record(key) {
+                            Ok(Some(existing))
+                                if existing.version == version
+                                    && existing.value == record.value
+                                    && existing.deleted == record.deleted =>
+                            {
+                                acked.push(owner.clone());
+                            }
+                            Ok(Some(existing)) => {
+                                version_rejected = Some(existing);
+                            }
+                            Ok(None) => {
+                                hard_err = Some(VaziError::new(
+                                    ErrorCode::Internal,
+                                    "put_record rejected but no existing record found",
+                                ));
+                            }
+                            Err(e) if RemoteShardNode::is_unavailable(&e) => {
+                                unavailable.push((owner.clone(), e.message));
+                            }
+                            Err(e) => hard_err = Some(e),
+                        }
+                    }
                     Err(e) if RemoteShardNode::is_unavailable(&e) => {
                         unavailable.push((owner.clone(), e.message));
                     }
                     Err(e) => hard_err = Some(e),
                 }
+            }
+            if let Some(existing) = version_rejected {
+                if epoch_override.is_some() {
+                    return Err(VaziError::new(
+                        ErrorCode::SchemaConflict,
+                        format!(
+                            "write to {key:?} rejected: owners already hold version {} \
+                             (>= stamped version {version}); not acknowledged",
+                            existing.version
+                        ),
+                    ));
+                }
+                // Self-heal above the stored version and retry the
+                // whole write with a fresh version.
+                self.next_version
+                    .fetch_max(existing.version.saturating_add(1), Ordering::SeqCst);
+                version = self.next_version.fetch_add(1, Ordering::SeqCst);
+                self.reserve_version_block(version)?;
+                last_err = Some(VaziError::new(
+                    ErrorCode::SchemaConflict,
+                    format!(
+                        "write to {key:?} version-rejected by existing version {}; retrying",
+                        existing.version
+                    ),
+                ));
+                continue;
             }
             if let Some(err) = hard_err {
                 // An owner answered and refused (stale epoch, auth,
@@ -456,12 +535,17 @@ impl NetworkCluster {
                 }
                 return Err(err);
             }
-            if acked.is_empty() {
+            let majority = owners.len() / 2 + 1;
+            if acked.is_empty() || (!self.options.allow_degraded_writes && acked.len() < majority) {
                 return Err(VaziError::new(
                     ErrorCode::Io,
                     format!(
-                        "shard {shard} unavailable: no owner reachable among {owners:?} \
-                         ({}); write not acknowledged",
+                        "shard {shard} unavailable: {} of {} owners acked (majority \
+                         {majority}) among {owners:?} ({}); write not acknowledged \
+                         (it may have applied on the acking owners and can become \
+                         visible)",
+                        acked.len(),
+                        owners.len(),
                         unavailable
                             .iter()
                             .map(|(id, why)| format!("{id}: {why}"))
@@ -479,6 +563,20 @@ impl NetworkCluster {
         }
         Err(last_err
             .unwrap_or_else(|| VaziError::new(ErrorCode::ProtocolError, "write reached no owner")))
+    }
+
+    /// Persist a new version-reservation block when `version`
+    /// crosses the reserved range, so a later restart (even with
+    /// a rolled-back clock) starts above every version issued.
+    fn reserve_version_block(&self, version: u64) -> Result<()> {
+        if version < self.version_reserved_until.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let reserved_until = version.saturating_add(VERSION_RESERVE_BLOCK);
+        self.store.save_version_floor(reserved_until)?;
+        self.version_reserved_until
+            .fetch_max(reserved_until, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Read the newest version from reachable owners, with read
@@ -837,9 +935,13 @@ impl NetworkCluster {
         Ok(())
     }
 
-    /// Stream one shard from the first reachable source that has it
-    /// (trying each source in turn; version-checked upserts make
-    /// overlapping copies safe) to `target_id`, page by page.
+    /// Stream one shard from **every** source to `target_id`,
+    /// page by page (version-checked upserts make overlapping
+    /// copies safe, newest wins). Every non-target source must
+    /// stream successfully: an unavailable source might hold the
+    /// newest version of some key (e.g. it acked a degraded
+    /// write), and treating one reachable source as sufficient
+    /// could copy stale data and let cleanup delete the newest.
     fn copy_shard(
         &self,
         shard: u32,
@@ -850,31 +952,41 @@ impl NetworkCluster {
         let target = self.remote(target_id).ok_or_else(|| {
             VaziError::invalid(format!("no address known for node {target_id:?}"))
         })?;
-        let mut copied_from_any = false;
-        let mut last_unavailable = None;
+        let mut streamed = 0usize;
         for source_id in sources {
             if source_id == target_id {
-                copied_from_any = true;
+                streamed += 1;
                 continue;
             }
-            let Some(source) = self.remote(source_id) else {
-                continue;
-            };
-            match self.stream_shard(&source, shard, &target, epoch) {
-                Ok(_) => copied_from_any = true,
-                Err(e) if RemoteShardNode::is_unavailable(&e) => {
-                    last_unavailable = Some(e);
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        if !copied_from_any {
-            return Err(last_unavailable.unwrap_or_else(|| {
+            let source = self.remote(source_id).ok_or_else(|| {
                 VaziError::new(
                     ErrorCode::Io,
-                    format!("shard {shard}: no source reachable to copy to {target_id}"),
+                    format!(
+                        "shard {shard}: source {source_id} has no known address; \
+                         refusing to copy from a subset of sources (it may hold \
+                         the newest version)"
+                    ),
                 )
-            }));
+            })?;
+            self.stream_shard(&source, shard, &target, epoch)
+                .map_err(|e| {
+                    VaziError::new(
+                        e.code,
+                        format!(
+                            "shard {shard}: copying from source {source_id} to \
+                             {target_id} failed ({}); refusing to treat remaining \
+                             sources as sufficient",
+                            e.message
+                        ),
+                    )
+                })?;
+            streamed += 1;
+        }
+        if streamed == 0 {
+            return Err(VaziError::new(
+                ErrorCode::Io,
+                format!("shard {shard}: no source to copy to {target_id}"),
+            ));
         }
         Ok(())
     }
@@ -926,6 +1038,45 @@ impl NetworkCluster {
                         COPY_PAGE,
                     )?;
                     for rec in &page.records {
+                        // Never delete the newest copy: every
+                        // current owner must be reachable and hold
+                        // >= this version, merging it onto them
+                        // first if they do not. Any failure aborts
+                        // cleanup with the record left in place.
+                        let mut merged = rec.clone();
+                        merged.epoch = epoch;
+                        for owner_id in &mv.to {
+                            let owner = self.remote(owner_id).ok_or_else(|| {
+                                VaziError::new(
+                                    ErrorCode::Io,
+                                    format!(
+                                        "cleanup of shard {} aborted: current owner \
+                                         {owner_id} has no known address; key {:?} \
+                                         left on removed owner {removed_id}",
+                                        mv.shard, rec.key
+                                    ),
+                                )
+                            })?;
+                            let existing = owner.get_record(&rec.key).map_err(|e| {
+                                VaziError::new(
+                                    e.code,
+                                    format!(
+                                        "cleanup of shard {} aborted: cannot verify \
+                                         current owner {owner_id} holds key {:?} \
+                                         ({}); record left on removed owner \
+                                         {removed_id}",
+                                        mv.shard, rec.key, e.message
+                                    ),
+                                )
+                            })?;
+                            if existing
+                                .as_ref()
+                                .map(|e| e.version < rec.version)
+                                .unwrap_or(true)
+                            {
+                                owner.put_record(&merged)?;
+                            }
+                        }
                         remote.delete_key(&rec.key, epoch)?;
                     }
                     match page.next_cursor {

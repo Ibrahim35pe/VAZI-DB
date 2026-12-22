@@ -110,7 +110,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 use vazi_consensus::sql::{decode_command, encode_command, validate_write};
@@ -125,6 +125,23 @@ pub const WATERMARK_TABLE: &str = "_vazi_replication_applied";
 const MAX_FRAME_BYTES: usize = 384 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 300 * 1024 * 1024;
 const SNAPSHOT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// Pre-auth bounds on the primary listener: concurrent inbound
+/// connections, the first frame (HELLO/FENCE/STATUS_PROBE are all
+/// small — a peer must not make us allocate a media-sized frame
+/// before proving identity), and the TLS handshake + first-frame
+/// deadline.
+const MAX_REPLICATION_CONNECTIONS: usize = 64;
+const MAX_FIRST_FRAME_BYTES: usize = 256 * 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// ACK frames from an authenticated standby are tiny; anything
+/// larger is a protocol error, not a buffer to grow.
+const MAX_ACK_FRAME_BYTES: usize = 64 * 1024;
+/// Follower-side bounds against a broken/hostile primary: snapshot
+/// total, commands per entry, and socket deadlines (the primary
+/// heartbeats every 250 ms, so 30 s of silence is a dead peer).
+const MAX_SNAPSHOT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const MAX_ENTRY_COMMANDS: usize = 1_000_000;
+const FOLLOWER_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 // Wire message types (see docs/DISTRIBUTED_REPLICATION.md).
 mod msg {
@@ -495,6 +512,12 @@ fn write_frame(stream: &mut impl Write, payload: &[u8]) -> std::io::Result<()> {
 
 /// Blocking frame read. Ok(None) = clean EOF before a frame.
 fn read_frame(stream: &mut impl Read) -> std::io::Result<Option<Vec<u8>>> {
+    read_frame_capped(stream, MAX_FRAME_BYTES)
+}
+
+/// `read_frame` with a caller-chosen allocation cap, checked from
+/// the length prefix *before* allocating the payload.
+fn read_frame_capped(stream: &mut impl Read, cap: usize) -> std::io::Result<Option<Vec<u8>>> {
     let mut header = [0u8; 4];
     match stream.read_exact(&mut header) {
         Ok(()) => {}
@@ -502,7 +525,7 @@ fn read_frame(stream: &mut impl Read) -> std::io::Result<Option<Vec<u8>>> {
         Err(e) => return Err(e),
     }
     let len = u32::from_be_bytes(header) as usize;
-    if len == 0 || len > MAX_FRAME_BYTES {
+    if len == 0 || len > cap {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("invalid replication frame length {len}"),
@@ -551,7 +574,9 @@ impl FramePoller {
             return Ok(None);
         }
         let len = u32::from_be_bytes(self.buf[..4].try_into().unwrap()) as usize;
-        if len == 0 || len > MAX_FRAME_BYTES {
+        // Only ACK frames arrive here; cap well below the media
+        // frame ceiling so a standby cannot grow this buffer.
+        if len == 0 || len > MAX_ACK_FRAME_BYTES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("invalid replication frame length {len}"),
@@ -1512,6 +1537,29 @@ impl ReplicationRuntime {
         }
     }
 
+    /// Run `f` with the replication admin identity, restoring the
+    /// session's prior identity afterwards *unconditionally* —
+    /// including when `f` fails. (Previously a failed watermark
+    /// update left the client's session running as the
+    /// `vazi-replication` admin.) A session with no prior identity
+    /// is restored to an empty non-admin identity: there is no
+    /// clear-identity API, and fail-closed beats leaving admin on.
+    fn with_replication_identity<T>(
+        session: &mut Session,
+        f: impl FnOnce(&mut Session) -> Result<T>,
+    ) -> Result<T> {
+        let prior = session
+            .identity()
+            .map(|(name, admin)| (name.to_string(), admin));
+        session.set_identity("vazi-replication", true);
+        let result = f(session);
+        match &prior {
+            Some((name, admin)) => session.set_identity(name, *admin),
+            None => session.set_identity("", false),
+        }
+        result
+    }
+
     fn watermark_update_sql(seq: u64, epoch: u64, hash: &[u8; 32]) -> String {
         format!(
             "UPDATE {WATERMARK_TABLE} SET applied_seq = {seq}, epoch = {epoch}, \
@@ -1680,15 +1728,40 @@ impl ReplicationRuntime {
         let runtime = self.clone();
         let shared = shared.clone();
         self.joins.lock().unwrap().push(std::thread::spawn(move || {
+            // Bounded inbound concurrency: excess peers are dropped
+            // at accept time instead of spawning unbounded threads
+            // that each sit in a TLS handshake / first-frame read.
+            let active = Arc::new(AtomicUsize::new(0));
             for stream in listener.incoming() {
                 if stop.load(Ordering::SeqCst) || runtime.shutdown.load(Ordering::SeqCst) {
                     break;
                 }
                 match stream {
                     Ok(stream) => {
+                        if active.fetch_add(1, Ordering::SeqCst) >= MAX_REPLICATION_CONNECTIONS {
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            log(
+                                "warn",
+                                "replication_connection_refused",
+                                &format!(
+                                    "reason=connection_limit limit={MAX_REPLICATION_CONNECTIONS}"
+                                ),
+                            );
+                            drop(stream);
+                            continue;
+                        }
                         let runtime = runtime.clone();
                         let shared = shared.clone();
+                        let active = active.clone();
                         std::thread::spawn(move || {
+                            // Decrement even on panic.
+                            struct Guard(Arc<AtomicUsize>);
+                            impl Drop for Guard {
+                                fn drop(&mut self) {
+                                    self.0.fetch_sub(1, Ordering::SeqCst);
+                                }
+                            }
+                            let _guard = Guard(active);
                             runtime.handle_primary_connection(stream, &shared);
                         });
                     }
@@ -1718,6 +1791,11 @@ impl ReplicationRuntime {
             .map(|a| a.to_string())
             .unwrap_or_else(|_| "?".into());
         let _ = stream.set_nodelay(true);
+        // Deadline for the TLS handshake and the first frame: a
+        // peer that connects and stalls must not hold the thread
+        // (and a connection slot) forever.
+        let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
         let mut conn = match &shared.tls {
             Some(tls_config) => match ConnStream::accept_tls(stream, tls_config.clone()) {
                 Ok(conn) => conn,
@@ -1745,8 +1823,9 @@ impl ReplicationRuntime {
             None => ConnStream::plain(stream),
         };
         let cert_fingerprint = conn.client_cert_info().map(|info| info.fingerprint_sha256);
-        let _ = conn.set_read_timeout(Some(Duration::from_secs(15)));
-        let frame = match read_frame(&mut conn) {
+        let _ = conn.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+        // First frame is pre-auth: cap its allocation hard.
+        let frame = match read_frame_capped(&mut conn, MAX_FIRST_FRAME_BYTES) {
             Ok(Some(frame)) => frame,
             _ => return,
         };
@@ -2209,6 +2288,10 @@ impl ReplicationRuntime {
                 return;
             }
         }
+        // Authenticated: relax the handshake write deadline for
+        // snapshot/entry streaming to a slow standby (still bounded
+        // so a dead peer cannot wedge this thread forever).
+        let _ = conn.set_write_timeout(Some(Duration::from_secs(120)));
         // Snapshots first (consistent dump under the write lock).
         let mut sent: HashMap<String, u64> = HashMap::new();
         for plan in &plans {
@@ -2387,6 +2470,22 @@ impl ReplicationRuntime {
         let mut reader = Reader::new(payload);
         let parsed = (|| -> Result<(String, u64)> { Ok((reader.text()?, reader.u64()?)) })();
         let Ok((database, seq)) = parsed else { return };
+        // An ACK only counts for a database this standby is
+        // registered for, and never beyond what the primary has
+        // committed: a forged/buggy seq must not advance the
+        // sync-ack watermark or the pruning horizon past real data.
+        if !record.databases.contains(&database) || seq > self.committed_seq(&database) {
+            self.audit(
+                standby_id,
+                "ack",
+                "rejected",
+                &format!(
+                    "database={database} seq={seq} committed={} reason=unregistered_database_or_seq_ahead",
+                    self.committed_seq(&database)
+                ),
+            );
+            return;
+        }
         let advanced = {
             let mut conns = self.conns.lock().unwrap();
             let state = conns.entry(standby_id.to_string()).or_default();
@@ -2535,15 +2634,17 @@ fn credential_matches(record: &StandbyRecord, secret: &str) -> bool {
     }
 }
 
-/// Pinned-fingerprint check for fence/probe: a presented
-/// certificate must match the pin. No certificate presented
-/// (plaintext or TLS without a client cert) keeps the previous
-/// secret-only behavior so existing fence senders keep working;
-/// the streaming HELLO path stays stricter, as before.
+/// Pinned-fingerprint check for fence/probe, same rule as the
+/// streaming HELLO path: when a fingerprint is pinned, a matching
+/// client certificate MUST actually be presented. (Previously a
+/// missing certificate passed, so a certificate-only standby —
+/// no secret, pin only — could be fenced/probed by anyone who
+/// knew its id, with no credential at all.)
 fn fingerprint_ok(record: &StandbyRecord, presented: &Option<String>) -> bool {
     match (&record.cert_fingerprint, presented) {
         (Some(expected), Some(actual)) => constant_time_eq(actual.as_bytes(), expected.as_bytes()),
-        _ => true,
+        (Some(_), None) => false,
+        (None, _) => true,
     }
 }
 
@@ -2680,13 +2781,44 @@ impl ReplicationRuntime {
         for database in &databases {
             self.ensure_local_database(shared, database)?;
         }
-        let socket = TcpStream::connect(&addr).map_err(|e| {
-            VaziError::new(
-                ErrorCode::Io,
-                format!("cannot connect to replication primary {addr}: {e}"),
-            )
-        })?;
+        // Bounded connect + I/O: a primary that accepts and then
+        // stalls (or never answers the TLS handshake) must not
+        // wedge the follower thread forever; the retry loop above
+        // reconnects. Heartbeats arrive every 250 ms in steady
+        // state, so the read deadline only fires on a dead peer.
+        let socket = {
+            use std::net::ToSocketAddrs;
+            let mut last_err: Option<std::io::Error> = None;
+            let mut connected = None;
+            for target in addr.to_socket_addrs().map_err(|e| {
+                VaziError::new(
+                    ErrorCode::Io,
+                    format!("cannot resolve replication primary {addr}: {e}"),
+                )
+            })? {
+                match TcpStream::connect_timeout(&target, HANDSHAKE_TIMEOUT) {
+                    Ok(stream) => {
+                        connected = Some(stream);
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            connected.ok_or_else(|| {
+                VaziError::new(
+                    ErrorCode::Io,
+                    format!(
+                        "cannot connect to replication primary {addr}: {}",
+                        last_err
+                            .map(|e| e.to_string())
+                            .unwrap_or_else(|| "no address".into())
+                    ),
+                )
+            })?
+        };
         let _ = socket.set_nodelay(true);
+        let _ = socket.set_read_timeout(Some(FOLLOWER_IO_TIMEOUT));
+        let _ = socket.set_write_timeout(Some(FOLLOWER_IO_TIMEOUT));
         *self.follower_socket.lock().unwrap() = socket.try_clone().ok();
         let mut stream = match &self.tls_client {
             Some(client_config) => {
@@ -2761,6 +2893,12 @@ impl ReplicationRuntime {
             let primary_id = reader.text()?;
             let primary_epoch = reader.u64()?;
             let count = reader.u32()? as usize;
+            if count > 256 {
+                return Err(VaziError::new(
+                    ErrorCode::ProtocolError,
+                    "HELLO_OK names too many databases",
+                ));
+            }
             let mut state = self.state.lock().unwrap();
             state.primary_id = Some(primary_id);
             if primary_epoch > state.epoch {
@@ -2794,7 +2932,7 @@ impl ReplicationRuntime {
         // Apply loop.
         // (database, epoch, seq, hash, dump bytes) being received.
         #[allow(clippy::type_complexity)]
-        let mut snapshot: Option<(String, u64, u64, [u8; 32], Vec<u8>)> = None;
+        let mut snapshot: Option<(String, u64, u64, [u8; 32], Vec<u8>, u64)> = None;
         loop {
             if self.shutdown.load(Ordering::SeqCst) || self.role() != Role::Standby {
                 return Ok(());
@@ -2838,10 +2976,34 @@ impl ReplicationRuntime {
                     let seq = reader.u64()?;
                     let ts_micros = reader.i64()?;
                     let hash = parse_hash_hex(&reader.text()?);
+                    if !databases.contains(&database) {
+                        return Err(VaziError::new(
+                            ErrorCode::ProtocolError,
+                            format!(
+                                "ENTRY for database {database:?} which this standby does not follow"
+                            ),
+                        ));
+                    }
                     let count = reader.u32()? as usize;
-                    let mut commands = Vec::with_capacity(count);
+                    if count > MAX_ENTRY_COMMANDS {
+                        return Err(VaziError::new(
+                            ErrorCode::ProtocolError,
+                            format!("ENTRY carries {count} commands, over the limit"),
+                        ));
+                    }
+                    // Never pre-allocate from the peer's count.
+                    let mut commands = Vec::with_capacity(count.min(1024));
+                    let mut entry_bytes = 0usize;
                     for _ in 0..count {
-                        commands.push(reader.bytes()?.to_vec());
+                        let command = reader.bytes()?;
+                        entry_bytes = entry_bytes.saturating_add(command.len());
+                        if entry_bytes > MAX_ENTRY_BYTES {
+                            return Err(VaziError::new(
+                                ErrorCode::ProtocolError,
+                                "ENTRY payload exceeds the entry size limit",
+                            ));
+                        }
+                        commands.push(command.to_vec());
                     }
                     let entry = Entry {
                         epoch,
@@ -2859,31 +3021,80 @@ impl ReplicationRuntime {
                     let epoch = reader.u64()?;
                     let seq = reader.u64()?;
                     let hash = parse_hash_hex(&reader.text()?);
-                    let _total = reader.u64()?;
-                    snapshot = Some((database, epoch, seq, hash, Vec::new()));
+                    let total = reader.u64()?;
+                    if !databases.contains(&database) {
+                        return Err(VaziError::new(
+                            ErrorCode::ProtocolError,
+                            format!(
+                                "SNAPSHOT for database {database:?} which this standby does not follow"
+                            ),
+                        ));
+                    }
+                    if total > MAX_SNAPSHOT_BYTES {
+                        return Err(VaziError::new(
+                            ErrorCode::ProtocolError,
+                            format!(
+                                "snapshot declares {total} bytes, over the {MAX_SNAPSHOT_BYTES}-byte limit"
+                            ),
+                        ));
+                    }
+                    if snapshot.is_some() {
+                        return Err(VaziError::new(
+                            ErrorCode::ProtocolError,
+                            "SNAPSHOT_BEGIN while a snapshot is already in flight",
+                        ));
+                    }
+                    // Reserve a bounded prefix only; growth is
+                    // checked against the declared total per chunk.
+                    let reserve = (total as usize).min(64 * 1024 * 1024);
+                    snapshot = Some((
+                        database,
+                        epoch,
+                        seq,
+                        hash,
+                        Vec::with_capacity(reserve),
+                        total,
+                    ));
                 }
                 msg::SNAPSHOT_CHUNK => {
                     let mut reader = Reader::new(&frame[1..]);
-                    let _database = reader.text()?;
-                    let chunk = reader.bytes()?.to_vec();
-                    if let Some((_, _, _, _, data)) = &mut snapshot {
-                        data.extend_from_slice(&chunk);
+                    let database = reader.text()?;
+                    let chunk = reader.bytes()?;
+                    let Some((snap_db, _, _, _, data, total)) = &mut snapshot else {
+                        return Err(VaziError::new(
+                            ErrorCode::ProtocolError,
+                            "SNAPSHOT_CHUNK without SNAPSHOT_BEGIN",
+                        ));
+                    };
+                    if *snap_db != database {
+                        return Err(VaziError::new(
+                            ErrorCode::ProtocolError,
+                            "SNAPSHOT_CHUNK database does not match SNAPSHOT_BEGIN",
+                        ));
                     }
+                    if data.len() as u64 + chunk.len() as u64 > *total {
+                        return Err(VaziError::new(
+                            ErrorCode::ProtocolError,
+                            "snapshot chunks exceed the declared total size",
+                        ));
+                    }
+                    data.extend_from_slice(chunk);
                 }
                 msg::SNAPSHOT_END => {
                     let mut reader = Reader::new(&frame[1..]);
                     let database = reader.text()?;
                     let seq = reader.u64()?;
-                    let Some((snap_db, epoch, snap_seq, hash, data)) = snapshot.take() else {
+                    let Some((snap_db, epoch, snap_seq, hash, data, total)) = snapshot.take()
+                    else {
                         return Err(VaziError::new(
                             ErrorCode::ProtocolError,
                             "SNAPSHOT_END without SNAPSHOT_BEGIN",
                         ));
                     };
-                    if snap_db != database || snap_seq != seq {
+                    if snap_db != database || snap_seq != seq || data.len() as u64 != total {
                         return Err(VaziError::new(
                             ErrorCode::ProtocolError,
-                            "snapshot begin/end mismatch",
+                            "snapshot begin/end mismatch (database, seq or byte total)",
                         ));
                     }
                     let dump = String::from_utf8(data).map_err(|_| {
@@ -2900,6 +3111,12 @@ impl ReplicationRuntime {
                     let mut reader = Reader::new(&frame[1..]);
                     let _ts = reader.i64()?;
                     let count = reader.u32()? as usize;
+                    if count > 256 {
+                        return Err(VaziError::new(
+                            ErrorCode::ProtocolError,
+                            "HEARTBEAT names too many databases",
+                        ));
+                    }
                     let mut names = Vec::new();
                     {
                         let mut state = self.state.lock().unwrap();
@@ -3188,15 +3405,41 @@ impl ReplicationRuntime {
                 )));
             }
         }
-        db.restore_logical_dump(dump)?;
-        self.watermark_ready.lock().unwrap().remove(database);
-        self.ensure_watermark(shared, database)?;
-        {
-            let mut session = db.session();
+        // Restore + watermark publish in ONE transaction. The
+        // dump carries the primary's own watermark row, whose
+        // applied_seq must not become visible before the data it
+        // claims is actually installed; setting the watermark to
+        // this snapshot's (seq, epoch, hash) inside the restore
+        // transaction makes data and applied LSN appear atomically
+        // at commit. It also replaces the old post-restore
+        // ensure_watermark + update sessions (extra DDL/audit/fsync
+        // round-trips after the data was already visible, which
+        // raced readers polling applied_lsn/audit).
+        let watermark_sql = Self::watermark_update_sql(seq, epoch, &hash);
+        db.restore_logical_dump_with(dump, |session| {
             session.set_identity("vazi-replication", true);
-            session.execute(&Self::watermark_update_sql(seq, epoch, &hash), &[])?;
-            session.disconnect();
-        }
+            session.execute(
+                &format!(
+                    "CREATE TABLE IF NOT EXISTS {WATERMARK_TABLE} \
+                     (id BIGINT PRIMARY KEY, applied_seq BIGINT NOT NULL, \
+                      epoch BIGINT NOT NULL, hash TEXT NOT NULL)"
+                ),
+                &[],
+            )?;
+            session.execute(
+                &format!(
+                    "INSERT INTO {WATERMARK_TABLE} VALUES (1, 0, 0, '') \
+                     ON CONFLICT (id) DO NOTHING"
+                ),
+                &[],
+            )?;
+            session.execute(&watermark_sql, &[])?;
+            Ok(())
+        })?;
+        self.watermark_ready
+            .lock()
+            .unwrap()
+            .insert(database.to_string());
         // Reset the local log to the snapshot base.
         {
             let mut logs = self.db_log(database);
@@ -3484,18 +3727,11 @@ impl ReplicationRuntime {
                 return Err(e);
             }
         };
-        let prior_identity = session
-            .identity()
-            .map(|(name, admin)| (name.to_string(), admin));
-        let commit = (|| -> Result<()> {
-            session.set_identity("vazi-replication", true);
-            session.execute(&Self::watermark_update_sql(seq, self.epoch(), &hash), &[])?;
-            if let Some((name, admin)) = &prior_identity {
-                session.set_identity(name, *admin);
-            }
-            session.execute("COMMIT", &[])?;
-            Ok(())
-        })();
+        let epoch = self.epoch();
+        let commit = Self::with_replication_identity(session, |session| {
+            session.execute(&Self::watermark_update_sql(seq, epoch, &hash), &[])
+        })
+        .and_then(|_| session.execute("COMMIT", &[]).map(|_| ()));
         if let Err(e) = commit {
             let _ = session.execute("ROLLBACK", &[]);
             self.truncate_log_tail(&database, seq);
@@ -3568,17 +3804,11 @@ impl ReplicationRuntime {
                     return Err(e);
                 }
             };
-        let prior_identity = session
-            .identity()
-            .map(|(name, admin)| (name.to_string(), admin));
-        let commit = (|| -> Result<QueryResult> {
-            session.set_identity("vazi-replication", true);
-            session.execute(&Self::watermark_update_sql(seq, self.epoch(), &hash), &[])?;
-            if let Some((name, admin)) = &prior_identity {
-                session.set_identity(name, *admin);
-            }
-            session.execute("COMMIT", &[])
-        })();
+        let epoch = self.epoch();
+        let commit = Self::with_replication_identity(session, |session| {
+            session.execute(&Self::watermark_update_sql(seq, epoch, &hash), &[])
+        })
+        .and_then(|_| session.execute("COMMIT", &[]));
         let result = match commit {
             Ok(result) => result,
             Err(e) => {
@@ -4688,5 +4918,56 @@ impl ReplicationRuntime {
 impl Shared {
     pub(crate) fn replication_enabled(&self) -> bool {
         self.replication.enabled()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(secret: Option<&str>, pin: Option<&str>) -> StandbyRecord {
+        StandbyRecord {
+            id: "standby-1".into(),
+            mode: StandbyMode::Async,
+            databases: vec!["main".into()],
+            secret_sha256: secret.map(|s| crypto::hex(&crypto::sha256(s.as_bytes()))),
+            cert_fingerprint: pin.map(|s| s.to_string()),
+        }
+    }
+
+    #[test]
+    fn cert_only_standby_cannot_be_fenced_without_certificate() {
+        // Certificate-only registration: no secret, pin only. With
+        // no certificate presented there is NO credential — fence
+        // and status-probe must reject (this was an auth bypass).
+        let rec = record(None, Some("aa11"));
+        assert!(credential_matches(&rec, ""));
+        assert!(!fingerprint_ok(&rec, &None));
+        assert!(!fingerprint_ok(&rec, &Some("bb22".into())));
+        assert!(fingerprint_ok(&rec, &Some("aa11".into())));
+        // Secret + pin: pin still requires the actual certificate.
+        let rec = record(Some("s3cret"), Some("aa11"));
+        assert!(credential_matches(&rec, "s3cret"));
+        assert!(!fingerprint_ok(&rec, &None));
+        // Secret-only registration: no pin, secret decides.
+        let rec = record(Some("s3cret"), None);
+        assert!(fingerprint_ok(&rec, &None));
+        assert!(!credential_matches(&rec, "wrong"));
+    }
+
+    #[test]
+    fn first_frame_cap_rejects_oversized_length_prefix() {
+        // Length prefix alone (no payload sent) over the cap must
+        // error before allocating/reading the body.
+        let mut wire = ((MAX_FIRST_FRAME_BYTES + 1) as u32).to_be_bytes().to_vec();
+        wire.extend_from_slice(b"x");
+        assert!(read_frame_capped(&mut &wire[..], MAX_FIRST_FRAME_BYTES).is_err());
+        let ok = [0u8, 0, 0, 3, 1, 2, 3];
+        assert_eq!(
+            read_frame_capped(&mut &ok[..], MAX_FIRST_FRAME_BYTES)
+                .unwrap()
+                .unwrap(),
+            vec![1, 2, 3]
+        );
     }
 }

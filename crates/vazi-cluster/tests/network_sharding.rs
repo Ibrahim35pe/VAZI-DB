@@ -43,6 +43,7 @@ fn options() -> NetworkClusterOptions {
         secret: None,
         rpc_timeout: Duration::from_secs(2),
         resume_pending_on_bootstrap: true,
+        allow_degraded_writes: false,
     }
 }
 
@@ -109,6 +110,27 @@ impl ThreadNode {
         self.addr = server.addr().to_string();
         self.server = Some(server);
     }
+}
+
+fn degraded_options() -> NetworkClusterOptions {
+    NetworkClusterOptions {
+        allow_degraded_writes: true,
+        ..options()
+    }
+}
+
+fn bootstrap_degraded(
+    base: &std::path::Path,
+    rf: usize,
+    nodes: &[&ThreadNode],
+) -> Arc<NetworkCluster> {
+    NetworkCluster::bootstrap(
+        config(rf),
+        nodes.iter().map(|n| n.member()).collect(),
+        &base.join("coordinator"),
+        degraded_options(),
+    )
+    .unwrap()
 }
 
 fn bootstrap(base: &std::path::Path, rf: usize, nodes: &[&ThreadNode]) -> Arc<NetworkCluster> {
@@ -316,7 +338,9 @@ fn loopback_node_down_degrades_then_errors_clearly_never_wrong_data() {
         .iter()
         .map(|id| ThreadNode::start(&base, id))
         .collect();
-    let cluster = bootstrap(&base, 2, &nodes.iter().collect::<Vec<_>>());
+    // Degraded ack is an explicit opt-in (default is majority
+    // quorum); this test exercises the opted-in mode.
+    let cluster = bootstrap_degraded(&base, 2, &nodes.iter().collect::<Vec<_>>());
     for i in 0..200 {
         cluster.put(&format!("d:{i}"), b"data").unwrap();
     }
@@ -660,7 +684,7 @@ fn loopback_separate_processes_route_kill_restart_recover() {
         config(2),
         nodes.iter().map(|n| n.member()).collect(),
         &base.join("coordinator"),
-        options(),
+        degraded_options(),
     )
     .unwrap();
     for i in 0..200 {

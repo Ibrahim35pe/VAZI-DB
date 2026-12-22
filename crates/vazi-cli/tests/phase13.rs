@@ -1055,7 +1055,7 @@ fn pitr_restore_filters_blobs_by_commit_lsn() {
     assert!(out.contains("blobs excluded by --target-lsn: 1"), "{out}");
     assert!(out.contains("no commit_lsn stamp"), "{out}");
     assert!(
-        out.contains("blobs are restored as of the full base backup"),
+        out.contains("blobs and the cold tier are restored as of the full base backup"),
         "{out}"
     );
     assert!(restored
@@ -1134,4 +1134,177 @@ fn fixture_backup_0_1_0_restores() {
         !meta.contains("commit_lsn"),
         "fixture meta must stay pre-stamp format: {meta}"
     );
+}
+
+/// Cold tier in full backups: demoted records exist only in
+/// cold/ segments, so backup create (plain and encrypted) must
+/// list cold/* in files=/SHA256SUMS, seal them under --encrypt,
+/// and restore must install them so the rows actually read back.
+/// A missing segment refuses verify, and a legacy backup whose
+/// cold/ was copied but never listed restores with a warning.
+#[test]
+fn cold_tier_in_full_backup_plain_encrypted_and_legacy() {
+    let root = temp_dir("cold-full");
+    let db = root.join("db");
+    let payload = "cold-payload-".repeat(200);
+    {
+        let handle = vazi_sql::VaziDb::open(&db).unwrap();
+        let mut session = handle.session();
+        session
+            .execute(
+                "CREATE TABLE archive (id BIGINT PRIMARY KEY, body TEXT)",
+                &[],
+            )
+            .unwrap();
+        session
+            .execute(
+                "INSERT INTO archive VALUES (1, $1), (2, 'warm-row')",
+                &[vazi_types::Value::Text(payload.clone())],
+            )
+            .unwrap();
+        let demoted = handle.demote_table("archive").unwrap();
+        assert!(demoted >= 1, "expected demoted records, got {demoted}");
+    }
+    assert!(
+        db.join("cold").join("manifest").exists(),
+        "source has no cold tier"
+    );
+
+    // Plain backup: cold files listed, checksummed, restored.
+    let backup = root.join("b1");
+    let (ok, out) = run(&[
+        "backup",
+        "create",
+        &db.display().to_string(),
+        &backup.display().to_string(),
+    ]);
+    assert!(ok, "{out}");
+    assert!(out.contains("cold_files="), "{out}");
+    let files = manifest_field(&backup, "files").unwrap();
+    assert!(files.contains("cold/manifest"), "files={files}");
+    assert!(files.contains("cold/seg-"), "files={files}");
+    assert!(manifest_field(&backup, "cold").is_some(), "no cold= line");
+    let sums = std::fs::read_to_string(backup.join("SHA256SUMS")).unwrap();
+    assert!(sums.contains("cold/manifest"), "{sums}");
+    assert!(sums.contains("cold/seg-"), "{sums}");
+
+    let (ok, out) = run(&["backup", "verify", &backup.display().to_string()]);
+    assert!(ok, "{out}");
+    assert!(out.contains("archive: 2 row(s)"), "{out}");
+    assert!(out.contains("cold_files="), "{out}");
+
+    let restored = root.join("restored");
+    let (ok, out) = run(&[
+        "backup",
+        "restore",
+        &backup.display().to_string(),
+        &restored.display().to_string(),
+    ]);
+    assert!(ok, "{out}");
+    assert!(out.contains("cold tier restored:"), "{out}");
+    assert!(restored.join("cold").join("manifest").exists());
+    let out = sql(&restored, "SELECT body FROM archive WHERE id = 1");
+    assert!(
+        out.contains("cold-payload-cold-payload-"),
+        "cold row lost: {out:.200}"
+    );
+
+    // Legacy shape: cold/ physically present but unlisted in
+    // files=/SHA256SUMS and no cold= line (old hot backups).
+    // Restore must warn explicitly and still bring the rows back.
+    let legacy = root.join("legacy");
+    copy_dir(&backup, &legacy);
+    rewrite_manifest(&legacy, |manifest| {
+        manifest
+            .lines()
+            .filter(|line| !line.starts_with("cold="))
+            .map(|line| match line.strip_prefix("files=") {
+                Some(list) => format!(
+                    "files={}",
+                    list.split(',')
+                        .filter(|name| !name.starts_with("cold/"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+                None => line.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    });
+    let sums = std::fs::read_to_string(legacy.join("SHA256SUMS")).unwrap();
+    let sums: Vec<&str> = sums
+        .lines()
+        .filter(|line| !line.contains("  cold/"))
+        .collect();
+    std::fs::write(legacy.join("SHA256SUMS"), sums.join("\n") + "\n").unwrap();
+    let legacy_restored = root.join("legacy-restored");
+    let (ok, out) = run(&[
+        "backup",
+        "restore",
+        &legacy.display().to_string(),
+        &legacy_restored.display().to_string(),
+    ]);
+    assert!(ok, "{out}");
+    assert!(out.contains("not checksum-covered"), "{out}");
+    let out = sql(&legacy_restored, "SELECT body FROM archive WHERE id = 1");
+    assert!(
+        out.contains("cold-payload-cold-payload-"),
+        "legacy cold row lost: {out:.200}"
+    );
+
+    // Encrypted backup: cold files sealed, no plaintext left.
+    let env = [("VAZI_BACKUP_PASSPHRASE", "cold-backup-pass")];
+    let enc = root.join("enc");
+    let (ok, out) = run_env(
+        &[
+            "backup",
+            "create",
+            &db.display().to_string(),
+            &enc.display().to_string(),
+            "--encrypt",
+        ],
+        &env,
+    );
+    assert!(ok, "{out}");
+    assert!(enc.join("cold").join("manifest.enc").exists());
+    assert!(
+        !enc.join("cold").join("manifest").exists(),
+        "cold manifest left in plaintext beside sealed heap"
+    );
+    let files = manifest_field(&enc, "files").unwrap();
+    assert!(files.contains("cold/manifest.enc"), "files={files}");
+    let enc_restored = root.join("enc-restored");
+    let (ok, out) = run_env(
+        &[
+            "backup",
+            "restore",
+            &enc.display().to_string(),
+            &enc_restored.display().to_string(),
+        ],
+        &env,
+    );
+    assert!(ok, "{out}");
+    assert!(enc_restored.join("cold").join("manifest").exists());
+    let out = sql(&enc_restored, "SELECT body FROM archive WHERE id = 1");
+    assert!(
+        out.contains("cold-payload-cold-payload-"),
+        "encrypted cold row lost: {out:.200}"
+    );
+
+    // A missing cold segment refuses verify instead of passing
+    // with silently fewer rows.
+    let seg = std::fs::read_dir(backup.join("cold"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().starts_with("seg-"))
+                .unwrap_or(false)
+        })
+        .expect("backup has a cold segment");
+    std::fs::remove_file(&seg).unwrap();
+    let (ok, out) = run(&["backup", "verify", &backup.display().to_string()]);
+    assert!(!ok, "verify passed with a missing cold segment: {out}");
 }

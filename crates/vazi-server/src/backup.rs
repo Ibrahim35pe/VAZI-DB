@@ -1,15 +1,18 @@
 //! Phase B hot backup: consistent snapshot of the running server.
 //!
 //! `create_hot_backup` checkpoints and copies `data.vazi`/`wal.log`
-//! under the engine lock (writers block during the copy — the stated
-//! trade-off), then adds users/tokens/audit files, every committed
-//! streaming-blob pair (`blobs/<id>.blob` + `blobs/<id>.meta.json`,
-//! copied under the blob-store lock so pairs cannot tear;
-//! incomplete uploads are excluded), `manifest.txt` (with a
-//! `blobs=<count>,<bytes>` line) and `SHA256SUMS` in the same
-//! format `vazi backup restore` consumes. Blob files are listed in
-//! `files=` with backup-relative paths, so they are covered by
-//! SHA256SUMS and by backup encryption like every other payload.
+//! plus the cold tier (`cold/manifest` + `cold/seg-*.bin`, where
+//! demoted records live exclusively) under the engine lock (writers
+//! block during the copy — the stated trade-off), then adds
+//! users/tokens/audit files, every committed streaming-blob pair
+//! (`blobs/<id>.blob` + `blobs/<id>.meta.json`, copied under the
+//! blob-store lock so pairs cannot tear; incomplete uploads are
+//! excluded), `manifest.txt` (with `blobs=<count>,<bytes>` and
+//! `cold=<count>,<bytes>` lines) and `SHA256SUMS` in the same
+//! format `vazi backup restore` consumes. Blob and cold files are
+//! listed in `files=` with backup-relative paths, so they are
+//! covered by SHA256SUMS and by backup encryption like every other
+//! payload — a restore-by-list must never drop the cold tier.
 //! With `encrypt`, every payload file is sealed ChaCha20-Poly1305
 //! (Argon2id KDF from `VAZI_BACKUP_PASSPHRASE` in the server's
 //! environment — the passphrase never travels over the API).
@@ -70,8 +73,47 @@ pub(crate) fn create_hot_backup(
         .filter(|name| dest.join(name).exists())
         .map(|name| name.to_string())
         .collect();
+    // Cold tier: hot_snapshot already copied cold/ consistently
+    // under the engine lock, but the files only survive
+    // manifest/SHA256SUMS/encryption/restore if they are listed
+    // here like every other payload (demoted records exist ONLY
+    // in these segments). Enumerate what the snapshot actually
+    // wrote, sorted for a stable manifest.
+    let mut cold_files: Vec<String> = Vec::new();
+    let mut cold_bytes: u64 = 0;
+    let cold_dir = dest.join("cold");
+    if cold_dir.is_dir() {
+        let mut names: Vec<String> = Vec::new();
+        for entry in std::fs::read_dir(&cold_dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                // files= is comma-separated and SHA256SUMS is
+                // line-based: a name that cannot be represented
+                // must fail the backup loudly, never corrupt the
+                // manifest or silently drop a cold segment.
+                if name.is_empty()
+                    || name.contains([',', '\n', '\r', '\\'])
+                    || entry.file_name().to_str().is_none()
+                {
+                    return Err(VaziError::invalid(format!(
+                        "cold tier file name {name:?} cannot be listed in a backup manifest; refusing to take an incomplete backup"
+                    )));
+                }
+                cold_bytes += entry.metadata()?.len();
+                names.push(name);
+            }
+        }
+        names.sort();
+        cold_files = names.iter().map(|name| format!("cold/{name}")).collect();
+    }
+    copied.extend(cold_files.iter().cloned());
+    // Users/tokens/audit live in the data-dir root, NOT in the
+    // database directory: in consensus mode the database is
+    // <data_dir>/db while auth state stays at <data_dir>, and
+    // copying from db().dir() silently omitted them.
     for name in ["users.vazi", "tokens.vazi", "audit.log"] {
-        let src = shared.db().dir().join(name);
+        let src = shared.config.data_dir.join(name);
         if src.exists() {
             std::fs::copy(&src, dest.join(name))?;
             copied.push(name.to_string());
@@ -102,12 +144,14 @@ pub(crate) fn create_hot_backup(
         .map(|r| r.id.0.to_string())
         .unwrap_or_else(|| "-".into());
     let manifest = format!(
-        "format=vazi-backup-v1\ntype=full\nhot=true\ncreated_at_micros={}\ndatabase={}\nbase_lsn={base_lsn}\nthrough_lsn={base_lsn}\nschema_revision={revision}\nencrypted={encrypt}\nvazi_version={}\nblobs={},{}\nfiles={}\n",
+        "format=vazi-backup-v1\ntype=full\nhot=true\ncreated_at_micros={}\ndatabase={}\nbase_lsn={base_lsn}\nthrough_lsn={base_lsn}\nschema_revision={revision}\nencrypted={encrypt}\nvazi_version={}\nblobs={},{}\ncold={},{}\nfiles={}\n",
         vazi_core::audit::now_micros(),
         shared.db().database_name(),
         env!("CARGO_PKG_VERSION"),
         blobs.count,
         blobs.bytes,
+        cold_files.len(),
+        cold_bytes,
         stored.join(",")
     );
     std::fs::write(dest.join("manifest.txt"), manifest)?;
@@ -115,10 +159,11 @@ pub(crate) fn create_hot_backup(
     summed.push("manifest.txt".into());
     let mut lines = String::new();
     for name in &summed {
-        let data = std::fs::read(dest.join(name))?;
+        // Stream the hash: media-sized payloads must not be
+        // buffered whole just to checksum them.
         lines.push_str(&format!(
             "{}  {}\n",
-            crypto::hex(&crypto::sha256(&data)),
+            crypto::hex(&sha256_file(&dest.join(name))?),
             name
         ));
     }
@@ -129,6 +174,22 @@ pub(crate) fn create_hot_backup(
         encrypted: encrypt,
         files: stored,
     })
+}
+
+/// SHA-256 of a file, streamed in bounded pieces.
+pub(crate) fn sha256_file(path: &Path) -> Result<[u8; 32]> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = crypto::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize())
 }
 
 fn seal_files(dir: &Path, files: &[String], passphrase: &str) -> Result<Vec<String>> {

@@ -26,6 +26,12 @@ impl ClientStream {
             ClientStream::Tls(t) => t.sock.set_read_timeout(timeout),
         }
     }
+    pub fn set_write_timeout(&self, timeout: Option<std::time::Duration>) -> std::io::Result<()> {
+        match self {
+            ClientStream::Plain(s) => s.set_write_timeout(timeout),
+            ClientStream::Tls(t) => t.sock.set_write_timeout(timeout),
+        }
+    }
 }
 
 impl Read for ClientStream {
@@ -109,8 +115,25 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Wrap a connected socket in TLS, verifying against `ca_path`.
+/// Wrap a connected socket in TLS, verifying against `ca_path`
+/// (30s total handshake deadline).
 pub fn connect_tls(stream: TcpStream, ca_path: &Path, server_name: &str) -> Result<ClientStream> {
+    connect_tls_timeout(
+        stream,
+        ca_path,
+        server_name,
+        std::time::Duration::from_secs(30),
+    )
+}
+
+/// Like [`connect_tls`] with a *total* handshake deadline: a
+/// trickling peer cannot extend it byte by byte.
+pub fn connect_tls_timeout(
+    stream: TcpStream,
+    ca_path: &Path,
+    server_name: &str,
+    timeout: std::time::Duration,
+) -> Result<ClientStream> {
     let pem = std::fs::read_to_string(ca_path).map_err(|e| {
         VaziError::new(
             ErrorCode::Io,
@@ -142,11 +165,36 @@ pub fn connect_tls(stream: TcpStream, ca_path: &Path, server_name: &str) -> Resu
     let conn = rustls::ClientConnection::new(Arc::new(config), name)
         .map_err(|e| VaziError::new(ErrorCode::Io, format!("TLS setup failed: {e}")))?;
     let mut tls = rustls::StreamOwned::new(conn, stream);
-    tls.conn.complete_io(&mut tls.sock).map_err(|e| {
-        VaziError::new(
-            ErrorCode::AuthenticationFailed,
-            format!("TLS handshake/verification failed for {server_name}: {e}"),
-        )
+    // Total handshake deadline via watchdog shutdown (per-read
+    // timeouts alone let a trickling peer extend it indefinitely;
+    // a manual loop diverges from complete_io semantics).
+    let _ = tls.sock.set_read_timeout(Some(timeout));
+    let _ = tls.sock.set_write_timeout(Some(timeout));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let Ok(watchdog_sock) = tls.sock.try_clone() {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(timeout);
+            if !done.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = watchdog_sock.shutdown(std::net::Shutdown::Both);
+            }
+        });
+    }
+    let started = std::time::Instant::now();
+    let result = tls.conn.complete_io(&mut tls.sock);
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    result.map_err(|e| {
+        if started.elapsed() >= timeout {
+            VaziError::new(
+                ErrorCode::Io,
+                format!("TLS handshake with {server_name} timed out after {timeout:?}"),
+            )
+        } else {
+            VaziError::new(
+                ErrorCode::AuthenticationFailed,
+                format!("TLS handshake/verification failed for {server_name}: {e}"),
+            )
+        }
     })?;
     Ok(ClientStream::Tls(Box::new(tls)))
 }

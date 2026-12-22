@@ -308,6 +308,12 @@ pub struct ClusterConfig {
     /// Ack semantics never change: a write is acknowledged only
     /// after majority fsync + apply, batched or not.
     pub group_commit_window_ms: u64,
+    /// Largest streamed snapshot envelope this node will receive
+    /// (disk-fill guard, checked at `InstallSnapshotBegin` before
+    /// any bytes are written). Default 64 GiB. `0` disables the cap
+    /// (explicit operator opt-out; a peer can then fill the disk
+    /// with one announced transfer).
+    pub max_snapshot_bytes: u64,
 }
 
 impl std::fmt::Debug for ClusterConfig {
@@ -325,6 +331,7 @@ impl std::fmt::Debug for ClusterConfig {
             .field("protocol_min", &self.protocol_min)
             .field("protocol_max", &self.protocol_max)
             .field("group_commit_window_ms", &self.group_commit_window_ms)
+            .field("max_snapshot_bytes", &self.max_snapshot_bytes)
             .finish_non_exhaustive()
     }
 }
@@ -356,7 +363,15 @@ impl ClusterConfig {
             protocol_min: wire::PROTOCOL_MIN,
             protocol_max: wire::PROTOCOL_MAX,
             group_commit_window_ms: 0,
+            max_snapshot_bytes: snapshot::DEFAULT_MAX_SNAPSHOT_BYTES,
         }
+    }
+
+    /// Set the streamed-snapshot receive cap (see
+    /// `max_snapshot_bytes`; `0` disables it).
+    pub fn with_max_snapshot_bytes(mut self, max_snapshot_bytes: u64) -> Self {
+        self.max_snapshot_bytes = max_snapshot_bytes;
+        self
     }
 
     /// Set wire authentication from a shared secret (derived with
@@ -390,6 +405,25 @@ impl ClusterConfig {
         self.group_commit_window_ms = window_ms;
         self
     }
+}
+
+/// Prefix marking an apply error as *local* (this node's IO /
+/// resource failure) rather than a deterministic rejection of the
+/// entry. A local error must never be skipped: the entry is
+/// committed and every other node applied it, so advancing past it
+/// here would silently diverge this state machine. The node stalls
+/// apply at that index and retries (with backoff) until the local
+/// failure clears; proposers waiting on it time out ambiguously.
+/// Deterministic errors (the same rejection on every node, e.g. a
+/// SQL constraint violation) carry no prefix and are recorded as
+/// the entry's result while apply moves on. Appliers should build
+/// local errors with [`local_apply_error`].
+pub const LOCAL_APPLY_ERROR_PREFIX: &str = "VAZI-LOCAL-APPLY:";
+
+/// Build a local (retryable, never-skip) apply error; see
+/// [`LOCAL_APPLY_ERROR_PREFIX`].
+pub fn local_apply_error(message: impl std::fmt::Display) -> String {
+    format!("{LOCAL_APPLY_ERROR_PREFIX}{message}")
 }
 
 /// The replicated state machine. `apply` is called exactly in log
@@ -660,6 +694,13 @@ struct Persist {
     sync: bool,
     /// Index the log suffix starts after (latest snapshot index).
     snapshot_index: LogIndex,
+    /// Set when an IO error left the on-disk log possibly
+    /// inconsistent with `offsets`/`end` (e.g. a truncate whose
+    /// fsync failed after the file was already shortened). Every
+    /// further log mutation then fails closed until restart, when
+    /// recovery re-derives offsets from the file itself — acking
+    /// appends against a guessed offset could corrupt the log.
+    poisoned: Option<String>,
 }
 
 fn fsync_dir(dir: &Path) {
@@ -686,7 +727,11 @@ struct Recovered {
     voted_for: Option<NodeId>,
     /// Log suffix entries (index > snapshot index, contiguous).
     log: Vec<Entry>,
-    snapshot: Option<Snapshot>,
+    /// Chosen snapshot metadata only: recovery verifies every
+    /// snapshot file by streaming its checksum and loads no
+    /// payload into RAM (the payload is restored from the file,
+    /// and only cached for legacy transfer when it fits a frame).
+    snapshot: Option<SnapshotMeta>,
 }
 
 impl Persist {
@@ -705,56 +750,79 @@ impl Persist {
                 }
             }
         }
-        // Log file: recover the valid CRC prefix; a torn/corrupt
-        // tail is truncated (it was never acknowledged as fsynced).
+        // Log file: recover the valid CRC prefix, streaming frame
+        // by frame (the whole file is never materialised beside
+        // the entries themselves); a torn/corrupt tail is
+        // truncated (it was never acknowledged as fsynced).
         let log_path = dir.join("raft-log.bin");
-        let mut raw = Vec::new();
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut raw_len: u64 = 0;
+        let mut pos: u64 = 0;
         if log_path.exists() {
             let mut file =
                 File::open(&log_path).map_err(|e| format!("open {}: {e}", log_path.display()))?;
-            file.read_to_end(&mut raw)
-                .map_err(|e| format!("read log: {e}"))?;
-        }
-        let mut entries: Vec<Entry> = Vec::new();
-        let mut pos = 0usize;
-        while pos + 8 <= raw.len() {
-            let len = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
-            let crc = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().unwrap());
-            if len < 16 || pos + 8 + len > raw.len() {
-                break;
-            }
-            let payload = &raw[pos + 8..pos + 8 + len];
-            if vazi_core::crc32(payload) != crc {
-                break;
-            }
-            let entry_term = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-            let index = u64::from_le_bytes(payload[8..16].try_into().unwrap());
-            if let Some(prev) = entries.last() {
-                if index != prev.index + 1 {
+            raw_len = file.metadata().map_err(|e| format!("stat log: {e}"))?.len();
+            loop {
+                if pos + 8 > raw_len {
                     break;
                 }
-            } else if index == 0 {
-                break;
+                let mut header = [0u8; 8];
+                if file.read_exact(&mut header).is_err() {
+                    break;
+                }
+                let len = u32::from_le_bytes(header[0..4].try_into().unwrap()) as u64;
+                let crc = u32::from_le_bytes(header[4..8].try_into().unwrap());
+                // A frame holds one replicated command (bounded by
+                // the wire frame cap); a larger announced length is
+                // corruption, not an allocation request.
+                if len < 16 || len > wire::MAX_FRAME_BYTES as u64 + 16 || pos + 8 + len > raw_len {
+                    break;
+                }
+                let mut payload = vec![0u8; len as usize];
+                if file.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                if vazi_core::crc32(&payload) != crc {
+                    break;
+                }
+                let entry_term = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+                let index = u64::from_le_bytes(payload[8..16].try_into().unwrap());
+                if let Some(prev) = entries.last() {
+                    if index != prev.index + 1 {
+                        break;
+                    }
+                } else if index == 0 {
+                    break;
+                }
+                entries.push(Entry {
+                    term: entry_term,
+                    index,
+                    command: payload[16..].to_vec(),
+                });
+                pos += 8 + len;
             }
-            entries.push(Entry {
-                term: entry_term,
-                index,
-                command: payload[16..].to_vec(),
-            });
-            pos += 8 + len;
         }
-        let torn_tail = pos < raw.len();
+        let torn_tail = pos < raw_len;
 
         // Snapshots: verify every file's checksum. A corrupt
         // snapshot that the log does not cover means committed
         // state exists only in that file: fail closed rather than
         // silently rolling back.
-        let mut valid_snapshots: Vec<Snapshot> = Vec::new();
+        // Verify by streaming each envelope's checksum: only
+        // metadata is kept, so retention-sized snapshot sets do
+        // not all sit in RAM at startup.
+        let mut valid_snapshots: Vec<SnapshotMeta> = Vec::new();
         let mut corrupt_snapshot_indexes: Vec<LogIndex> = Vec::new();
-        for (index, _path) in snapshot::list_snapshots(dir) {
-            match snapshot::load_snapshot(dir, index) {
-                Ok(Some(snap)) => valid_snapshots.push(snap),
-                Ok(None) => {}
+        for (index, path) in snapshot::list_snapshots(dir) {
+            match snapshot::verify_snapshot_file(&path) {
+                Ok(meta) if meta.last_included_index == index => valid_snapshots.push(meta),
+                Ok(meta) => {
+                    eprintln!(
+                        "level=warn event=raft_snapshot_corrupt index={index} error=\"snapshot index {} does not match filename index {index}\"",
+                        meta.last_included_index
+                    );
+                    corrupt_snapshot_indexes.push(index);
+                }
                 Err(e) => {
                     eprintln!("level=warn event=raft_snapshot_corrupt index={index} error=\"{e}\"");
                     corrupt_snapshot_indexes.push(index);
@@ -768,9 +836,9 @@ impl Persist {
         // snapshot and must start exactly at snapshot+1 (or the log
         // ends at/before the snapshot, e.g. a crash between
         // installing a snapshot and truncating the old log).
-        let mut chosen: Option<Snapshot> = None;
+        let mut chosen: Option<SnapshotMeta> = None;
         for snap in valid_snapshots.into_iter().rev() {
-            let snap_index = snap.meta.last_included_index;
+            let snap_index = snap.last_included_index;
             let suffix_start = entries
                 .iter()
                 .find(|e| e.index > snap_index)
@@ -790,10 +858,7 @@ impl Persist {
                 break;
             }
         }
-        let snapshot_index = chosen
-            .as_ref()
-            .map(|s| s.meta.last_included_index)
-            .unwrap_or(0);
+        let snapshot_index = chosen.as_ref().map(|s| s.last_included_index).unwrap_or(0);
         if let Some(first) = first_log_index {
             if first > 1 && snapshot_index + 1 != first && snapshot_index < first {
                 return Err(format!(
@@ -835,6 +900,7 @@ impl Persist {
             end: 0,
             sync,
             snapshot_index,
+            poisoned: None,
         };
         // Rewrite the log file when recovery dropped a prefix
         // (snapshot installed but log not yet compacted) or a torn
@@ -843,7 +909,7 @@ impl Persist {
             || first_log_index
                 .map(|f| f != snapshot_index + 1)
                 .unwrap_or(false)
-            || (suffix.is_empty() && !raw.is_empty());
+            || (suffix.is_empty() && raw_len > 0);
         if needs_rewrite {
             persist.rewrite_log(&suffix, snapshot_index)?;
         } else {
@@ -872,46 +938,121 @@ impl Persist {
         })
     }
 
+    fn check_poisoned(&self) -> Result<(), String> {
+        match &self.poisoned {
+            Some(why) => Err(format!(
+                "raft log persistence is poisoned by an earlier IO error ({why}); \
+                 refusing further log mutation until restart re-derives offsets from disk"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn unique_tmp(&self, name: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        self.dir
+            .join(format!(".{name}.tmp-{}-{n}", std::process::id()))
+    }
+
     fn persist_state(&self, term: Term, voted_for: Option<NodeId>) -> Result<(), String> {
-        let tmp = self.dir.join("raft-state.txt.tmp");
+        let tmp = self.unique_tmp("raft-state.txt");
         let text = format!(
             "term={term}\nvoted_for={}\n",
             voted_for
                 .map(|id| id.to_string())
                 .unwrap_or_else(|| "none".to_string())
         );
-        {
-            let mut file = File::create(&tmp).map_err(|e| e.to_string())?;
-            file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-            if self.sync {
-                file.sync_all().map_err(|e| e.to_string())?;
+        let result = (|| -> Result<(), String> {
+            {
+                let mut file = File::create(&tmp).map_err(|e| e.to_string())?;
+                file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+                if self.sync {
+                    file.sync_all().map_err(|e| e.to_string())?;
+                }
             }
+            std::fs::rename(&tmp, self.dir.join("raft-state.txt")).map_err(|e| e.to_string())?;
+            if self.sync {
+                fsync_dir(&self.dir);
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
-        std::fs::rename(&tmp, self.dir.join("raft-state.txt")).map_err(|e| e.to_string())?;
-        if self.sync {
-            fsync_dir(&self.dir);
-        }
-        Ok(())
+        result
     }
 
+    /// Append entries atomically with respect to the in-memory
+    /// offsets: on any write/fsync error the file is truncated
+    /// back to its prior end and offsets/end are restored, so a
+    /// failed append leaves no partial frames for the next append
+    /// to build on. If even the rollback fails, persistence is
+    /// poisoned (see `poisoned`) and every later mutation fails
+    /// closed until restart.
     fn append_entries(&mut self, entries: &[Entry]) -> Result<(), String> {
-        for entry in entries {
-            debug_assert_eq!(
-                entry.index,
-                self.snapshot_index + self.offsets.len() as u64 + 1,
-                "append must continue the log suffix"
-            );
-            let frame = encode_frame(entry);
-            self.offsets.push(self.end);
-            self.log_file
-                .write_all(&frame)
-                .map_err(|e| format!("append log: {e}"))?;
-            self.end += frame.len() as u64;
+        self.check_poisoned()?;
+        if entries.is_empty() {
+            return Ok(());
         }
-        if self.sync && !entries.is_empty() {
+        // Validate contiguity in release too: appending at a wrong
+        // index would corrupt recovery's contiguous-prefix rule.
+        let expected_first = self.snapshot_index + self.offsets.len() as u64 + 1;
+        for (i, entry) in entries.iter().enumerate() {
+            if entry.index != expected_first + i as u64 {
+                return Err(format!(
+                    "append must continue the log suffix: expected index {}, got {}",
+                    expected_first + i as u64,
+                    entry.index
+                ));
+            }
+        }
+        let start_end = self.end;
+        let start_offsets = self.offsets.len();
+        let result = (|| -> Result<(), String> {
             self.log_file
-                .sync_all()
-                .map_err(|e| format!("fsync log: {e}"))?;
+                .seek(SeekFrom::Start(start_end))
+                .map_err(|e| format!("seek log: {e}"))?;
+            for entry in entries {
+                let frame = encode_frame(entry);
+                self.offsets.push(self.end);
+                self.log_file
+                    .write_all(&frame)
+                    .map_err(|e| format!("append log: {e}"))?;
+                self.end += frame.len() as u64;
+            }
+            if self.sync {
+                self.log_file
+                    .sync_all()
+                    .map_err(|e| format!("fsync log: {e}"))?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            // Roll back file + offsets to the pre-append state.
+            let rollback = self
+                .log_file
+                .set_len(start_end)
+                .and_then(|_| self.log_file.seek(SeekFrom::Start(start_end)))
+                .and_then(|_| {
+                    if self.sync {
+                        self.log_file.sync_all()
+                    } else {
+                        Ok(())
+                    }
+                });
+            self.offsets.truncate(start_offsets);
+            self.end = start_end;
+            match rollback {
+                Ok(()) => return Err(e),
+                Err(rb) => {
+                    self.poisoned = Some(format!("append failed ({e}); rollback failed ({rb})"));
+                    return Err(format!(
+                        "{e}; rollback of the partial append also failed ({rb}); \
+                         log persistence poisoned until restart"
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -920,6 +1061,7 @@ impl Persist {
     /// `from_index` must be after the snapshot: compacted entries
     /// are committed and can never be truncated.
     fn truncate_from(&mut self, from_index: LogIndex) -> Result<(), String> {
+        self.check_poisoned()?;
         if from_index <= self.snapshot_index {
             return Err(format!(
                 "cannot truncate at {from_index}: already compacted into snapshot {}",
@@ -931,28 +1073,46 @@ impl Persist {
             return Ok(());
         }
         let new_end = self.offsets[keep];
-        self.log_file
-            .set_len(new_end)
-            .map_err(|e| format!("truncate log: {e}"))?;
-        self.log_file
-            .seek(SeekFrom::Start(new_end))
-            .map_err(|e| e.to_string())?;
-        if self.sync {
-            self.log_file.sync_all().map_err(|e| e.to_string())?;
+        if let Err(e) = self.log_file.set_len(new_end) {
+            // The file may or may not have been shortened; offsets
+            // can no longer be trusted.
+            self.poisoned = Some(format!("truncate log set_len failed: {e}"));
+            return Err(format!(
+                "truncate log: {e}; log persistence poisoned until restart"
+            ));
         }
+        // File is shortened: make in-memory state match it before
+        // any further fallible step.
         self.offsets.truncate(keep);
         self.end = new_end;
+        let result = self.log_file.seek(SeekFrom::Start(new_end)).and_then(|_| {
+            if self.sync {
+                self.log_file.sync_all()
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = result {
+            self.poisoned = Some(format!("truncate log seek/fsync failed: {e}"));
+            return Err(format!(
+                "truncate log: {e}; log persistence poisoned until restart"
+            ));
+        }
         Ok(())
     }
 
     /// Atomically replace the log file with exactly `suffix`
     /// (entries after `snapshot_index`): temp file + fsync +
     /// rename + dir fsync. Used by compaction and snapshot install.
+    /// A failure before the rename leaves the old log untouched; a
+    /// failure after it poisons persistence (the file changed but
+    /// the in-memory handle/offsets may not have).
     fn rewrite_log(&mut self, suffix: &[Entry], snapshot_index: LogIndex) -> Result<(), String> {
-        let tmp = self.dir.join("raft-log.bin.tmp");
+        self.check_poisoned()?;
+        let tmp = self.unique_tmp("raft-log.bin");
         let mut offsets = Vec::with_capacity(suffix.len());
         let mut end = 0u64;
-        {
+        let write_result = (|| -> Result<(), String> {
             let mut file = File::create(&tmp).map_err(|e| e.to_string())?;
             for entry in suffix {
                 let frame = encode_frame(entry);
@@ -964,23 +1124,44 @@ impl Persist {
             if self.sync {
                 file.sync_all().map_err(|e| e.to_string())?;
             }
+            Ok(())
+        })();
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
-        std::fs::rename(&tmp, self.dir.join("raft-log.bin")).map_err(|e| e.to_string())?;
+        if let Err(e) = std::fs::rename(&tmp, self.dir.join("raft-log.bin")) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
         if self.sync {
             fsync_dir(&self.dir);
         }
-        self.log_file = OpenOptions::new()
+        // Past the rename the new log is live; any failure to
+        // reopen/seek poisons rather than guessing.
+        let reopen = OpenOptions::new()
             .read(true)
             .write(true)
             .open(self.dir.join("raft-log.bin"))
-            .map_err(|e| e.to_string())?;
-        self.log_file
-            .seek(SeekFrom::Start(end))
-            .map_err(|e| e.to_string())?;
-        self.offsets = offsets;
-        self.end = end;
-        self.snapshot_index = snapshot_index;
-        Ok(())
+            .and_then(|mut file| {
+                file.seek(SeekFrom::Start(end))?;
+                Ok(file)
+            });
+        match reopen {
+            Ok(file) => {
+                self.log_file = file;
+                self.offsets = offsets;
+                self.end = end;
+                self.snapshot_index = snapshot_index;
+                Ok(())
+            }
+            Err(e) => {
+                self.poisoned = Some(format!("rewrite log reopen failed: {e}"));
+                Err(format!(
+                    "rewrite log: {e}; log persistence poisoned until restart"
+                ))
+            }
+        }
     }
 }
 
@@ -1150,6 +1331,17 @@ pub(crate) struct Inner {
     /// out of order. Envelope verification only takes the registry
     /// read lock and never this mutex.
     identity_persist_lock: Mutex<()>,
+    /// Serialises membership changes end to end (learner catch-up
+    /// and config commit): two concurrent changes must never
+    /// interleave, or successive single-server configs could be
+    /// appended without the earlier one committing first.
+    membership_lock: Mutex<()>,
+    /// Peers with a background streamed-snapshot transfer in
+    /// flight (leader side). The transfer runs off
+    /// `replicate_lock` so heartbeats/commit for the rest of the
+    /// cluster are not held for its whole duration; rounds send
+    /// those peers a leadership heartbeat instead.
+    snapshot_inflight: Mutex<HashSet<NodeId>>,
     /// `Hello` negotiation records by peer id.
     peer_records: Mutex<HashMap<NodeId, PeerRecord>>,
     /// True while a background `Hello` refresh thread is running
@@ -1313,10 +1505,10 @@ impl Node {
             .map(|id| (*id, cfg.peer_addrs.get(id).cloned()))
             .collect();
         let (snapshot_index, snapshot_term, snapshot_members) = match &recovered.snapshot {
-            Some(snap) => (
-                snap.meta.last_included_index,
-                snap.meta.last_included_term,
-                snap.meta.members.clone(),
+            Some(meta) => (
+                meta.last_included_index,
+                meta.last_included_term,
+                meta.members.clone(),
             ),
             None => (0, 0, bootstrap_members),
         };
@@ -1325,26 +1517,38 @@ impl Node {
         // replays on top as commit advances. This also covers a
         // crash between persisting an installed snapshot and
         // restoring it into the state machine.
-        if let Some(snap) = &recovered.snapshot {
+        if let Some(meta) = &recovered.snapshot {
             let needs_restore = match applier.applied_index() {
-                Some(applied) => applied < snap.meta.last_included_index,
+                Some(applied) => applied < meta.last_included_index,
                 None => true,
             };
             if needs_restore {
+                // Restore from the file (streaming where the
+                // applier supports it); the payload was never
+                // loaded into RAM during recovery.
+                let path = snapshot::snapshot_path(&cfg.data_dir, meta.last_included_index);
                 applier
-                    .restore(&snap.payload, snap.meta.last_included_index)
+                    .restore_from_snapshot_file(&path, meta.last_included_index)
                     .map_err(|e| {
                         format!(
                             "restore snapshot at index {} into state machine: {e}",
-                            snap.meta.last_included_index
+                            meta.last_included_index
                         )
                     })?;
             }
         }
-        let snapshot_cache = recovered
-            .snapshot
-            .as_ref()
-            .map(|snap| (snap.meta.last_included_index, Arc::new(snap.encode())));
+        // Legacy-transfer cache only when the envelope fits one
+        // frame; larger snapshots are streamed from disk and
+        // never materialised here.
+        let snapshot_cache = recovered.snapshot.as_ref().and_then(|meta| {
+            let path = snapshot::snapshot_path(&cfg.data_dir, meta.last_included_index);
+            let len = std::fs::metadata(&path).ok()?.len();
+            if len > wire::MAX_FRAME_BYTES as u64 {
+                return None;
+            }
+            let data = std::fs::read(&path).ok()?;
+            Some((meta.last_included_index, Arc::new(data)))
+        });
         let seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
@@ -1407,6 +1611,8 @@ impl Node {
             snapshot_cache: Mutex::new(snapshot_cache),
             stream_receiver: Mutex::new(None),
             identity_persist_lock: Mutex::new(()),
+            membership_lock: Mutex::new(()),
+            snapshot_inflight: Mutex::new(HashSet::new()),
             peer_records: Mutex::new(HashMap::new()),
             hello_scheduled: AtomicBool::new(false),
             append_queue: (Mutex::new(VecDeque::new()), Condvar::new()),
@@ -1769,11 +1975,26 @@ impl Inner {
         if peer == 0 || peer == self.cfg.id {
             return;
         }
-        let mut records = self.peer_records.lock().unwrap();
         // Bound memory against hello spam from arbitrary ids in
-        // plaintext mode; real members/learners are few.
+        // plaintext mode; real members/learners are few. When
+        // full, evict a non-member/non-learner record first so
+        // spam cannot permanently block legitimate members.
+        let (members, learners) = {
+            let state = self.state.lock().unwrap();
+            (state.member_ids(), state.learners.clone())
+        };
+        let mut records = self.peer_records.lock().unwrap();
         if records.len() >= 1024 && !records.contains_key(&peer) {
-            return;
+            let evictable = records
+                .keys()
+                .find(|id| !members.contains(id) && !learners.contains(id))
+                .copied();
+            match evictable {
+                Some(id) => {
+                    records.remove(&id);
+                }
+                None => return,
+            }
         }
         let previous = records.get(&peer).map(|record| record.protocol);
         if previous != Some(protocol) {
@@ -1823,28 +2044,49 @@ impl Inner {
         Duration::from_millis(self.cfg.election_timeout_min_ms + offset)
     }
 
-    fn persist_state_locked(&self, state: &State) {
+    /// Persist term/voted_for; `false` on IO failure. Callers
+    /// must not answer/act on the new term or vote when this
+    /// fails: a crash would resurrect the old persisted state
+    /// and the node could vote twice in one term.
+    fn persist_state_locked(&self, state: &State) -> bool {
         let persist = self.persist.lock().unwrap();
-        if let Err(e) = persist.persist_state(state.current_term, state.voted_for) {
-            eprintln!(
-                "level=error event=raft_persist_state_failed node={} error=\"{e}\"",
-                self.cfg.id
-            );
+        match persist.persist_state(state.current_term, state.voted_for) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!(
+                    "level=error event=raft_persist_state_failed node={} error=\"{e}\"",
+                    self.cfg.id
+                );
+                false
+            }
         }
     }
 
     /// Step down to follower at `term` (must be >= current term).
-    /// Caller holds the state lock.
-    fn step_down(&self, state: &mut State, term: Term) {
+    /// Caller holds the state lock. Returns `false` when raising
+    /// the term could not be persisted: term/voted_for are then
+    /// reverted to the persisted values (the node still steps
+    /// down to follower) and the caller must refuse the RPC that
+    /// carried the higher term instead of acking it — acking
+    /// would let a crash resurrect the old term after this node
+    /// already recognised the new leader/candidate.
+    fn step_down(&self, state: &mut State, term: Term) -> bool {
+        let mut persisted = true;
         if term > state.current_term {
+            let (old_term, old_vote) = (state.current_term, state.voted_for);
             state.current_term = term;
             state.voted_for = None;
-            self.persist_state_locked(state);
+            if !self.persist_state_locked(state) {
+                state.current_term = old_term;
+                state.voted_for = old_vote;
+                persisted = false;
+            }
         }
         state.role = Role::Follower;
         state.leader_noop_index = 0;
         state.leader_since = None;
         self.changed.notify_all();
+        persisted
     }
 
     /// Recompute effective membership from snapshot + log config
@@ -2217,6 +2459,27 @@ impl Inner {
             {
                 replay.retain(|(sender, _), _| *sender != envelope.sender_id);
             }
+            // Bound total senders too: arbitrary sender ids (each
+            // with a valid seal in shared-secret mode, or any id
+            // in plaintext mode) must not grow this map without
+            // limit. Evict windows for senders that are not
+            // current members/learners; if it is still full of
+            // member windows, refuse the new sender.
+            const MAX_REPLAY_WINDOWS: usize = 8192;
+            if replay.len() >= MAX_REPLAY_WINDOWS
+                && !replay.contains_key(&(envelope.sender_id, envelope.boot_id))
+            {
+                let (members, learners) = {
+                    let state = self.state.lock().unwrap();
+                    (state.member_ids(), state.learners.clone())
+                };
+                replay.retain(|(sender, _), _| {
+                    members.contains(sender) || learners.contains(sender) || *sender == self.cfg.id
+                });
+                if replay.len() >= MAX_REPLAY_WINDOWS {
+                    return Err("authentication failed: too many replay windows".to_string());
+                }
+            }
             let window = replay
                 .entry((envelope.sender_id, envelope.boot_id))
                 .or_default();
@@ -2273,7 +2536,7 @@ impl Inner {
         }
         let inner = self.clone();
         std::thread::spawn(move || loop {
-            inner.apply_committed();
+            let progressed = inner.apply_committed();
             inner.apply_scheduled.store(false, Ordering::SeqCst);
             let needs_apply = {
                 let state = inner.state.lock().unwrap();
@@ -2283,6 +2546,12 @@ impl Inner {
             // if another thread already re-armed, it owns the work.
             if !needs_apply || inner.apply_scheduled.swap(true, Ordering::SeqCst) {
                 break;
+            }
+            if !progressed {
+                // Apply is stalled on a local error (see
+                // LOCAL_APPLY_ERROR_PREFIX): retry with backoff
+                // instead of spinning on the failing entry.
+                std::thread::sleep(Duration::from_millis(100));
             }
         });
     }
@@ -2598,13 +2867,23 @@ impl Inner {
             if !state.is_member(self.cfg.id) {
                 return;
             }
+            let (old_term, old_vote) = (state.current_term, state.voted_for);
             state.role = Role::Candidate;
             state.current_term += 1;
             state.voted_for = Some(self.cfg.id);
             state.leader_id = None;
             state.leader_noop_index = 0;
             state.election_deadline = Instant::now() + self.election_timeout();
-            self.persist_state_locked(&state);
+            if !self.persist_state_locked(&state) {
+                // The self-vote is not durable: do not campaign.
+                // A crash would resurrect the old term/vote and
+                // this node could vote for someone else in the
+                // term it just claimed.
+                state.role = Role::Follower;
+                state.current_term = old_term;
+                state.voted_for = old_vote;
+                return;
+            }
             (
                 state.current_term,
                 state.last_log_index(),
@@ -2909,11 +3188,24 @@ impl Inner {
     /// term (used by quorum reads) and whether the commit index
     /// moved. The caller applies newly committed entries after
     /// releasing `replicate_lock`.
-    fn replicate_all_locked(&self) -> (usize, bool) {
+    fn replicate_all_locked(self: &Arc<Self>) -> (usize, bool) {
         enum Job {
-            Append { prev_index: LogIndex, sent: usize },
-            Snapshot { index: LogIndex },
+            Append {
+                prev_index: LogIndex,
+                sent: usize,
+            },
+            Snapshot {
+                index: LogIndex,
+            },
+            /// Leadership heartbeat to a peer whose streamed
+            /// snapshot is transferring in the background: counts
+            /// as a quorum ack, never touches match/next index.
+            Heartbeat,
         }
+        // Streamed snapshots to start in the background this
+        // round: (peer, snapshot index). Started after the state
+        // lock drops, off `replicate_lock`.
+        let mut snapshot_spawns: Vec<(NodeId, LogIndex)> = Vec::new();
         let (term, rpcs) = {
             let state = self.state.lock().unwrap();
             if state.role != Role::Leader {
@@ -2971,10 +3263,34 @@ impl Inner {
                                 if file_len == 0 {
                                     return None;
                                 }
+                                // Transfer in the background: a
+                                // multi-hundred-MiB snapshot must
+                                // not hold `replicate_lock` (and
+                                // with it heartbeats/commit for
+                                // every other peer) for its whole
+                                // duration. This round sends the
+                                // peer a leadership heartbeat; the
+                                // background thread updates
+                                // match/next index on completion.
+                                let already = {
+                                    let mut inflight =
+                                        self.snapshot_inflight.lock().unwrap();
+                                    !inflight.insert(*peer)
+                                };
+                                if !already {
+                                    snapshot_spawns.push((*peer, index));
+                                }
                                 return Some((
                                     *peer,
-                                    None,
-                                    Job::Snapshot { index },
+                                    Some(Rpc::AppendEntries {
+                                        term: state.current_term,
+                                        leader_id: self.cfg.id,
+                                        prev_log_index: state.last_log_index(),
+                                        prev_log_term: state.last_log_term(),
+                                        leader_commit: state.commit_index,
+                                        entries: Vec::new(),
+                                    }),
+                                    Job::Heartbeat,
                                 ));
                             }
                             Ok(snapshot::TransferMode::LegacySingleFrame) => {
@@ -3030,6 +3346,50 @@ impl Inner {
                 .collect();
             (state.current_term, rpcs)
         };
+        for (peer, index) in snapshot_spawns {
+            let inner = self.clone();
+            std::thread::spawn(move || {
+                let result = inner.send_snapshot_streamed(peer, term, index);
+                inner.snapshot_inflight.lock().unwrap().remove(&peer);
+                match result {
+                    Ok(RpcResponse::Snapshot {
+                        term: resp_term,
+                        success,
+                    }) => {
+                        let mut commit_advanced = false;
+                        {
+                            let mut state = inner.state.lock().unwrap();
+                            if resp_term > term && resp_term > state.current_term {
+                                inner.step_down(&mut state, resp_term);
+                                state.leader_id = None;
+                            } else if success
+                                && state.role == Role::Leader
+                                && state.current_term == term
+                            {
+                                state.peer_ack_at.insert(peer, Instant::now());
+                                let current = state.match_index.get(&peer).copied().unwrap_or(0);
+                                if index > current {
+                                    state.match_index.insert(peer, index);
+                                }
+                                let next = state.next_index.get(&peer).copied().unwrap_or(1);
+                                state.next_index.insert(peer, next.max(index + 1));
+                                commit_advanced = inner.advance_commit_locked(&mut state);
+                            }
+                        }
+                        if commit_advanced {
+                            inner.schedule_apply();
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        eprintln!(
+                            "level=warn event=raft_snapshot_stream_failed node={} peer={peer} index={index} error=\"{e}\"",
+                            inner.cfg.id
+                        );
+                    }
+                }
+            });
+        }
         if rpcs.is_empty() {
             // Single-member cluster: our own match index is a
             // majority, so commit can advance with no RPCs.
@@ -3044,13 +3404,13 @@ impl Inner {
                     .map(|(peer, rpc, job)| {
                         let timeout = match job {
                             Job::Snapshot { .. } => SNAPSHOT_RPC_TIMEOUT,
-                            Job::Append { .. } => PEER_RPC_TIMEOUT,
+                            Job::Append { .. } | Job::Heartbeat => PEER_RPC_TIMEOUT,
                         };
                         scope.spawn(move || {
                             let response = match (rpc, &job) {
                                 (Some(rpc), _) => self.send_rpc_with_timeout(peer, rpc, timeout),
-                                (None, Job::Snapshot { index, .. }) => {
-                                    self.send_snapshot_streamed(peer, term, *index)
+                                (None, Job::Snapshot { .. }) => {
+                                    Err("internal: snapshot job without rpc".to_string())
                                 }
                                 (None, _) => Err("internal: job without rpc".to_string()),
                             };
@@ -3095,7 +3455,9 @@ impl Inner {
         {
             let mut state = self.state.lock().unwrap();
             if state.role != Role::Leader || state.current_term != term {
-                return (acks, false);
+                // Acks collected before a step-down must not be
+                // accepted by quorum reads.
+                return (0, false);
             }
             for (peer, job, response) in responses {
                 let resp_term = match &response {
@@ -3105,7 +3467,7 @@ impl Inner {
                 };
                 if resp_term > term {
                     self.step_down(&mut state, resp_term);
-                    return (acks, false);
+                    return (0, false);
                 }
                 if resp_term == term && state.is_member(peer) {
                     acks += 1;
@@ -3200,8 +3562,12 @@ impl Inner {
     /// safe to call from any thread after commit advances. Also
     /// triggers automatic snapshots and leader step-down after a
     /// committed self-removal.
-    fn apply_committed(&self) {
+    /// Returns whether `last_applied` advanced at all (the
+    /// background applier backs off when it did not, e.g. a local
+    /// apply error is stalling the head entry).
+    fn apply_committed(&self) -> bool {
         let _guard = self.apply_lock.lock().unwrap();
+        let applied_before = self.state.lock().unwrap().last_applied;
         loop {
             let entry = {
                 let state = self.state.lock().unwrap();
@@ -3254,6 +3620,20 @@ impl Inner {
                     .unwrap()
                     .apply(entry.index, &entry.command)
             };
+            if let Err(message) = &result {
+                if message.starts_with(LOCAL_APPLY_ERROR_PREFIX) {
+                    // Local failure (this node's IO/resources):
+                    // the entry is committed and applied
+                    // elsewhere, so skipping it would diverge
+                    // this state machine. Stall here and retry;
+                    // never record a result or advance past it.
+                    eprintln!(
+                        "level=error event=raft_apply_local_error node={} index={} error=\"{message}\"",
+                        self.cfg.id, entry.index
+                    );
+                    break;
+                }
+            }
             {
                 let mut results = self.apply_results.lock().unwrap();
                 results.insert(entry.index, result);
@@ -3310,6 +3690,7 @@ impl Inner {
                 }
             }
         }
+        self.state.lock().unwrap().last_applied > applied_before
     }
 
     /// Snapshot the state machine at `last_applied` and compact the
@@ -3773,12 +4154,24 @@ impl Inner {
             ));
         }
         if let Some(addr) = &addr {
-            if addr.parse::<std::net::SocketAddr>().is_err() {
+            // `host:port` with a DNS hostname is as valid as an IP
+            // literal: the pooled transport resolves names at
+            // connect time, and membership addresses are stored
+            // verbatim in the log/snapshot.
+            if transport::split_host_port(addr).is_err() {
                 return Err(ProposeError::Invalid(format!(
-                    "membership address {addr:?} is not a socket address"
+                    "membership address {addr:?} is not host:port"
                 )));
             }
         }
+        // One membership change at a time on this node, end to
+        // end. Without this, two concurrent changes could both
+        // pass the "previous config committed" check and append
+        // successive configs whose majorities may not overlap.
+        // (A forwarded change holds the origin node's lock while
+        // the leader holds its own; locks are per-node and the
+        // leader never calls back, so this cannot deadlock.)
+        let _membership_guard = self.membership_lock.lock().unwrap();
         let deadline = Instant::now() + timeout;
         // Retry within the deadline when an attempt races an
         // election (stale leader hint, leadership lost during
@@ -4117,7 +4510,18 @@ impl Inner {
                     if commit_advanced {
                         self.schedule_apply();
                     }
-                    if acks + 1 < majority {
+                    // Leadership must be re-confirmed after the
+                    // round, before its acks/commit are accepted:
+                    // a step-down during the round (higher term
+                    // seen) cancels the read even if a majority
+                    // acked before it.
+                    let still_leader = {
+                        let state = self.state.lock().unwrap();
+                        state.role == Role::Leader
+                            && state.current_term == term
+                            && state.is_member(self.cfg.id)
+                    };
+                    if !still_leader || acks + 1 < majority {
                         break 'attempt Err(ProposeError::LeadershipLost);
                     }
                 }
@@ -4132,11 +4536,15 @@ impl Inner {
                             state.last_applied,
                         )
                     };
-                    if last_applied >= commit_index {
-                        break 'attempt Ok(commit_index);
-                    }
+                    // Step-down cancels the read even when the
+                    // commit index is already applied: accepting
+                    // it now could serve state a newer leader has
+                    // already superseded.
                     if !still_leader {
                         break 'attempt Err(ProposeError::LeadershipLost);
+                    }
+                    if last_applied >= commit_index {
+                        break 'attempt Ok(commit_index);
                     }
                     let now = Instant::now();
                     if now >= deadline {
@@ -4242,11 +4650,35 @@ impl Inner {
                 }) {
                     break 'attempt Err(e);
                 }
-                self.applier
+                // Re-check leadership at execution time, and again
+                // after: a step-down between the quorum check and
+                // the read (or during it) cancels the result
+                // instead of serving possibly-stale state.
+                let leader_term = {
+                    let state = self.state.lock().unwrap();
+                    if state.role == Role::Leader && state.is_member(self.cfg.id) {
+                        Some(state.current_term)
+                    } else {
+                        None
+                    }
+                };
+                let Some(leader_term) = leader_term else {
+                    break 'attempt Err(ProposeError::LeadershipLost);
+                };
+                let result = self
+                    .applier
                     .lock()
                     .unwrap()
                     .read(command)
-                    .map_err(ProposeError::Apply)
+                    .map_err(ProposeError::Apply);
+                let still_leader = {
+                    let state = self.state.lock().unwrap();
+                    state.role == Role::Leader && state.current_term == leader_term
+                };
+                if !still_leader {
+                    break 'attempt Err(ProposeError::LeadershipLost);
+                }
+                result
             };
             match attempt {
                 Ok(bytes) => return Ok(bytes),
@@ -4309,17 +4741,30 @@ impl Inner {
                         granted: false,
                     };
                 }
-                if term > state.current_term {
-                    self.step_down(&mut state, term);
+                if term > state.current_term && !self.step_down(&mut state, term) {
+                    // Higher term could not be persisted: refuse
+                    // rather than vote in a term a crash would
+                    // forget.
+                    return RpcResponse::Vote {
+                        term: state.current_term,
+                        granted: false,
+                    };
                 }
                 let log_ok = last_log_term > state.last_log_term()
                     || (last_log_term == state.last_log_term()
                         && last_log_index >= state.last_log_index());
                 let can_vote = state.voted_for.is_none() || state.voted_for == Some(candidate_id);
                 if log_ok && can_vote {
+                    let old_vote = state.voted_for;
                     state.voted_for = Some(candidate_id);
+                    if !self.persist_state_locked(&state) {
+                        state.voted_for = old_vote;
+                        return RpcResponse::Vote {
+                            term: state.current_term,
+                            granted: false,
+                        };
+                    }
                     state.election_deadline = Instant::now() + self.election_timeout();
-                    self.persist_state_locked(&state);
                     RpcResponse::Vote {
                         term: state.current_term,
                         granted: true,
@@ -4374,8 +4819,18 @@ impl Inner {
                             conflict_term: 0,
                         };
                     }
-                    // Recognise the leader for this term.
-                    self.step_down(&mut state, term);
+                    // Recognise the leader for this term. If the
+                    // higher term cannot be persisted, refuse the
+                    // RPC instead of acking a leader a crash would
+                    // make us forget (and possibly vote against).
+                    if !self.step_down(&mut state, term) {
+                        return RpcResponse::Append {
+                            term: state.current_term,
+                            success: false,
+                            conflict_index: state.last_log_index() + 1,
+                            conflict_term: 0,
+                        };
+                    }
                     state.leader_id = Some(leader_id);
                     state.election_deadline = Instant::now() + self.election_timeout();
                     state.last_leader_contact = Some(Instant::now());
@@ -4390,9 +4845,21 @@ impl Inner {
                     } else {
                         (prev_log_index, prev_log_term)
                     };
+                    // Highest index this RPC actually verifies:
+                    // the prev entry (term-checked below, or the
+                    // snapshot boundary) plus the new entries it
+                    // carries. Commit must never advance past it
+                    // into a possibly-divergent local suffix the
+                    // leader has not confirmed (Raft: commit =
+                    // min(leaderCommit, index of last new entry)).
+                    let verified_up_to = entries
+                        .last()
+                        .map(|e| e.index)
+                        .unwrap_or(prev_log_index)
+                        .max(prev_log_index);
                     if entries.is_empty() && prev_log_index == state.snapshot_index {
                         // Heartbeat at/behind our snapshot boundary.
-                        let new_commit = leader_commit.min(state.last_log_index());
+                        let new_commit = leader_commit.min(verified_up_to);
                         if new_commit > state.commit_index {
                             state.commit_index = new_commit;
                             commit_advanced = true;
@@ -4429,7 +4896,23 @@ impl Inner {
                         // Append, overwriting any conflicting suffix.
                         let mut to_append: Vec<Entry> = Vec::new();
                         let mut append_error: Option<LogIndex> = None;
+                        // Entries must be a contiguous run no newer
+                        // than the leader's term; anything else is
+                        // a malformed RPC, never partially applied
+                        // past the break.
+                        for pair in entries.windows(2) {
+                            if pair[1].index != pair[0].index + 1 {
+                                append_error = Some(pair[0].index + 1);
+                                break;
+                            }
+                        }
+                        if append_error.is_none() && entries.iter().any(|e| e.term > term) {
+                            append_error = Some(prev_log_index + 1);
+                        }
                         for entry in &entries {
+                            if append_error.is_some() {
+                                break;
+                            }
                             if entry.index <= state.snapshot_index {
                                 continue;
                             }
@@ -4494,7 +4977,7 @@ impl Inner {
                                 state.log.extend(to_append);
                             }
                             self.refresh_membership(&mut state);
-                            let new_commit = leader_commit.min(state.last_log_index());
+                            let new_commit = leader_commit.min(verified_up_to);
                             if new_commit > state.commit_index {
                                 state.commit_index = new_commit;
                                 commit_advanced = true;
@@ -4756,7 +5239,19 @@ impl Inner {
                     Some("refused: stale term or leader not in current membership".to_string()),
                 );
             }
-            self.step_down(&mut state, term);
+            if !self.step_down(&mut state, term) {
+                // Higher term could not be persisted: refuse
+                // rather than ack a term a restart would forget.
+                return ack(
+                    state.current_term,
+                    false,
+                    0,
+                    Some(
+                        "refused: could not persist term/vote; refusing snapshot stream"
+                            .to_string(),
+                    ),
+                );
+            }
             state.leader_id = Some(leader_id);
             state.election_deadline = Instant::now() + self.election_timeout();
             state.last_leader_contact = Some(Instant::now());
@@ -4787,7 +5282,13 @@ impl Inner {
                 let config = snapshot::StreamReceiverConfig {
                     sync: self.cfg.sync,
                     retention: self.cfg.snapshot_retention,
-                    max_total_len: None,
+                    // Bounded by default; 0 in the cluster config
+                    // is the explicit operator opt-out.
+                    max_total_len: if self.cfg.max_snapshot_bytes == 0 {
+                        None
+                    } else {
+                        Some(self.cfg.max_snapshot_bytes)
+                    },
                 };
                 match snapshot::StreamReceiver::begin(&self.cfg.data_dir, begin, config) {
                     Ok((receiver, resume)) => {
@@ -4938,6 +5439,19 @@ impl Inner {
         let last_included_index = meta.last_included_index;
         let last_included_term = meta.last_included_term;
         let _apply_guard = self.apply_lock.lock().unwrap();
+        // Re-check under the apply lock: commit may have advanced
+        // past this snapshot while it streamed/decoded, and
+        // restoring it now would roll the state machine back over
+        // newer committed entries.
+        {
+            let state = self.state.lock().unwrap();
+            if last_included_index <= state.commit_index {
+                if last_included_index > state.snapshot_index {
+                    let _ = std::fs::remove_file(path);
+                }
+                return true;
+            }
+        }
         let previous_snapshot_index = self.state.lock().unwrap().snapshot_index;
         if let Err(e) = self
             .applier
@@ -5015,7 +5529,12 @@ impl Inner {
                     success: false,
                 };
             }
-            self.step_down(&mut state, term);
+            if !self.step_down(&mut state, term) {
+                return RpcResponse::Snapshot {
+                    term: state.current_term,
+                    success: false,
+                };
+            }
             state.leader_id = Some(leader_id);
             state.election_deadline = Instant::now() + self.election_timeout();
             state.last_leader_contact = Some(Instant::now());
@@ -5061,6 +5580,18 @@ impl Inner {
         // restoring at startup; if restore fails, remove the file
         // again so it cannot poison a later restart.
         let _apply_guard = self.apply_lock.lock().unwrap();
+        // Re-check after decode under the apply lock: commit may
+        // have advanced past this snapshot while it decoded, and
+        // restoring it now would roll back newer committed state.
+        {
+            let state = self.state.lock().unwrap();
+            if last_included_index <= state.commit_index {
+                return RpcResponse::Snapshot {
+                    term: state.current_term,
+                    success: true,
+                };
+            }
+        }
         let previous_snapshot_index = self.state.lock().unwrap().snapshot_index;
         if let Err(e) = snapshot::store_snapshot(
             &self.cfg.data_dir,
@@ -5242,5 +5773,358 @@ mod compat_config_tests {
         for cut in 0..encoded.len() {
             assert!(decode_batch(&encoded[..cut]).is_err(), "cut {cut}");
         }
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    //! Regression tests for the 2026-12-22 full-review fixes:
+    //! follower commit bound, persist-failure gating, snapshot
+    //! install recheck, local apply-error stall, quorum-read
+    //! step-down, membership serialisation + hostname addresses.
+    use super::*;
+    use crate::transport::Transport;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    #[derive(Default)]
+    struct CountingApplier {
+        restores: Arc<AtomicUsize>,
+        fail_local: Arc<AtomicBool>,
+        applied: Arc<Mutex<Vec<LogIndex>>>,
+    }
+
+    impl Applier for CountingApplier {
+        fn apply(&mut self, index: LogIndex, _command: &[u8]) -> Result<Vec<u8>, String> {
+            if self.fail_local.load(Ordering::SeqCst) {
+                return Err(local_apply_error("simulated local IO failure"));
+            }
+            self.applied.lock().unwrap().push(index);
+            Ok(b"ok".to_vec())
+        }
+        fn read(&mut self, _command: &[u8]) -> Result<Vec<u8>, String> {
+            Ok(b"read".to_vec())
+        }
+        fn restore(&mut self, _payload: &[u8], _index: LogIndex) -> Result<(), String> {
+            self.restores.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn restore_from_snapshot_file(
+            &mut self,
+            _path: &Path,
+            _index: LogIndex,
+        ) -> Result<(), String> {
+            self.restores.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct NullTransport;
+    impl Transport for NullTransport {
+        fn send(&self, _to: NodeId, _request: Envelope) -> Result<Envelope, String> {
+            Err("null transport".to_string())
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vazi-consensus-regression-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn start(tag: &str, transport: Arc<dyn Transport>) -> (Node, PathBuf, CountingApplier) {
+        let dir = temp_dir(tag);
+        let applier = CountingApplier::default();
+        let handles = CountingApplier {
+            restores: applier.restores.clone(),
+            fail_local: applier.fail_local.clone(),
+            applied: applier.applied.clone(),
+        };
+        let mut cfg = ClusterConfig::new(2, vec![1, 2, 3], dir.clone());
+        cfg.election_timeout_min_ms = 60_000;
+        cfg.election_timeout_max_ms = 61_000;
+        cfg.heartbeat_ms = 60_000;
+        let node = Node::start(cfg, transport, Box::new(applier)).unwrap();
+        (node, dir, handles)
+    }
+
+    fn entry(term: Term, index: LogIndex) -> Entry {
+        Entry {
+            term,
+            index,
+            command: format!("cmd{index}").into_bytes(),
+        }
+    }
+
+    #[test]
+    fn follower_heartbeat_never_commits_divergent_suffix() {
+        let (node, dir, _h) = start("commit-bound", Arc::new(NullTransport));
+        node.inner
+            .persist
+            .lock()
+            .unwrap()
+            .append_entries(&[
+                entry(1, 1),
+                entry(1, 2),
+                entry(1, 3),
+                entry(2, 4),
+                entry(2, 5),
+                entry(2, 6),
+            ])
+            .unwrap();
+        {
+            let mut state = node.inner.state.lock().unwrap();
+            state.current_term = 3;
+            state.role = Role::Follower;
+            // Divergent suffix: entries 4..=6 are ours alone.
+            state.log = vec![
+                entry(1, 1),
+                entry(1, 2),
+                entry(1, 3),
+                entry(2, 4),
+                entry(2, 5),
+                entry(2, 6),
+            ];
+            state.commit_index = 3;
+            state.last_applied = 3;
+        }
+        // Heartbeat verifies only prev=3; leader_commit=6 must not
+        // commit our divergent 4..=6.
+        let resp = node.inner.handle_rpc(Rpc::AppendEntries {
+            term: 3,
+            leader_id: 1,
+            prev_log_index: 3,
+            prev_log_term: 1,
+            leader_commit: 6,
+            entries: Vec::new(),
+        });
+        assert!(matches!(resp, RpcResponse::Append { success: true, .. }));
+        assert_eq!(node.inner.state.lock().unwrap().commit_index, 3);
+        // With one real new entry at 4, commit may reach 4 only.
+        let resp = node.inner.handle_rpc(Rpc::AppendEntries {
+            term: 3,
+            leader_id: 1,
+            prev_log_index: 3,
+            prev_log_term: 1,
+            leader_commit: 6,
+            entries: vec![entry(3, 4)],
+        });
+        assert!(matches!(resp, RpcResponse::Append { success: true, .. }));
+        assert_eq!(node.inner.state.lock().unwrap().commit_index, 4);
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn persist_failure_refuses_vote_and_term_bump() {
+        let (node, dir, _h) = start("persist-fail", Arc::new(NullTransport));
+        {
+            let mut state = node.inner.state.lock().unwrap();
+            state.current_term = 2;
+            state.role = Role::Follower;
+        }
+        // Make term/vote persistence fail: raft-state.txt is a
+        // directory, so the atomic rename over it fails (works
+        // even as root, unlike permission bits).
+        {
+            let state_path = dir.join("raft-state.txt");
+            let _ = std::fs::remove_file(&state_path);
+            std::fs::create_dir_all(&state_path).unwrap();
+            let resp = node.inner.handle_rpc(Rpc::RequestVote {
+                term: 5,
+                candidate_id: 1,
+                last_log_index: 0,
+                last_log_term: 0,
+            });
+            let _ = std::fs::remove_dir_all(&state_path);
+            assert!(
+                matches!(resp, RpcResponse::Vote { granted: false, .. }),
+                "vote must be refused when term/vote cannot persist: {resp:?}"
+            );
+            assert_eq!(node.inner.state.lock().unwrap().current_term, 2);
+        }
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn streamed_snapshot_covered_by_commit_is_not_restored() {
+        let (node, dir, h) = start("snap-recheck", Arc::new(NullTransport));
+        {
+            let mut state = node.inner.state.lock().unwrap();
+            state.commit_index = 10;
+            state.last_applied = 10;
+        }
+        let meta = SnapshotMeta {
+            last_included_index: 5,
+            last_included_term: 1,
+            members: vec![(1, None), (2, None), (3, None)],
+        };
+        let path = dir.join("snapshot-5.snap");
+        std::fs::write(&path, b"stale").unwrap();
+        assert!(node.inner.install_streamed_snapshot(&meta, &path));
+        assert_eq!(
+            h.restores.load(Ordering::SeqCst),
+            0,
+            "stale snapshot restored"
+        );
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn local_apply_error_stalls_instead_of_skipping() {
+        let (node, dir, h) = start("apply-stall", Arc::new(NullTransport));
+        {
+            let mut state = node.inner.state.lock().unwrap();
+            state.log = vec![entry(1, 1)];
+            state.commit_index = 1;
+            state.last_applied = 0;
+        }
+        h.fail_local.store(true, Ordering::SeqCst);
+        assert!(
+            !node.inner.apply_committed(),
+            "local error must not advance"
+        );
+        assert_eq!(node.inner.state.lock().unwrap().last_applied, 0);
+        h.fail_local.store(false, Ordering::SeqCst);
+        assert!(node.inner.apply_committed());
+        assert_eq!(node.inner.state.lock().unwrap().last_applied, 1);
+        assert_eq!(*h.applied.lock().unwrap(), vec![1]);
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    struct HigherTermTransport;
+    impl Transport for HigherTermTransport {
+        fn send(&self, to: NodeId, request: Envelope) -> Result<Envelope, String> {
+            Envelope::response(
+                None,
+                to,
+                1,
+                &request,
+                &RpcResponse::Append {
+                    term: 99,
+                    success: true,
+                    conflict_index: 0,
+                    conflict_term: 0,
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn quorum_read_cancelled_by_step_down_during_round() {
+        let (node, dir, _h) = start("quorum-stepdown", Arc::new(HigherTermTransport));
+        {
+            let mut state = node.inner.state.lock().unwrap();
+            state.role = Role::Leader;
+            state.current_term = 5;
+            state.commit_index = 0;
+            state.last_applied = 0;
+        }
+        let result = node.read(b"select", Duration::from_millis(800));
+        // The read retries after step-down and then fails as
+        // not-leader: either way it must not serve the read.
+        assert!(
+            matches!(
+                result,
+                Err(ProposeError::LeadershipLost) | Err(ProposeError::NotLeader { .. })
+            ),
+            "step-down during quorum round must cancel read: {result:?}"
+        );
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    struct SlowForwardTransport {
+        intervals: Arc<Mutex<Vec<(Instant, Instant)>>>,
+    }
+    impl Transport for SlowForwardTransport {
+        fn send(&self, _to: NodeId, request: Envelope) -> Result<Envelope, String> {
+            // Only membership forwards count (hello refresh also
+            // uses this transport).
+            if !matches!(request.open_request(None), Ok(Rpc::ClientMembership { .. })) {
+                return Err("not membership".to_string());
+            }
+            let begin = Instant::now();
+            std::thread::sleep(Duration::from_millis(250));
+            self.intervals.lock().unwrap().push((begin, Instant::now()));
+            Err("forward failed".to_string())
+        }
+    }
+
+    #[test]
+    fn membership_changes_serialise_and_hostname_accepted() {
+        let intervals = Arc::new(Mutex::new(Vec::new()));
+        let transport = Arc::new(SlowForwardTransport {
+            intervals: intervals.clone(),
+        });
+        let (node, dir, _h) = start("membership", transport);
+        {
+            let mut state = node.inner.state.lock().unwrap();
+            state.role = Role::Follower;
+            state.leader_id = Some(1);
+        }
+        let n1 = node.clone();
+        let t1 = std::thread::spawn(move || {
+            n1.add_member(
+                9,
+                Some("node9.example:7654".to_string()),
+                Duration::from_secs(5),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let n2 = node.clone();
+        let t2 = std::thread::spawn(move || {
+            n2.add_member(
+                10,
+                Some("node10.example:7654".to_string()),
+                Duration::from_secs(5),
+            )
+        });
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        // Hostname addresses pass validation (failure is the
+        // forward, not address parsing).
+        for r in [&r1, &r2] {
+            assert!(
+                !matches!(r, Err(ProposeError::Invalid(m)) if m.contains("host:port")),
+                "hostname membership address rejected: {r:?}"
+            );
+        }
+        let intervals = intervals.lock().unwrap();
+        assert_eq!(intervals.len(), 2);
+        assert!(
+            intervals[0].1 <= intervals[1].0,
+            "membership changes overlapped: {intervals:?}"
+        );
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn append_entries_rejects_noncontiguous_without_moving_offsets() {
+        let dir = temp_dir("persist-atomic");
+        let recovered = Persist::open(&dir, true).unwrap();
+        let mut persist = recovered.persist;
+        persist.append_entries(&[entry(1, 1)]).unwrap();
+        let end_before = persist.end;
+        let offsets_before = persist.offsets.clone();
+        // Gap at index 3 (expected 2): rejected, nothing moves.
+        assert!(persist.append_entries(&[entry(1, 3)]).is_err());
+        assert_eq!(persist.end, end_before);
+        assert_eq!(persist.offsets, offsets_before);
+        // Poisoned persistence fails closed.
+        persist.poisoned = Some("simulated".to_string());
+        assert!(persist.append_entries(&[entry(1, 2)]).is_err());
+        drop(persist);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

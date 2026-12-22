@@ -62,7 +62,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Node TLS identity (certificate chain + key)
@@ -599,6 +599,65 @@ impl std::fmt::Debug for TlsTransportConfig {
     }
 }
 
+/// Drive a rustls handshake to completion under a *total*
+/// deadline. `complete_io` with a per-read socket timeout lets a
+/// trickling peer extend the handshake indefinitely, and a manual
+/// read/write loop diverges from `complete_io` semantics (e.g.
+/// the server must still read and validate the client's final
+/// flight after its own `is_handshaking` drops). So keep
+/// `complete_io` and enforce the total bound with a watchdog that
+/// shuts the socket down at the deadline.
+fn complete_handshake<C>(
+    conn: &mut C,
+    sock: &mut TcpStream,
+    timeout: Duration,
+) -> Result<(), String>
+where
+    C: HandshakeConn,
+{
+    let _ = sock.set_read_timeout(Some(timeout));
+    let _ = sock.set_write_timeout(Some(timeout));
+    let done = Arc::new(AtomicBool::new(false));
+    if let Ok(watchdog_sock) = sock.try_clone() {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(timeout);
+            if !done.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = watchdog_sock.shutdown(Shutdown::Both);
+            }
+        });
+    }
+    let started = Instant::now();
+    let result = conn.hs_complete_io(sock);
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if started.elapsed() >= timeout {
+                Err(format!("TLS handshake timed out after {timeout:?}"))
+            } else {
+                Err(format!("TLS handshake: {e}"))
+            }
+        }
+    }
+}
+
+trait HandshakeConn {
+    fn hs_complete_io(&mut self, sock: &mut TcpStream) -> io::Result<()>;
+}
+
+macro_rules! handshake_conn {
+    ($t:ty) => {
+        impl HandshakeConn for $t {
+            fn hs_complete_io(&mut self, sock: &mut TcpStream) -> io::Result<()> {
+                self.complete_io(sock).map(|_| ())
+            }
+        }
+    };
+}
+handshake_conn!(ClientConnection);
+handshake_conn!(ServerConnection);
+
 /// Persistent pooled mTLS transport implementing [`Transport`]:
 /// DNS hostnames, connection reuse, per-peer caps, reconnect
 /// backoff (from [`ConnectionPool`]) plus mandatory mutual TLS with
@@ -628,13 +687,12 @@ impl TlsPooledTransport {
             let conn = ClientConnection::new(client_config.clone(), server_name)
                 .map_err(|e| format!("TLS setup for node {to}: {e}"))?;
             let mut stream = StreamOwned::new(conn, sock);
-            let handshake = connector_config.handshake_timeout;
-            let _ = stream.sock.set_read_timeout(Some(handshake));
-            let _ = stream.sock.set_write_timeout(Some(handshake));
-            stream
-                .conn
-                .complete_io(&mut stream.sock)
-                .map_err(|e| format!("TLS handshake with node {to} ({addr}): {e}"))?;
+            complete_handshake(
+                &mut stream.conn,
+                &mut stream.sock,
+                connector_config.handshake_timeout,
+            )
+            .map_err(|e| format!("TLS handshake with node {to} ({addr}): {e}"))?;
             let stream = TlsStream {
                 inner: TlsConn::Client(stream),
             };
@@ -738,14 +796,10 @@ pub fn serve_tls_handler_until(
         error_sender_id,
         shutdown,
         move |sock| {
-            let _ = sock.set_read_timeout(Some(handshake_timeout));
-            let _ = sock.set_write_timeout(Some(handshake_timeout));
             let conn =
                 ServerConnection::new(tls_config.clone()).map_err(|e| format!("TLS setup: {e}"))?;
             let mut stream = StreamOwned::new(conn, sock);
-            stream
-                .conn
-                .complete_io(&mut stream.sock)
+            complete_handshake(&mut stream.conn, &mut stream.sock, handshake_timeout)
                 .map_err(|e| format!("TLS handshake failed: {e}"))?;
             let stream = TlsStream {
                 inner: TlsConn::Server(stream),

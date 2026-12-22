@@ -627,15 +627,24 @@ pub fn eval(
                     Value::Float64(x) => Ok(Value::Float64(-x)),
                     Value::Float32(x) => Ok(Value::Float32(-x)),
                     Value::Interval(iv) => Ok(Value::Interval(Interval {
-                        months: -iv.months,
-                        micros: -iv.micros,
+                        months: iv
+                            .months
+                            .checked_neg()
+                            .ok_or_else(|| VaziError::invalid("interval overflow"))?,
+                        micros: iv
+                            .micros
+                            .checked_neg()
+                            .ok_or_else(|| VaziError::invalid("interval overflow"))?,
                     })),
-                    Value::Length(q) => Ok(Value::Length(neg_quantity(q))),
-                    Value::Weight(q) => Ok(Value::Weight(neg_quantity(q))),
-                    Value::Temperature(q) => Ok(Value::Temperature(neg_quantity(q))),
-                    Value::Duration(q) => Ok(Value::Duration(neg_quantity(q))),
+                    Value::Length(q) => Ok(Value::Length(neg_quantity(q)?)),
+                    Value::Weight(q) => Ok(Value::Weight(neg_quantity(q)?)),
+                    Value::Temperature(q) => Ok(Value::Temperature(neg_quantity(q)?)),
+                    Value::Duration(q) => Ok(Value::Duration(neg_quantity(q)?)),
                     Value::Decimal(d) => Ok(Value::Decimal(Decimal {
-                        scaled: -d.scaled,
+                        scaled: d
+                            .scaled
+                            .checked_neg()
+                            .ok_or_else(|| VaziError::invalid("decimal overflow"))?,
                         scale: d.scale,
                     })),
                     other => Err(VaziError::new(
@@ -999,14 +1008,43 @@ pub fn eval(
     }
 }
 
-fn neg_quantity(q: Quantity) -> Quantity {
-    Quantity {
+fn neg_quantity(q: Quantity) -> Result<Quantity> {
+    Ok(Quantity {
         amount: Decimal {
-            scaled: -q.amount.scaled,
+            scaled: q
+                .amount
+                .scaled
+                .checked_neg()
+                .ok_or_else(|| VaziError::invalid("quantity overflow"))?,
             scale: q.amount.scale,
         },
         unit: q.unit,
+    })
+}
+
+/// Interval length in microseconds (months approximated as 30 days,
+/// as documented for timestamp arithmetic), checked: a huge
+/// interval errors instead of wrapping/panicking.
+fn interval_micros(iv: &Interval) -> Result<i64> {
+    (iv.months as i64)
+        .checked_mul(30 * 86_400_000_000)
+        .and_then(|m| iv.micros.checked_add(m))
+        .ok_or_else(|| VaziError::invalid("interval overflow"))
+}
+
+/// Cap on a single text result built by concatenation/aggregation,
+/// so `||` chains and string_agg cannot allocate without bound.
+/// (Stored values have their own record cap; this only bounds
+/// expression results, generously above the repeat/lpad cap.)
+const MAX_TEXT_RESULT_BYTES: usize = 64 * 1024 * 1024;
+
+fn check_text_len(len: usize) -> Result<()> {
+    if len > MAX_TEXT_RESULT_BYTES {
+        return Err(VaziError::invalid(format!(
+            "text result too large (over {MAX_TEXT_RESULT_BYTES} bytes)"
+        )));
     }
+    Ok(())
 }
 
 fn eval_binary(
@@ -1072,11 +1110,12 @@ fn eval_binary(
                 Ok(Value::Array(out))
             }
             (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
-            _ => Ok(Value::Text(format!(
-                "{}{}",
-                format_value(&l),
-                format_value(&r)
-            ))),
+            _ => {
+                let left = format_value(&l);
+                let right = format_value(&r);
+                check_text_len(left.len().saturating_add(right.len()))?;
+                Ok(Value::Text(format!("{left}{right}")))
+            }
         },
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
             arithmetic(op, &l, &r)
@@ -1164,14 +1203,19 @@ fn arithmetic(op: BinaryOp, l: &Value, r: &Value) -> Result<Value> {
     // Interval / temporal arithmetic.
     match (l, r) {
         (Value::Interval(a), Value::Interval(b)) => {
+            let combine = |x: i64, y: i64| -> Result<i64> {
+                match op {
+                    BinaryOp::Add => x.checked_add(y),
+                    _ => x.checked_sub(y),
+                }
+                .ok_or_else(|| VaziError::invalid("interval overflow"))
+            };
             return Ok(Value::Interval(match op {
-                BinaryOp::Add => Interval {
-                    months: a.months + b.months,
-                    micros: a.micros + b.micros,
-                },
-                BinaryOp::Sub => Interval {
-                    months: a.months - b.months,
-                    micros: a.micros - b.micros,
+                BinaryOp::Add | BinaryOp::Sub => Interval {
+                    months: combine(a.months as i64, b.months as i64).and_then(|m| {
+                        i32::try_from(m).map_err(|_| VaziError::invalid("interval overflow"))
+                    })?,
+                    micros: combine(a.micros, b.micros)?,
                 },
                 _ => {
                     return Err(VaziError::new(
@@ -1184,32 +1228,48 @@ fn arithmetic(op: BinaryOp, l: &Value, r: &Value) -> Result<Value> {
         (Value::Timestamp(t), Value::Interval(iv)) | (Value::Interval(iv), Value::Timestamp(t))
             if matches!(op, BinaryOp::Add | BinaryOp::Sub) =>
         {
-            let sign = if op == BinaryOp::Add { 1 } else { -1 };
             // Months are approximated as 30 days for timestamp arithmetic
             // (documented; interval storage keeps months exact).
-            let delta = iv.micros + iv.months as i64 * 30 * 86_400_000_000;
-            return Ok(Value::Timestamp(Timestamp(t.0 + sign * delta)));
+            let delta = interval_micros(iv)?;
+            let out = if op == BinaryOp::Add {
+                t.0.checked_add(delta)
+            } else {
+                t.0.checked_sub(delta)
+            }
+            .ok_or_else(|| VaziError::invalid("timestamp overflow"))?;
+            return Ok(Value::Timestamp(Timestamp(out)));
         }
         (Value::Timestamptz(t), Value::Interval(iv))
             if matches!(op, BinaryOp::Add | BinaryOp::Sub) =>
         {
-            let sign = if op == BinaryOp::Add { 1 } else { -1 };
-            let delta = iv.micros + iv.months as i64 * 30 * 86_400_000_000;
+            let delta = interval_micros(iv)?;
+            let micros_utc = if op == BinaryOp::Add {
+                t.micros_utc.checked_add(delta)
+            } else {
+                t.micros_utc.checked_sub(delta)
+            }
+            .ok_or_else(|| VaziError::invalid("timestamp overflow"))?;
             return Ok(Value::Timestamptz(Timestamptz {
-                micros_utc: t.micros_utc + sign * delta,
+                micros_utc,
                 offset_minutes: t.offset_minutes,
             }));
         }
         (Value::Timestamp(a), Value::Timestamp(b)) if op == BinaryOp::Sub => {
             return Ok(Value::Interval(Interval {
                 months: 0,
-                micros: a.0 - b.0,
+                micros: a
+                    .0
+                    .checked_sub(b.0)
+                    .ok_or_else(|| VaziError::invalid("interval overflow"))?,
             }));
         }
         (Value::Timestamptz(a), Value::Timestamptz(b)) if op == BinaryOp::Sub => {
             return Ok(Value::Interval(Interval {
                 months: 0,
-                micros: a.micros_utc - b.micros_utc,
+                micros: a
+                    .micros_utc
+                    .checked_sub(b.micros_utc)
+                    .ok_or_else(|| VaziError::invalid("interval overflow"))?,
             }));
         }
         _ => {}
@@ -1248,19 +1308,26 @@ fn arithmetic(op: BinaryOp, l: &Value, r: &Value) -> Result<Value> {
         }
         let b_amount = convert_quantity(b.amount, &b.unit, &a.unit)?;
         let scale = a.amount.scale.max(b_amount.scale);
-        let sa = a.amount.scaled * 10i128.pow((scale - a.amount.scale) as u32);
-        let sb = b_amount.scaled * 10i128.pow((scale - b_amount.scale) as u32);
+        let rescale = |d: Decimal| -> Result<i128> {
+            let factor = 10i128
+                .checked_pow((scale - d.scale) as u32)
+                .ok_or_else(|| VaziError::invalid("quantity overflow"))?;
+            d.scaled
+                .checked_mul(factor)
+                .ok_or_else(|| VaziError::invalid("quantity overflow"))
+        };
+        let sa = rescale(a.amount)?;
+        let sb = rescale(b_amount)?;
+        let scaled = if op == BinaryOp::Add {
+            sa.checked_add(sb)
+        } else {
+            sa.checked_sub(sb)
+        }
+        .ok_or_else(|| VaziError::invalid("quantity overflow"))?;
         return Ok(wrap_quantity(
             dim_a,
             Quantity {
-                amount: Decimal {
-                    scaled: if op == BinaryOp::Add {
-                        sa + sb
-                    } else {
-                        sa - sb
-                    },
-                    scale,
-                },
+                amount: Decimal { scaled, scale },
                 unit: a.unit.clone(),
             },
         ));
@@ -1300,8 +1367,14 @@ fn arithmetic(op: BinaryOp, l: &Value, r: &Value) -> Result<Value> {
             ));
         }
         let minor = match op {
-            BinaryOp::Add => a.minor + b.minor,
-            BinaryOp::Sub => a.minor - b.minor,
+            BinaryOp::Add => a
+                .minor
+                .checked_add(b.minor)
+                .ok_or_else(|| VaziError::invalid("money overflow"))?,
+            BinaryOp::Sub => a
+                .minor
+                .checked_sub(b.minor)
+                .ok_or_else(|| VaziError::invalid("money overflow"))?,
             _ => {
                 return Err(VaziError::new(
                     ErrorCode::TypeMismatch,
@@ -1364,23 +1437,32 @@ fn arithmetic(op: BinaryOp, l: &Value, r: &Value) -> Result<Value> {
         && !matches!(r, Value::Float64(_) | Value::Float32(_))
     {
         if let (Some(a), Some(b)) = (dec_of(l), dec_of(r)) {
+            let overflow = || VaziError::invalid("decimal overflow");
+            let pow10 = |n: u32| 10i128.checked_pow(n).ok_or_else(overflow);
             let out = match op {
                 BinaryOp::Add | BinaryOp::Sub => {
                     let scale = a.scale.max(b.scale);
-                    let sa = a.scaled * 10i128.pow((scale - a.scale) as u32);
-                    let sb = b.scaled * 10i128.pow((scale - b.scale) as u32);
+                    let sa = a
+                        .scaled
+                        .checked_mul(pow10((scale - a.scale) as u32)?)
+                        .ok_or_else(overflow)?;
+                    let sb = b
+                        .scaled
+                        .checked_mul(pow10((scale - b.scale) as u32)?)
+                        .ok_or_else(overflow)?;
                     Decimal {
                         scaled: if op == BinaryOp::Add {
-                            sa + sb
+                            sa.checked_add(sb)
                         } else {
-                            sa - sb
-                        },
+                            sa.checked_sub(sb)
+                        }
+                        .ok_or_else(overflow)?,
                         scale,
                     }
                 }
                 BinaryOp::Mul => Decimal {
-                    scaled: a.scaled * b.scaled,
-                    scale: a.scale + b.scale,
+                    scaled: a.scaled.checked_mul(b.scaled).ok_or_else(overflow)?,
+                    scale: a.scale.checked_add(b.scale).ok_or_else(overflow)?,
                 },
                 BinaryOp::Div => {
                     if b.scaled == 0 {
@@ -1388,10 +1470,16 @@ fn arithmetic(op: BinaryOp, l: &Value, r: &Value) -> Result<Value> {
                     }
                     // Result scale 6.
                     let scale = 6u8;
-                    let numerator = a.scaled * 10i128.pow((b.scale + scale) as u32);
-                    let denominator = b.scaled * 10i128.pow(a.scale as u32);
+                    let numerator = a
+                        .scaled
+                        .checked_mul(pow10(b.scale as u32 + scale as u32)?)
+                        .ok_or_else(overflow)?;
+                    let denominator = b
+                        .scaled
+                        .checked_mul(pow10(a.scale as u32)?)
+                        .ok_or_else(overflow)?;
                     Decimal {
-                        scaled: numerator / denominator,
+                        scaled: numerator.checked_div(denominator).ok_or_else(overflow)?,
                         scale,
                     }
                 }
@@ -1686,7 +1774,14 @@ fn eval_func_opts(
                     if parts.is_empty() {
                         return Ok(Value::Null);
                     }
-                    Ok(Value::Text(parts.join(delim.as_deref().unwrap_or(","))))
+                    let delim = delim.as_deref().unwrap_or(",");
+                    let total: usize = parts
+                        .iter()
+                        .map(|p| p.len())
+                        .sum::<usize>()
+                        .saturating_add(delim.len().saturating_mul(parts.len() - 1));
+                    check_text_len(total)?;
+                    Ok(Value::Text(parts.join(delim)))
                 }
                 "array_agg" => {
                     // Postgres: NULLs are included; empty input -> NULL.
@@ -1831,12 +1926,18 @@ fn eval_func_opts(
                     _ => Value::Int64(format_value(&v).chars().count() as i64),
                 },
                 _ => match v {
-                    Value::Int64(x) => Value::Int64(x.abs()),
+                    Value::Int64(x) => Value::Int64(
+                        x.checked_abs()
+                            .ok_or_else(|| VaziError::invalid("integer overflow"))?,
+                    ),
                     Value::Int32(x) => Value::Int64((x as i64).abs()),
                     Value::Float64(x) => Value::Float64(x.abs()),
                     Value::Float32(x) => Value::Float32(x.abs()),
                     Value::Decimal(d) => Value::Decimal(Decimal {
-                        scaled: d.scaled.abs(),
+                        scaled: d
+                            .scaled
+                            .checked_abs()
+                            .ok_or_else(|| VaziError::invalid("decimal overflow"))?,
                         scale: d.scale,
                     }),
                     other => {
@@ -2394,6 +2495,11 @@ fn eval_func_opts(
                     let len = int(&vals[1])?;
                     if len <= 0 {
                         return Ok(Value::Text(String::new()));
+                    }
+                    if len > 10_000_000 {
+                        return Err(VaziError::invalid(format!(
+                            "{name} result too large (over 10000000 characters)"
+                        )));
                     }
                     let len = len as usize;
                     let chars: Vec<char> = s.chars().collect();
@@ -3228,7 +3334,7 @@ fn materialize_from_function(
                     ));
                 }
                 let step = match &vals[2] {
-                    Value::Interval(iv) => iv.micros + iv.months as i64 * 30 * 86_400_000_000,
+                    Value::Interval(iv) => interval_micros(iv)?,
                     other => {
                         return Err(VaziError::new(
                             ErrorCode::TypeMismatch,
@@ -5758,7 +5864,7 @@ fn compute_windows(
                         (Value::Interval(iv), Value::Timestamp(_))
                         | (Value::Interval(iv), Value::Timestamptz(_))
                         | (Value::Interval(iv), Value::Date(_)) => {
-                            (iv.micros + iv.months as i64 * 30 * 86_400_000_000) as f64
+                            interval_micros(iv)? as f64
                         }
                         (_, Value::Date(_)) => match vazi_txn::as_f64(&off) {
                             // Integer offset on a date = days.
@@ -5816,11 +5922,9 @@ fn compute_windows(
                         Some(p.saturating_sub(offset_int(e)? as usize))
                     }
                     (FrameKind::Rows, FrameBound::Following(e)) => {
-                        let pos = p + offset_int(e)? as usize;
-                        if pos < n {
-                            Some(pos)
-                        } else {
-                            None
+                        match p.checked_add(offset_int(e)? as usize) {
+                            Some(pos) if pos < n => Some(pos),
+                            _ => None,
                         }
                     }
                     (FrameKind::Groups, FrameBound::Preceding(e)) => {
@@ -5828,11 +5932,9 @@ fn compute_windows(
                         (0..n).find(|&pos| group_ord[pos] == g)
                     }
                     (FrameKind::Groups, FrameBound::Following(e)) => {
-                        let g = group_ord[p] + offset_int(e)? as usize;
-                        if g < group_count {
-                            (0..n).find(|&pos| group_ord[pos] == g)
-                        } else {
-                            None
+                        match group_ord[p].checked_add(offset_int(e)? as usize) {
+                            Some(g) if g < group_count => (0..n).find(|&pos| group_ord[pos] == g),
+                            _ => None,
                         }
                     }
                     (FrameKind::Range, bound) => range_bound_pos(bound, true)?,
@@ -5853,7 +5955,7 @@ fn compute_windows(
                         }
                     }
                     (FrameKind::Rows, FrameBound::Following(e)) => {
-                        Some((p + offset_int(e)? as usize).min(n - 1))
+                        Some(p.saturating_add(offset_int(e)? as usize).min(n - 1))
                     }
                     (FrameKind::Groups, FrameBound::Preceding(e)) => {
                         let off = offset_int(e)? as usize;
@@ -5865,7 +5967,9 @@ fn compute_windows(
                         }
                     }
                     (FrameKind::Groups, FrameBound::Following(e)) => {
-                        let g = (group_ord[p] + offset_int(e)? as usize).min(group_count - 1);
+                        let g = group_ord[p]
+                            .saturating_add(offset_int(e)? as usize)
+                            .min(group_count - 1);
                         (0..n).rev().find(|&pos| group_ord[pos] == g)
                     }
                     (FrameKind::Range, bound) => range_bound_pos(bound, false)?,
@@ -5986,10 +6090,8 @@ fn compute_windows(
                         };
                         let target = if name == "lag" {
                             p.checked_sub(offset)
-                        } else if p + offset < n {
-                            Some(p + offset)
                         } else {
-                            None
+                            p.checked_add(offset).filter(|t| *t < n)
                         };
                         match target {
                             Some(t) => arg_at(t)?,

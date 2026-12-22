@@ -1939,6 +1939,7 @@ impl VaziDb {
         meta.schema.revision(manifest.from_revision)?;
         let now = vazi_schema::now_micros();
         let id = manifest.id.clone();
+        let backup = meta.clone();
         meta.compat.migrations.push(Migration {
             manifest,
             manifest_text: manifest_text.to_string(),
@@ -1953,7 +1954,10 @@ impl VaziDb {
             created_at_micros: now,
             updated_at_micros: now,
         });
-        self.persist_meta(&meta)?;
+        if let Err(e) = self.persist_meta(&meta) {
+            *meta = backup;
+            return Err(e);
+        }
         Ok(id)
     }
 
@@ -1999,10 +2003,15 @@ impl VaziDb {
         let result = f(&mut meta, &mut migration);
         meta.compat.migrations.insert(pos, migration);
         match result {
-            Ok(out) => {
-                self.persist_meta(&meta)?;
-                Ok(out)
-            }
+            Ok(out) => match self.persist_meta(&meta) {
+                Ok(()) => Ok(out),
+                Err(e) => {
+                    // Persist failed: memory must not diverge from
+                    // the persisted state.
+                    *meta = backup;
+                    Err(e)
+                }
+            },
             Err(e) => {
                 *meta = backup;
                 Err(e)
@@ -2567,6 +2576,7 @@ impl VaziDb {
         let new_index_ids: Vec<u64>;
         {
             let mut meta = self.meta.lock().unwrap();
+            let backup = meta.clone();
             let pos = meta
                 .compat
                 .migrations
@@ -2615,9 +2625,15 @@ impl VaziDb {
             old_index_ids = Vec::new();
             new_index_ids = meta.catalog.indexes.iter().map(|i| i.id).collect();
             meta.compat.migrations.insert(pos, migration);
-            result?;
+            if let Err(e) = result {
+                *meta = backup;
+                return Err(e);
+            }
             vazi_core::fault_point("migration_activation_before_persist");
-            self.persist_meta(&meta)?;
+            if let Err(e) = self.persist_meta(&meta) {
+                *meta = backup;
+                return Err(e);
+            }
         }
         let _ = old_index_ids;
         let _ = new_index_ids;
@@ -2681,6 +2697,7 @@ impl VaziDb {
             ));
         }
         let mut meta = self.meta.lock().unwrap();
+        let backup = meta.clone();
         let rev = meta.schema.revision(revision)?.clone();
         if rev.status == RevisionStatus::Active {
             return Err(VaziError::new(
@@ -2723,20 +2740,27 @@ impl VaziDb {
                 ));
             }
         }
-        meta.schema
-            .set_revision_status(revision, RevisionStatus::Retired)?;
-        if let Some(mid) = migration_id {
-            if let Some(migration) = meta.compat.migration_mut(mid) {
-                // BLOCKED -> RETIRED and SERVING/DRAINING -> RETIRED are
-                // both in the transition table.
-                transition(
-                    migration,
-                    MigrationState::Retired,
-                    &format!("revision {} retired", revision.0),
-                )?;
+        let result = (|| -> Result<()> {
+            meta.schema
+                .set_revision_status(revision, RevisionStatus::Retired)?;
+            if let Some(mid) = migration_id {
+                if let Some(migration) = meta.compat.migration_mut(mid) {
+                    // BLOCKED -> RETIRED and SERVING/DRAINING -> RETIRED are
+                    // both in the transition table.
+                    transition(
+                        migration,
+                        MigrationState::Retired,
+                        &format!("revision {} retired", revision.0),
+                    )?;
+                }
             }
+            self.persist_meta(&meta)
+        })();
+        if let Err(e) = result {
+            *meta = backup;
+            return Err(e);
         }
-        self.persist_meta(&meta)
+        Ok(())
     }
 
     /// Rollback: verified-inverse only, no active new-revision leases,
@@ -2841,6 +2865,7 @@ impl VaziDb {
         }
         {
             let mut meta = self.meta.lock().unwrap();
+            let backup = meta.clone();
             let pos = meta
                 .compat
                 .migrations
@@ -2884,8 +2909,14 @@ impl VaziDb {
                 )
             })();
             meta.compat.migrations.insert(pos, migration);
-            result?;
-            self.persist_meta(&meta)?;
+            if let Err(e) = result {
+                *meta = backup;
+                return Err(e);
+            }
+            if let Err(e) = self.persist_meta(&meta) {
+                *meta = backup;
+                return Err(e);
+            }
         }
         self.sync_indexes();
         self.migration(id)

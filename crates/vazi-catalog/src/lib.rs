@@ -116,7 +116,7 @@ impl SqlType {
     pub fn encode(&self) -> String {
         match self {
             SqlType::Decimal { precision, scale } => format!("DECIMAL:{precision}:{scale}"),
-            SqlType::Money { currency } => format!("MONEY:{currency}"),
+            SqlType::Money { currency } => format!("MONEY:{}", escape(currency)),
             SqlType::Varchar(n) => format!("VARCHAR:{n}"),
             SqlType::Array(inner) => format!("ARRAY<{}>", inner.encode()),
             SqlType::Enum(labels) => format!(
@@ -127,10 +127,10 @@ impl SqlType {
                     .collect::<Vec<_>>()
                     .join("|")
             ),
-            SqlType::Length(u) => format!("LENGTH:{u}"),
-            SqlType::Weight(u) => format!("WEIGHT:{u}"),
-            SqlType::Temperature(u) => format!("TEMPERATURE:{u}"),
-            SqlType::Duration(u) => format!("DURATION:{u}"),
+            SqlType::Length(u) => format!("LENGTH:{}", escape(u)),
+            SqlType::Weight(u) => format!("WEIGHT:{}", escape(u)),
+            SqlType::Temperature(u) => format!("TEMPERATURE:{}", escape(u)),
+            SqlType::Duration(u) => format!("DURATION:{}", escape(u)),
             SqlType::Vector(Some(n)) => format!("VECTOR:{n}"),
             SqlType::Vector(None) => "VECTOR".into(),
             other => other.display(),
@@ -174,7 +174,7 @@ impl SqlType {
                     }
                 } else if let Some(cur) = other.strip_prefix("MONEY:") {
                     SqlType::Money {
-                        currency: cur.to_string(),
+                        currency: unescape(cur),
                     }
                 } else if let Some(n) = other.strip_prefix("VARCHAR:") {
                     SqlType::Varchar(
@@ -189,13 +189,13 @@ impl SqlType {
                 } else if let Some(labels) = other.strip_prefix("ENUM:") {
                     SqlType::Enum(labels.split('|').map(unescape).collect())
                 } else if let Some(u) = other.strip_prefix("LENGTH:") {
-                    SqlType::Length(u.to_string())
+                    SqlType::Length(unescape(u))
                 } else if let Some(u) = other.strip_prefix("WEIGHT:") {
-                    SqlType::Weight(u.to_string())
+                    SqlType::Weight(unescape(u))
                 } else if let Some(u) = other.strip_prefix("TEMPERATURE:") {
-                    SqlType::Temperature(u.to_string())
+                    SqlType::Temperature(unescape(u))
                 } else if let Some(u) = other.strip_prefix("DURATION:") {
-                    SqlType::Duration(u.to_string())
+                    SqlType::Duration(unescape(u))
                 } else if let Some(n) = other.strip_prefix("VECTOR:") {
                     SqlType::Vector(Some(
                         n.parse()
@@ -669,10 +669,15 @@ impl Catalog {
                 .filter(|t| in_schema(&t.name))
                 .map(|t| t.name.clone())
                 .collect();
+            // Dependent views go first (in-schema or referencing a
+            // table being dropped), or drop_table's dependency check
+            // would leave the table behind in a dropped schema.
+            self.views.retain(|v| {
+                !in_schema(&v.name) && !names.iter().any(|t| view_references_table(&v.sql, t))
+            });
             for table_name in names {
                 let _ = self.drop_table(&table_name);
             }
-            self.views.retain(|v| !in_schema(&v.name));
             self.functions.retain(|f| !in_schema(&f.name));
             self.procedures.retain(|p| !in_schema(&p.name));
             self.sequences.retain(|s| !in_schema(&s.name));
@@ -1113,14 +1118,40 @@ impl Catalog {
     }
 
     pub fn drop_table(&mut self, name: &str) -> Result<TableDef> {
-        let table_id = self.table(name).map(|t| t.id).ok_or_else(|| {
-            VaziError::new(
-                ErrorCode::UndefinedTable,
-                format!("table {name} does not exist"),
-            )
-        })?;
+        let (table_id, stored_name) = self
+            .table(name)
+            .map(|t| (t.id, t.name.clone()))
+            .ok_or_else(|| {
+                VaziError::new(
+                    ErrorCode::UndefinedTable,
+                    format!("table {name} does not exist"),
+                )
+            })?;
+        // A view whose SQL references this table blocks the drop
+        // (RESTRICT semantics): silently keeping the view would
+        // leave a dangling definition that fails/panics on use.
+        // Drop the view first, or DROP SCHEMA .. CASCADE.
+        if let Some(view) = self
+            .views
+            .iter()
+            .find(|v| view_references_table(&v.sql, &stored_name))
+        {
+            return Err(VaziError::new(
+                ErrorCode::ConstraintViolation,
+                format!(
+                    "cannot drop table {stored_name}: view {} depends on it (drop the view first)",
+                    view.name
+                ),
+            ));
+        }
         let pos = self.tables.iter().position(|t| t.id == table_id).unwrap();
         let table = self.tables.remove(pos);
+        // Partition links involving the dropped table (as parent or
+        // child) must not dangle: a stale child id makes parent
+        // scans look up a missing table. Children survive as plain
+        // tables; the parent survives without the dropped child.
+        self.partitions
+            .retain(|part| part.parent_table_id != table.id && part.child_table_id != table.id);
         self.indexes.retain(|i| i.table_id != table.id);
         self.vector_indexes.retain(|v| v.table_id != table.id);
         self.policies.retain(|p| p.table_id != table.id);
@@ -1720,7 +1751,19 @@ impl Catalog {
                     u8::from(c.unique),
                     u8::from(c.dropped),
                     default,
-                    c.default_expr.as_deref().unwrap_or("-"),
+                    // default_expr is written raw only when the
+                    // space-separated format can represent it (no
+                    // whitespace, not the "-" sentinel, non-empty);
+                    // otherwise "-" here plus an escaped `columndef`
+                    // extension line below. A sequence name with a
+                    // space in nextval:<seq> used to corrupt the
+                    // whole catalog line and fail reopen.
+                    c.default_expr
+                        .as_deref()
+                        .filter(|e| {
+                            !e.is_empty() && *e != "-" && !e.chars().any(|ch| ch.is_whitespace())
+                        })
+                        .unwrap_or("-"),
                 ));
                 // v5 extension line (older readers reject unknown lines,
                 // which is intentional: generated/identity semantics must
@@ -1736,6 +1779,16 @@ impl Catalog {
                     u8::from(c.identity),
                     u8::from(c.identity_always),
                 ));
+                if let Some(expr) = &c.default_expr {
+                    if expr.is_empty() || expr == "-" || expr.chars().any(|ch| ch.is_whitespace()) {
+                        out.push_str(&format!(
+                            "columndef {} {} {}\n",
+                            t.id,
+                            c.field_id.0,
+                            escape(expr)
+                        ));
+                    }
+                }
             }
         }
         for t in &self.tables {
@@ -2234,6 +2287,25 @@ impl Catalog {
                     col.identity = parts[4] == "1";
                     col.identity_always = parts[5] == "1";
                 }
+                Some("columndef") if parts.len() == 4 => {
+                    let table_id = parse_u64(parts[1])?;
+                    let field_id = FieldId(parse_u64(parts[2])?);
+                    let table = catalog
+                        .tables
+                        .iter_mut()
+                        .find(|t| t.id == table_id)
+                        .ok_or_else(|| {
+                            VaziError::encoding("catalog columndef for unknown table")
+                        })?;
+                    let col = table
+                        .columns
+                        .iter_mut()
+                        .find(|c| c.field_id == field_id)
+                        .ok_or_else(|| {
+                            VaziError::encoding("catalog columndef for unknown column")
+                        })?;
+                    col.default_expr = Some(unescape(parts[3]));
+                }
                 Some("indexx") if parts.len() == 5 => {
                     let id = parse_u64(parts[1])?;
                     let idx = catalog
@@ -2460,6 +2532,33 @@ fn parse_u64(s: &str) -> Result<u64> {
         .map_err(|_| VaziError::encoding(format!("bad number in catalog: {s}")))
 }
 
+/// Does view SQL reference `table` (stored, possibly qualified)?
+/// Token scan (the catalog cannot parse SQL): a token equal to the
+/// qualified name, its unqualified part, or ending in `.<part>`, or
+/// the quoted name appearing verbatim. Conservative by design: a
+/// false positive only blocks a drop with a clear dependency error,
+/// while a false negative would leave a dangling view.
+fn view_references_table(sql: &str, table: &str) -> bool {
+    let table_lc = table.to_ascii_lowercase();
+    let unqualified = table_lc.rsplit('.').next().unwrap_or(&table_lc);
+    let sql_lc = sql.to_ascii_lowercase();
+    if sql_lc.contains(&format!("\"{table_lc}\"")) || sql_lc.contains(&format!("\"{unqualified}\""))
+    {
+        return true;
+    }
+    sql_lc
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+        .any(|tok| {
+            let tok = tok.trim_matches('.');
+            tok == table_lc
+                || tok == unqualified
+                || tok
+                    .strip_suffix(unqualified)
+                    .map(|prefix| prefix.ends_with('.'))
+                    .unwrap_or(false)
+        })
+}
+
 fn escape(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -2580,5 +2679,76 @@ mod tests {
             ErrorCode::UndefinedTable
         );
         assert!(Catalog::deserialize("garbage").is_err());
+    }
+
+    #[test]
+    fn default_expr_with_separators_roundtrips() {
+        // A sequence name with a space (nextval:<seq>) used to inject
+        // extra fields into the column line and fail reopen.
+        let mut cat = Catalog::default();
+        let mut id_col = col("id", SqlType::Int64);
+        id_col.default_expr = Some("nextval:my seq".into());
+        let mut dash_col = col("note", SqlType::Text);
+        dash_col.default_expr = Some("-".into());
+        cat.create_table("t", vec![id_col, dash_col]).unwrap();
+        let text = cat.serialize();
+        let cat2 = Catalog::deserialize(&text).unwrap();
+        let t = cat2.table("t").unwrap();
+        assert_eq!(
+            t.column("id").unwrap().default_expr.as_deref(),
+            Some("nextval:my seq")
+        );
+        assert_eq!(t.column("note").unwrap().default_expr.as_deref(), Some("-"));
+        // Legacy-safe default_expr stays raw (no columndef line),
+        // so older binaries keep reading those catalogs.
+        let mut cat = Catalog::default();
+        let mut c = col("id", SqlType::Int64);
+        c.default_expr = Some("nextval:plain_seq".into());
+        cat.create_table("t", vec![c]).unwrap();
+        let text = cat.serialize();
+        assert!(!text.contains("columndef"));
+        let cat2 = Catalog::deserialize(&text).unwrap();
+        assert_eq!(
+            cat2.table("t")
+                .unwrap()
+                .column("id")
+                .unwrap()
+                .default_expr
+                .as_deref(),
+            Some("nextval:plain_seq")
+        );
+    }
+
+    #[test]
+    fn drop_table_cleans_partitions_and_blocks_on_views() {
+        let mut cat = Catalog::default();
+        let parent = cat
+            .create_table("events", vec![col("id", SqlType::Int64)])
+            .unwrap();
+        let child = cat
+            .create_table("events_2024", vec![col("id", SqlType::Int64)])
+            .unwrap();
+        cat.partitions.push(PartitionDef {
+            parent_table_id: parent.id,
+            child_table_id: child.id,
+            kind: "range".into(),
+            column: "id".into(),
+            from: None,
+            to: None,
+            values: Vec::new(),
+            default: false,
+        });
+        cat.drop_table("events_2024").unwrap();
+        assert!(cat.partitions.is_empty(), "partition link must not dangle");
+        assert!(cat.table("events").is_some());
+
+        cat.views.push(ViewDef {
+            name: "events_view".into(),
+            sql: "SELECT id FROM events".into(),
+            columns: vec!["id".into()],
+        });
+        let err = cat.drop_table("events").unwrap_err();
+        assert_eq!(err.code, ErrorCode::ConstraintViolation);
+        assert!(cat.table("events").is_some(), "blocked drop keeps table");
     }
 }

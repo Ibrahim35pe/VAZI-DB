@@ -46,7 +46,13 @@ const CANCEL_REQUEST: u32 = 80877102;
 /// hex text format (256 MiB) fits in one simple-query message.
 const MAX_MESSAGE_BYTES: usize = 320 * 1024 * 1024;
 /// Startup packets stay small (real PostgreSQL caps them ~10 KiB).
-const MAX_STARTUP_BYTES: usize = 1024 * 1024;
+const MAX_STARTUP_BYTES: usize = 64 * 1024;
+/// Pre-auth password message cap: passwords are capped at 1024
+/// bytes by the auth store, so a larger message is never buffered.
+const MAX_PASSWORD_MESSAGE_BYTES: usize = 4096;
+/// Per-connection prepared statement / portal bounds.
+const MAX_PG_STATEMENTS: usize = 1024;
+const MAX_PG_PORTALS: usize = 1024;
 /// Total COPY FROM STDIN payload cap (accumulated before insert so a
 /// failed COPY inserts nothing).
 const MAX_COPY_BYTES: usize = 256 * 1024 * 1024;
@@ -290,10 +296,16 @@ impl PgStream {
     /// read timed out with the partial message (if any) preserved in
     /// the buffer; callers may deliver notifications and retry.
     fn read_message(&mut self) -> Result<ReadOutcome> {
+        self.read_message_capped(MAX_MESSAGE_BYTES)
+    }
+
+    /// `read_message` with a tighter cap (pre-auth password): the
+    /// length prefix is rejected before the body is buffered.
+    fn read_message_capped(&mut self, cap: usize) -> Result<ReadOutcome> {
         loop {
             if self.read_buf.len() >= 5 {
                 let len = u32::from_be_bytes(self.read_buf[1..5].try_into().unwrap()) as usize;
-                if !(4..=MAX_MESSAGE_BYTES).contains(&len) {
+                if !(4..=cap).contains(&len) {
                     return Err(VaziError::new(
                         ErrorCode::ProtocolError,
                         format!("invalid PG message length {len}"),
@@ -1929,6 +1941,15 @@ fn prepare_statement(
     }
     let keyword = first_keyword(trimmed);
     let param_count = count_parameters(trimmed).max(declared_oids.len());
+    if param_count > vazi_protocol::MAX_PARAMETERS {
+        return Err(PgError::new(
+            "54000",
+            format!(
+                "statement has more than {} parameters",
+                vazi_protocol::MAX_PARAMETERS
+            ),
+        ));
+    }
     let make = |kind: Kind| Prepared {
         sql: trimmed.to_string(),
         kind,
@@ -5983,6 +6004,14 @@ impl Conn {
                 format!("prepared statement \"{name}\" already exists"),
             )));
         }
+        if !self.statements.contains_key(&name) && self.statements.len() >= MAX_PG_STATEMENTS {
+            return Err(Flow::Pg(PgError::new(
+                "54000",
+                format!(
+                    "too many prepared statements on this connection (limit {MAX_PG_STATEMENTS}); CLOSE some first"
+                ),
+            )));
+        }
         let prepared =
             prepare_statement(shared, self.role, &sql, declared_oids).map_err(Flow::Pg)?;
         self.statements.insert(name, prepared);
@@ -6067,6 +6096,14 @@ impl Conn {
             return Err(Flow::Pg(PgError::new(
                 "42P03",
                 format!("portal \"{portal_name}\" already exists"),
+            )));
+        }
+        if !self.portals.contains_key(&portal_name) && self.portals.len() >= MAX_PG_PORTALS {
+            return Err(Flow::Pg(PgError::new(
+                "54000",
+                format!(
+                    "too many portals on this connection (limit {MAX_PG_PORTALS}); CLOSE some first"
+                ),
             )));
         }
         let oids = resolve_param_oids(shared, &prepared);
@@ -6428,7 +6465,7 @@ pub(crate) fn handle_pg_connection(stream: TcpStream, shared: &Shared) -> Result
         msg.extend_from_slice(&3u32.to_be_bytes()); // AuthenticationCleartextPassword
         stream.send(b'R', &msg);
         stream.flush()?;
-        let (kind, payload) = match stream.read_message()? {
+        let (kind, payload) = match stream.read_message_capped(MAX_PASSWORD_MESSAGE_BYTES)? {
             ReadOutcome::Message(kind, payload) => (kind, payload),
             _ => return Ok(()),
         };

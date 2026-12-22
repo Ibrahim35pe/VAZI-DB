@@ -82,6 +82,9 @@ struct RegistryInner {
     dbs: HashMap<String, Arc<VaziDb>>,
     /// db name -> identity names granted access (non-admin).
     grants: HashMap<String, HashSet<String>>,
+    /// Databases being dropped: hidden from `get`/`list`/`exists`
+    /// so no new session can start while the drop is in flight.
+    closing: HashSet<String>,
 }
 
 pub struct DatabaseRegistry {
@@ -154,7 +157,11 @@ impl DatabaseRegistry {
             encryption,
             max_record_bytes,
             enabled,
-            inner: RwLock::new(RegistryInner { dbs, grants }),
+            inner: RwLock::new(RegistryInner {
+                dbs,
+                grants,
+                closing: HashSet::new(),
+            }),
             admin_lock: Mutex::new(()),
         }))
     }
@@ -181,17 +188,48 @@ impl DatabaseRegistry {
     /// Extra database names, sorted.
     pub fn list(&self) -> Vec<String> {
         let inner = self.inner.read().unwrap();
-        let mut names: Vec<String> = inner.dbs.keys().cloned().collect();
+        let mut names: Vec<String> = inner
+            .dbs
+            .keys()
+            .filter(|name| !inner.closing.contains(*name))
+            .cloned()
+            .collect();
         names.sort();
         names
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<VaziDb>> {
-        self.inner.read().unwrap().dbs.get(name).cloned()
+        let inner = self.inner.read().unwrap();
+        if inner.closing.contains(name) {
+            return None;
+        }
+        inner.dbs.get(name).cloned()
     }
 
     pub fn exists(&self, name: &str) -> bool {
-        name == self.primary_name || self.inner.read().unwrap().dbs.contains_key(name)
+        if name == self.primary_name {
+            return true;
+        }
+        let inner = self.inner.read().unwrap();
+        inner.dbs.contains_key(name) && !inner.closing.contains(name)
+    }
+
+    /// True when `db` is still the registered instance for `name`
+    /// (not dropped / being dropped). Session openers re-check
+    /// after connecting to close the drop race: a handle cloned
+    /// just before the drop must not yield a live session on a
+    /// database whose directory is being deleted.
+    pub fn is_registered(&self, name: &str, db: &Arc<VaziDb>) -> bool {
+        if name == self.primary_name {
+            return true;
+        }
+        let inner = self.inner.read().unwrap();
+        !inner.closing.contains(name)
+            && inner
+                .dbs
+                .get(name)
+                .map(|registered| Arc::ptr_eq(registered, db))
+                .unwrap_or(false)
     }
 
     pub fn create(&self, name: &str) -> Result<Arc<VaziDb>> {
@@ -210,12 +248,20 @@ impl DatabaseRegistry {
         }
         let dir = self.data_dir.join("databases").join(name);
         std::fs::create_dir_all(&dir)?;
-        let db = VaziDb::open_named_with_config(
+        let db = match VaziDb::open_named_with_config(
             &dir,
             name,
             self.encryption.clone(),
             self.max_record_bytes,
-        )?;
+        ) {
+            Ok(db) => db,
+            Err(e) => {
+                // Do not leave an empty directory that would
+                // resurrect as a database on the next startup scan.
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(e);
+            }
+        };
         self.inner
             .write()
             .unwrap()
@@ -235,27 +281,108 @@ impl DatabaseRegistry {
             ));
         }
         let _guard = self.admin_lock.lock().unwrap();
-        let db = self.get(name).ok_or_else(|| {
-            VaziError::new(
-                ErrorCode::UndefinedTable,
-                format!("database {name:?} does not exist"),
-            )
-        })?;
+        // Mark closing first: from here `get` hides the database,
+        // so no new session can start; sessions that cloned the
+        // handle just before are caught by the active check below
+        // and by the opener's post-connect `is_registered` check.
+        let db = {
+            let mut inner = self.inner.write().unwrap();
+            if inner.closing.contains(name) {
+                return Err(VaziError::invalid(format!(
+                    "database {name:?} is already being dropped"
+                )));
+            }
+            let db = inner.dbs.get(name).cloned().ok_or_else(|| {
+                VaziError::new(
+                    ErrorCode::UndefinedTable,
+                    format!("database {name:?} does not exist"),
+                )
+            })?;
+            inner.closing.insert(name.to_string());
+            db
+        };
+        let unclose = |registry: &Self| {
+            registry.inner.write().unwrap().closing.remove(name);
+        };
         let active = db.list_sessions().len();
         if active > 0 {
+            unclose(self);
             return Err(VaziError::invalid(format!(
                 "database {name:?} has {active} active session(s); disconnect them first"
             )));
         }
-        {
+        // Move the directory aside before unregistering: every
+        // failure after this point can be rolled back by renaming
+        // it back, instead of leaving a half-dropped database
+        // (unregistered in memory, grants file stale, directory
+        // resurrecting on restart).
+        let dir = self.data_dir.join("databases").join(name);
+        let trash = self.data_dir.join(format!(
+            ".dropped-{name}-{}-{}",
+            std::process::id(),
+            vazi_core::audit::now_micros()
+        ));
+        if dir.exists() {
+            if let Err(e) = std::fs::rename(&dir, &trash) {
+                unclose(self);
+                return Err(e.into());
+            }
+        }
+        let saved_grants = {
             let mut inner = self.inner.write().unwrap();
             inner.dbs.remove(name);
-            inner.grants.remove(name);
-        }
+            inner.grants.remove(name)
+        };
         drop(db);
-        self.persist_grants()?;
-        let dir = self.data_dir.join("databases").join(name);
-        std::fs::remove_dir_all(&dir)?;
+        if let Err(e) = self.persist_grants() {
+            // Roll back: re-register (fresh handle on the restored
+            // directory), restore grants, unclose.
+            let _ = std::fs::rename(&trash, &dir);
+            match VaziDb::open_named_with_config(
+                &dir,
+                name,
+                self.encryption.clone(),
+                self.max_record_bytes,
+            ) {
+                Ok(db) => {
+                    let mut inner = self.inner.write().unwrap();
+                    inner.dbs.insert(name.to_string(), db);
+                    if let Some(grants) = saved_grants {
+                        inner.grants.insert(name.to_string(), grants);
+                    }
+                    inner.closing.remove(name);
+                }
+                Err(reopen) => {
+                    return Err(VaziError::new(
+                        e.code,
+                        format!(
+                            "dropping database {name:?} failed persisting grants ({e}) and reopening it for rollback also failed ({reopen}); directory restored at {} — restart the server to recover it",
+                            dir.display()
+                        ),
+                    ));
+                }
+            }
+            return Err(e);
+        }
+        {
+            let mut inner = self.inner.write().unwrap();
+            inner.closing.remove(name);
+        }
+        if trash.exists() {
+            // The database is dropped and grants are persisted; a
+            // failure to delete the trash copy is reported but
+            // does not resurrect the database (the trash name is
+            // outside databases/, so the startup scan ignores it).
+            std::fs::remove_dir_all(&trash).map_err(|e| {
+                VaziError::new(
+                    ErrorCode::Io,
+                    format!(
+                        "database {name:?} dropped, but deleting its directory copy at {} failed: {e} (remove it manually)",
+                        trash.display()
+                    ),
+                )
+            })?;
+        }
         Ok(())
     }
 
@@ -267,14 +394,26 @@ impl DatabaseRegistry {
             )));
         }
         let _guard = self.admin_lock.lock().unwrap();
-        self.inner
+        let inserted = self
+            .inner
             .write()
             .unwrap()
             .grants
             .entry(db.to_string())
             .or_default()
             .insert(identity.to_string());
-        self.persist_grants()
+        if let Err(e) = self.persist_grants() {
+            if inserted {
+                // Roll back the in-memory grant: memory and disk
+                // must not disagree about who has access.
+                let mut inner = self.inner.write().unwrap();
+                if let Some(set) = inner.grants.get_mut(db) {
+                    set.remove(identity);
+                }
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn revoke(&self, db: &str, identity: &str) -> Result<bool> {
@@ -289,7 +428,16 @@ impl DatabaseRegistry {
             .map(|set| set.remove(identity))
             .unwrap_or(false);
         if removed {
-            self.persist_grants()?;
+            if let Err(e) = self.persist_grants() {
+                self.inner
+                    .write()
+                    .unwrap()
+                    .grants
+                    .entry(db.to_string())
+                    .or_default()
+                    .insert(identity.to_string());
+                return Err(e);
+            }
         }
         Ok(removed)
     }

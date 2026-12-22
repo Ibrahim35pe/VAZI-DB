@@ -67,7 +67,7 @@
 //! one coordinator remains the model, and proof is loopback /
 //! multiple processes on one host, not independent machines.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -86,6 +86,19 @@ pub use remote::{
 };
 
 pub type NodeId = String;
+
+/// Largest record version/epoch a node accepts. Versions and
+/// epochs are stored as signed BIGINT; anything above `i64::MAX`
+/// would wrap negative on disk and read back as a huge `u64`,
+/// permanently blocking future writes to the key.
+pub const MAX_VERSION_EPOCH: u64 = i64::MAX as u64;
+/// Largest single fence jump a node accepts (epochs advance by one
+/// per rebalance; this leaves generous catch-up room while
+/// refusing absurd jumps like `u64::MAX` that would fence the
+/// node forever).
+pub const MAX_FENCE_JUMP: u64 = 1024;
+/// Largest record epoch ahead of the node's fence it accepts.
+pub const MAX_EPOCH_AHEAD: u64 = 1024;
 
 /// Deterministic 64-bit hash (FNV-1a + splitmix64 finalizer). Stable
 /// across processes/versions, which ring placement requires; not
@@ -343,9 +356,35 @@ impl Node {
         self.fenced_epoch.load(Ordering::SeqCst)
     }
 
-    /// Raise the fence (never lower it).
+    /// Raise the fence (never lower it). Internal/coordinator
+    /// path: epochs here come from the shard map, which advances
+    /// by one per rebalance.
     pub fn fence(&self, epoch: u64) {
         self.fenced_epoch.fetch_max(epoch, Ordering::SeqCst);
+    }
+
+    /// Fence with sanity bounds — the path exposed to RPC
+    /// callers. Refuses epochs above [`MAX_VERSION_EPOCH`] and
+    /// jumps more than [`MAX_FENCE_JUMP`] ahead of the current
+    /// fence, so a secret holder cannot fence a node to
+    /// `u64::MAX` and brick it permanently. (A secret holder can
+    /// still cause bounded disruption; the secret is a gate, not
+    /// per-node identity — see `remote` module docs.)
+    pub fn try_fence(&self, epoch: u64) -> Result<u64> {
+        if epoch > MAX_VERSION_EPOCH {
+            return Err(VaziError::invalid(format!(
+                "fence epoch {epoch} exceeds maximum {MAX_VERSION_EPOCH}"
+            )));
+        }
+        let current = self.fenced_epoch();
+        if epoch > current.saturating_add(MAX_FENCE_JUMP) {
+            return Err(VaziError::invalid(format!(
+                "fence epoch {epoch} jumps more than {MAX_FENCE_JUMP} ahead of                  current fence {current} on node {}; refusing absurd jump",
+                self.id
+            )));
+        }
+        self.fence(epoch);
+        Ok(self.fenced_epoch())
     }
 
     pub(crate) fn check_epoch(&self, epoch: u64) -> Result<()> {
@@ -368,6 +407,20 @@ impl Node {
     /// version (a raced dual-write beat a rebalance copy).
     pub fn put_record(&self, rec: &Record) -> Result<bool> {
         self.check_epoch(rec.epoch)?;
+        if rec.version > MAX_VERSION_EPOCH || rec.epoch > MAX_VERSION_EPOCH {
+            return Err(VaziError::invalid(format!(
+                "record version/epoch ({}, {}) exceeds maximum {MAX_VERSION_EPOCH};                  refusing value that would wrap in BIGINT storage",
+                rec.version, rec.epoch
+            )));
+        }
+        if rec.epoch > self.fenced_epoch().saturating_add(MAX_EPOCH_AHEAD) {
+            return Err(VaziError::invalid(format!(
+                "record epoch {} is more than {MAX_EPOCH_AHEAD} ahead of node {}                  fence {}; refusing absurd epoch",
+                rec.epoch,
+                self.id,
+                self.fenced_epoch()
+            )));
+        }
         let mut session = self.session.lock().unwrap();
         let existing = Self::get_locked(&mut session, &rec.key)?;
         if let Some(old) = &existing {
@@ -518,6 +571,10 @@ pub struct Cluster {
     /// the old owners after the copy scan passed its shard, then be
     /// deleted by cleanup without ever reaching the new owners.
     routing_gate: RwLock<()>,
+    /// Opt-in degraded writes: ack below a majority of owners.
+    /// Default false — a write must reach a majority of its owner
+    /// set (RF=2: both owners) or it is not acknowledged.
+    allow_degraded_writes: AtomicBool,
 }
 
 impl Cluster {
@@ -537,20 +594,53 @@ impl Cluster {
         for node in &nodes {
             node.fence(1);
         }
+        // Seed the version counter above every version already
+        // stored (paged scans, bounded memory): a coordinator
+        // recreated over existing nodes must never reissue a
+        // version nodes already hold, which version-checked
+        // upserts would silently drop.
+        let mut max_version = 0u64;
+        for node in &nodes {
+            let mut after: Option<String> = None;
+            loop {
+                let page = node.scan_page_raw(after.as_deref(), 512)?;
+                if page.is_empty() {
+                    break;
+                }
+                for rec in &page {
+                    max_version = max_version.max(rec.version);
+                }
+                after = page.last().map(|r| r.key.clone());
+            }
+        }
         Ok(Arc::new(Cluster {
             config,
             nodes: RwLock::new(nodes.into_iter().map(|n| (n.id.clone(), n)).collect()),
             members: RwLock::new(members),
             map: RwLock::new(map),
             rebalancing: RwLock::new(None),
-            next_version: AtomicU64::new(1),
+            next_version: AtomicU64::new(max_version.saturating_add(1).max(1)),
             membership_lock: Mutex::new(()),
             routing_gate: RwLock::new(()),
+            allow_degraded_writes: AtomicBool::new(false),
         }))
     }
 
     pub fn config(&self) -> ShardConfig {
         self.config
+    }
+
+    /// Allow (or forbid) acknowledging writes that reach fewer
+    /// than a majority of owners. Default: forbidden. Enabling it
+    /// trades durability for availability explicitly: an acked
+    /// degraded write may exist on a single owner and be lost if
+    /// that owner is lost before anti-entropy.
+    pub fn set_allow_degraded_writes(&self, allow: bool) {
+        self.allow_degraded_writes.store(allow, Ordering::SeqCst);
+    }
+
+    pub fn allow_degraded_writes(&self) -> bool {
+        self.allow_degraded_writes.load(Ordering::SeqCst)
     }
 
     pub fn shard_of(&self, key: &str) -> u32 {
@@ -637,7 +727,7 @@ impl Cluster {
         // and application (see `routing_gate`).
         let _gate = self.routing_gate.read().unwrap();
         let shard = self.shard_of(key);
-        let version = self.next_version.fetch_add(1, Ordering::SeqCst);
+        let mut version = self.next_version.fetch_add(1, Ordering::SeqCst);
         // A rebalance opening its dual-write window fences incoming
         // owners to the new epoch; a write that resolved targets
         // just before that can then be rejected by some targets
@@ -678,14 +768,81 @@ impl Cluster {
             }
             let mut applied = 0usize;
             let mut attempt_err = None;
+            let mut version_rejected: Option<Record> = None;
             for node in &targets {
                 match node.put_record(&record) {
-                    Ok(_) => applied += 1,
+                    Ok(true) => applied += 1,
+                    Ok(false) => {
+                        // Node already holds this version or a
+                        // newer one. Identical record = idempotent
+                        // ack; anything else means our version
+                        // counter is behind the data and acking
+                        // would silently drop this write.
+                        match node.get_record(key) {
+                            Ok(Some(existing))
+                                if existing.version == version
+                                    && existing.value == record.value
+                                    && existing.deleted == record.deleted =>
+                            {
+                                applied += 1;
+                            }
+                            Ok(Some(existing)) => version_rejected = Some(existing),
+                            Ok(None) => {
+                                attempt_err = Some(VaziError::new(
+                                    ErrorCode::Internal,
+                                    "put_record rejected but no existing record found",
+                                ));
+                            }
+                            Err(e) => attempt_err = Some(e),
+                        }
+                    }
                     Err(e) => attempt_err = Some(e),
                 }
             }
-            if attempt_err.is_none() && applied == targets.len() {
+            if let Some(existing) = version_rejected {
+                if epoch_override.is_some() {
+                    return Err(VaziError::new(
+                        ErrorCode::SchemaConflict,
+                        format!(
+                            "write to {key:?} rejected: owners already hold version {}                              (>= stamped version {version}); not acknowledged",
+                            existing.version
+                        ),
+                    ));
+                }
+                // Self-heal the counter above the stored version
+                // and retry the whole write with a fresh version.
+                self.next_version
+                    .fetch_max(existing.version.saturating_add(1), Ordering::SeqCst);
+                version = self.next_version.fetch_add(1, Ordering::SeqCst);
+                last_err = Some(VaziError::new(
+                    ErrorCode::SchemaConflict,
+                    format!(
+                        "write to {key:?} version-rejected by existing version {}; retrying",
+                        existing.version
+                    ),
+                ));
+                continue;
+            }
+            // Quorum: ack only when a majority of the owner set
+            // applied (unless degraded writes were explicitly
+            // opted into). A quorum-failed write may already have
+            // applied on some owners and can become visible —
+            // error means "not acknowledged", not "absent".
+            let majority = owners.len() / 2 + 1;
+            if attempt_err.is_none()
+                && applied == targets.len()
+                && (self.allow_degraded_writes() || applied >= majority)
+            {
                 return Ok(version);
+            }
+            if attempt_err.is_none() && !self.allow_degraded_writes() && applied < majority {
+                return Err(VaziError::new(
+                    ErrorCode::Io,
+                    format!(
+                        "shard {shard} write not acknowledged: {applied} of {} owners                          applied, majority is {majority} (enable degraded writes                          explicitly to ack below quorum)",
+                        owners.len()
+                    ),
+                ));
             }
             last_err = attempt_err;
         }
@@ -842,15 +999,22 @@ impl Cluster {
                 // Source: first live old owner (fallback: any live new
                 // owner that already has data, e.g. dual-written).
                 let sources = self.live_nodes(&mv.from);
-                let mut rows: Vec<Record> = Vec::new();
-                let mut seen: HashSet<String> = HashSet::new();
+                // Newest version per key across ALL live sources:
+                // first-seen would copy a stale version over (or
+                // instead of) the newest when owners diverge.
+                let mut newest: HashMap<String, Record> = HashMap::new();
                 for source in &sources {
                     for rec in source.scan()? {
-                        if self.shard_of(&rec.key) == mv.shard && seen.insert(rec.key.clone()) {
-                            rows.push(rec);
+                        if self.shard_of(&rec.key) != mv.shard {
+                            continue;
+                        }
+                        let entry = newest.entry(rec.key.clone()).or_insert_with(|| rec.clone());
+                        if rec.version > entry.version {
+                            *entry = rec;
                         }
                     }
                 }
+                let rows: Vec<Record> = newest.into_values().collect();
                 // Rows dual-written during the window may exist only on
                 // a new owner with a higher version; the version check
                 // in put_record keeps the newest either way.
@@ -943,9 +1107,45 @@ impl Cluster {
                 if let Some(node) = self.node(removed_id) {
                     if node.is_alive() {
                         for rec in node.scan()? {
-                            if self.shard_of(&rec.key) == mv.shard {
-                                node.delete_key(&rec.key)?;
+                            if self.shard_of(&rec.key) != mv.shard {
+                                continue;
                             }
+                            // Never delete the newest copy: a
+                            // current owner must hold >= this
+                            // version first. If none does (e.g.
+                            // the only newest copy sat on a source
+                            // that was down during copy), merge it
+                            // onto the live current owners and
+                            // require success before deleting; if
+                            // no current owner is live, abort and
+                            // leave the record in place.
+                            let current = self.live_nodes(&mv.to);
+                            let mut held = false;
+                            for owner in &current {
+                                if let Some(existing) = owner.get_record(&rec.key)? {
+                                    if existing.version >= rec.version {
+                                        held = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !held {
+                                if current.is_empty() {
+                                    return Err(VaziError::new(
+                                        ErrorCode::Io,
+                                        format!(
+                                            "cleanup of shard {} aborted: key {:?} newest                                              version {} exists only on removed owner                                              {removed_id} and no current owner is live;                                              record left in place",
+                                            mv.shard, rec.key, rec.version
+                                        ),
+                                    ));
+                                }
+                                let mut merged = rec.clone();
+                                merged.epoch = plan.to_epoch;
+                                for owner in &current {
+                                    owner.put_record(&merged)?;
+                                }
+                            }
+                            node.delete_key(&rec.key)?;
                         }
                     }
                 }
@@ -1014,6 +1214,10 @@ impl Cluster {
             .node(id)
             .ok_or_else(|| VaziError::invalid(format!("unknown node {id:?}")))?;
         let map = self.shard_map();
+        // Fence before anti-entropy so merged records stamped with
+        // the current epoch are accepted even after many epochs
+        // passed while the node was down.
+        node.fence(map.epoch);
         let mut repaired = 0usize;
         for assignment in &map.assignments {
             if !assignment.owners.iter().any(|o| o == id) {

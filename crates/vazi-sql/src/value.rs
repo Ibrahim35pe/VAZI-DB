@@ -929,7 +929,7 @@ pub enum JsonVal {
 pub fn parse_json(s: &str) -> Result<JsonVal> {
     let chars: Vec<char> = s.chars().collect();
     let mut pos = 0usize;
-    let v = parse_json_value(&chars, &mut pos)?;
+    let v = parse_json_value(&chars, &mut pos, 0)?;
     skip_ws(&chars, &mut pos);
     if pos != chars.len() {
         return Err(VaziError::invalid("invalid json: trailing characters"));
@@ -943,7 +943,15 @@ fn skip_ws(chars: &[char], pos: &mut usize) {
     }
 }
 
-fn parse_json_value(chars: &[char], pos: &mut usize) -> Result<JsonVal> {
+fn parse_json_value(chars: &[char], pos: &mut usize, depth: usize) -> Result<JsonVal> {
+    // Nesting cap (same order as serde_json's default): deeply
+    // nested arrays/objects error instead of overflowing the stack
+    // here, in json_to_string, or in JsonVal drop.
+    if depth > 128 {
+        return Err(VaziError::invalid(
+            "invalid json: nesting too deep (limit 128)",
+        ));
+    }
     skip_ws(chars, pos);
     let err = |m: &str| VaziError::invalid(format!("invalid json: {m}"));
     match chars.get(*pos) {
@@ -956,7 +964,7 @@ fn parse_json_value(chars: &[char], pos: &mut usize) -> Result<JsonVal> {
                 return Ok(JsonVal::Obj(obj));
             }
             loop {
-                let key = match parse_json_value(chars, pos)? {
+                let key = match parse_json_value(chars, pos, depth + 1)? {
                     JsonVal::Str(s) => s,
                     _ => return Err(err("object key must be a string")),
                 };
@@ -965,7 +973,7 @@ fn parse_json_value(chars: &[char], pos: &mut usize) -> Result<JsonVal> {
                     return Err(err("expected : in object"));
                 }
                 *pos += 1;
-                let value = parse_json_value(chars, pos)?;
+                let value = parse_json_value(chars, pos, depth + 1)?;
                 obj.push((key, value));
                 skip_ws(chars, pos);
                 match chars.get(*pos) {
@@ -988,7 +996,7 @@ fn parse_json_value(chars: &[char], pos: &mut usize) -> Result<JsonVal> {
                 return Ok(JsonVal::Arr(arr));
             }
             loop {
-                arr.push(parse_json_value(chars, pos)?);
+                arr.push(parse_json_value(chars, pos, depth + 1)?);
                 skip_ws(chars, pos);
                 match chars.get(*pos) {
                     Some(',') => *pos += 1,

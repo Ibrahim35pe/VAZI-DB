@@ -354,7 +354,16 @@ impl VaziClient {
         let frame = self.expect_frame(&[msg::RESULT_BEGIN])?;
         let mut r = Reader::new(&frame.payload);
         let column_count = r.u32()? as usize;
-        let mut columns = Vec::with_capacity(column_count);
+        // Each column name needs at least a 4-byte length prefix:
+        // a count the payload cannot hold is malformed, and initial
+        // capacity is capped so a hostile count cannot force a
+        // huge preallocation.
+        if column_count > frame.payload.len() / 4 {
+            return Err(protocol_error(format!(
+                "column count {column_count} exceeds result frame size"
+            )));
+        }
+        let mut columns = Vec::with_capacity(column_count.min(1024));
         for _ in 0..column_count {
             columns.push(r.string()?);
         }

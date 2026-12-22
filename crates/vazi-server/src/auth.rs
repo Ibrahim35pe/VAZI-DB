@@ -250,7 +250,13 @@ impl AuthStore {
         limits: AuthLimits,
     ) -> Result<AuthStore> {
         std::fs::create_dir_all(data_dir)?;
-        vazi_core::migrate_legacy_data_files(data_dir);
+        // Checked migration, propagated: if a legacy users.evora
+        // cannot be renamed, opening anyway would present an empty
+        // user store beside the stranded legacy one (locking every
+        // real user out / inviting a fresh admin), so startup must
+        // fail loudly here rather than degrade silently. When no
+        // legacy file exists this is a no-op and never blocks start.
+        vazi_core::migrate_legacy_data_files_checked(data_dir)?;
         let path = Self::path_in(data_dir);
         let users = if path.exists() {
             parse_users(&std::fs::read_to_string(&path)?)?
@@ -634,6 +640,28 @@ mod tests {
 
     fn fast_store(dir: &Path) -> AuthStore {
         AuthStore::open_with_params(dir, 1000, Argon2Params::fast_for_tests()).unwrap()
+    }
+
+    #[test]
+    fn legacy_users_evora_is_migrated_on_open() {
+        // Checked legacy migration is wired into open: a pre-rename
+        // users.evora must come back as users.vazi with its users,
+        // not as an empty store beside the stranded legacy file.
+        let dir = temp_dir("legacy-evora");
+        let store = fast_store(&dir);
+        store
+            .create_user("admin", "correct horse battery", Role::Admin)
+            .unwrap();
+        drop(store);
+        std::fs::rename(dir.join("users.vazi"), dir.join("users.evora")).unwrap();
+        let reopened = fast_store(&dir);
+        assert!(dir.join("users.vazi").exists());
+        assert!(!dir.join("users.evora").exists());
+        assert_eq!(
+            reopened.verify("admin", "correct horse battery").unwrap(),
+            Role::Admin
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -11,8 +11,10 @@ use crate::codec;
 use crate::consensus::RouterState;
 use crate::json::Json;
 use crate::tls::ConnStream;
-use crate::{check_role, log, Identity, RestTxn, Shared};
+use crate::{check_role, log, Identity, RestTxn, RestTxnEntry, Shared};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vazi_core::{ErrorCode, Result, VaziError};
 use vazi_protocol::crypto;
@@ -95,12 +97,17 @@ pub const ROUTES: &[(&str, &str)] = &[
 ];
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-/// Body cap for requests without an Authorization header (they will
-/// be refused 401 by routing, public GETs need no body): an
-/// unauthenticated peer must not make the server buffer a
-/// media-sized body before proving identity. Authenticated
+/// Body cap before authentication is *verified*: an unauthenticated
+/// peer must not make the server buffer a media-sized body before
+/// proving identity. Merely presenting an Authorization header does
+/// not raise the cap — for a body over this limit (or chunked) the
+/// credentials are verified first and the identity is carried in
+/// the request so routing does not authenticate twice. Verified
 /// requests keep the configured `max_request_bytes`.
 const MAX_UNAUTHENTICATED_BODY_BYTES: usize = 1024 * 1024;
+/// REST transaction registry bounds (global / per identity).
+const MAX_REST_TXNS: usize = 1024;
+const MAX_REST_TXNS_PER_OWNER: usize = 64;
 const OPENAPI_YAML: &str = include_str!("../assets/docs/openapi.yaml");
 
 #[derive(Debug)]
@@ -111,6 +118,21 @@ pub struct Request {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub http11: bool,
+    /// Identity already verified by the body-size gate (large or
+    /// chunked body). Routing/blob handlers reuse it instead of
+    /// authenticating a second time (Argon2 / failure counting).
+    pub(crate) identity: Option<Identity>,
+}
+
+impl Request {
+    /// Verified identity: the one from the body-size gate when
+    /// present, otherwise authenticate now.
+    pub(crate) fn authenticate(&self, shared: &Shared, peer_ip: &str) -> Result<Identity> {
+        match &self.identity {
+            Some(identity) => Ok(identity.clone()),
+            None => shared.authenticate(self.header("authorization"), None, Some(peer_ip)),
+        }
+    }
 }
 
 impl Request {
@@ -166,7 +188,10 @@ impl From<VaziError> for HttpError {
             | ErrorCode::LockConflict
             | ErrorCode::SerializationFailure
             | ErrorCode::IncompatibleBranch => 409,
-            ErrorCode::Io | ErrorCode::Internal | ErrorCode::NotImplemented => 500,
+            ErrorCode::Io
+            | ErrorCode::Internal
+            | ErrorCode::NotImplemented
+            | ErrorCode::PageCorrupt => 500,
             _ => 400,
         };
         HttpError {
@@ -206,12 +231,7 @@ pub(crate) fn handle_http_connection(stream: ConnStream, shared: &Shared) -> Res
         .min(Duration::from_secs(30));
     let mut reader = BufReader::new(stream);
     loop {
-        let request = match read_request(
-            &mut reader,
-            shared.config.max_request_bytes,
-            shared.config.allow_anonymous,
-            head_timeout,
-        ) {
+        let request = match read_request(&mut reader, shared, &peer_ip, head_timeout) {
             Ok(Some(request)) => request,
             Ok(None) => return Ok(()), // clean EOF
             Err(e) => {
@@ -408,10 +428,12 @@ fn read_body_pieces(
 
 fn read_request(
     reader: &mut BufReader<ConnStream>,
-    max_body: usize,
-    allow_anonymous: bool,
+    shared: &Shared,
+    peer_ip: &str,
     head_timeout: Duration,
 ) -> std::result::Result<Option<Request>, HttpError> {
+    let max_body = shared.config.max_request_bytes;
+    let allow_anonymous = shared.config.allow_anonymous;
     let mut head_deadline: Option<Instant> = None;
     // Request line.
     let Some(line) = read_line_capped(
@@ -478,15 +500,39 @@ fn read_request(
     } else {
         max_body
     };
-    // Pre-auth allocation bound: without an Authorization header
-    // the request cannot pass routing auth (public GETs need no
-    // body), so cap what we buffer for it. Anonymous mode is an
+    // Pre-auth allocation bound: a body over the unauthenticated
+    // cap (or chunked, whose size is unknown up front) is only
+    // buffered after the credentials are *verified* — presenting
+    // any Authorization header is not enough. Anonymous mode is an
     // explicit operator choice and keeps the configured cap.
-    let has_authorization = headers
+    let chunked = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
+    });
+    let declared_len = headers
         .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
-    let max_body = if has_authorization || allow_anonymous {
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.trim().parse::<usize>().ok());
+    let mut identity = None;
+    let max_body = if allow_anonymous || max_body <= MAX_UNAUTHENTICATED_BODY_BYTES {
         max_body
+    } else if chunked
+        || declared_len
+            .map(|n| n > MAX_UNAUTHENTICATED_BODY_BYTES)
+            .unwrap_or(false)
+    {
+        let authorization = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.as_str());
+        match shared.authenticate(authorization, None, Some(peer_ip)) {
+            Ok(verified) => {
+                identity = Some(verified);
+                max_body
+            }
+            // Refuse before reading the body; the caller drains
+            // the socket so the 401 is not lost to a RST.
+            Err(e) => return Err(HttpError::from(e)),
+        }
     } else {
         max_body.min(MAX_UNAUTHENTICATED_BODY_BYTES)
     };
@@ -497,6 +543,7 @@ fn read_request(
         headers,
         body: Vec::new(),
         http11,
+        identity,
     };
     // Body: chunked or Content-Length, streamed in bounded pieces.
     if request
@@ -668,6 +715,34 @@ fn route(shared: &Shared, request: &Request, peer_ip: &str) -> HttpResult {
     // Public routes (still IP rate-limited).
     if method == "GET" && (path == "/" || path == "/v1/health" || path == "/v1/openapi.yaml") {
         shared.rate_check(&format!("ip:{peer_ip}"))?;
+        if path == "/v1/health" {
+            // Detailed health (disk, WAL, consensus, archive state)
+            // is admin-only; everyone else gets liveness only.
+            let is_admin = match &request.identity {
+                Some(identity) => identity.role == Role::Admin,
+                None if request.header("authorization").is_some()
+                    || shared.config.allow_anonymous =>
+                {
+                    shared
+                        .authenticate(request.header("authorization"), None, Some(peer_ip))
+                        .map(|identity| identity.role == Role::Admin)
+                        .unwrap_or(false)
+                }
+                None => false,
+            };
+            return Ok((
+                200,
+                if is_admin {
+                    health_json(shared)
+                } else {
+                    Json::obj(vec![
+                        ("status", Json::str("ok")),
+                        ("server", Json::str(crate::SERVER_NAME)),
+                        ("version", Json::str(env!("CARGO_PKG_VERSION"))),
+                    ])
+                },
+            ));
+        }
         return Ok(match path {
             "/" => (
                 200,
@@ -681,7 +756,6 @@ fn route(shared: &Shared, request: &Request, peer_ip: &str) -> HttpResult {
                     ("studio", Json::str("/studio/")),
                 ]),
             ),
-            "/v1/health" => (200, health_json(shared)),
             _ => (200, Json::obj(vec![("__yaml", Json::str(OPENAPI_YAML))])),
         });
     }
@@ -710,7 +784,7 @@ fn route(shared: &Shared, request: &Request, peer_ip: &str) -> HttpResult {
     }
     // Throttle unauthenticated attempts by IP, then by identity.
     shared.rate_check(&format!("ip:{peer_ip}"))?;
-    let identity = shared.authenticate(request.header("authorization"), None, Some(peer_ip))?;
+    let identity = request.authenticate(shared, peer_ip)?;
     shared.rate_check(&identity.rate_key())?;
 
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
@@ -728,7 +802,7 @@ fn route(shared: &Shared, request: &Request, peer_ip: &str) -> HttpResult {
         ("POST", ["v1", "transactions", id, "rollback"]) => {
             txn_finish(shared, &identity, id, false)
         }
-        ("GET", ["v1", "databases"]) => Ok((200, databases_json(shared))),
+        ("GET", ["v1", "databases"]) => Ok((200, databases_json(shared, &identity))),
         ("POST", ["v1", "databases"]) => database_create(shared, &identity, request),
         ("GET", ["v1", "databases", db]) => database_json(shared, &identity, db),
         ("DELETE", ["v1", "databases", db]) => database_drop(shared, &identity, db),
@@ -1573,18 +1647,67 @@ fn query_endpoint(shared: &Shared, identity: &Identity, request: &Request) -> Ht
 
 fn sweep_rest_txns(shared: &Shared) {
     let now = Instant::now();
-    let mut txns = shared.rest_txns.lock().unwrap();
-    let expired: Vec<String> = txns
-        .iter()
-        .filter(|(_, t)| t.expires_at <= now)
-        .map(|(id, _)| id.clone())
-        .collect();
-    for id in expired {
-        if let Some(mut txn) = txns.remove(&id) {
-            txn.session.disconnect();
-            log("info", "rest_txn_expired", &format!("id={id}"));
+    // Collect expired entries under the registry lock, disconnect
+    // after releasing it. An entry whose SQL is in flight
+    // (per-txn lock held) is skipped this round, never yanked
+    // mid-execution.
+    let expired: Vec<(String, Arc<RestTxnEntry>)> = {
+        let mut txns = shared.rest_txns.lock().unwrap();
+        let ids: Vec<String> = txns
+            .iter()
+            .filter(|(_, t)| *t.expires_at.lock().unwrap() <= now)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| txns.remove(&id).map(|entry| (id, entry)))
+            .collect()
+    };
+    for (id, entry) in expired {
+        let busy = match entry.txn.try_lock() {
+            Ok(mut txn) => {
+                entry
+                    .closed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                txn.session.disconnect();
+                log("info", "rest_txn_expired", &format!("id={id}"));
+                false
+            }
+            Err(std::sync::TryLockError::WouldBlock) => true,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                entry
+                    .closed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                poisoned.into_inner().session.disconnect();
+                log("info", "rest_txn_expired", &format!("id={id}"));
+                false
+            }
+        };
+        if busy {
+            // Busy executing: put it back with a short grace
+            // expiry; the next sweep retries.
+            *entry.expires_at.lock().unwrap() = now + Duration::from_secs(5);
+            shared.rest_txns.lock().unwrap().insert(id, entry);
         }
     }
+}
+
+fn rest_txn_limit_error() -> HttpError {
+    HttpError::from(VaziError::new(
+        ErrorCode::RateLimited,
+        format!(
+            "too many open REST transactions (limit {MAX_REST_TXNS} total, {MAX_REST_TXNS_PER_OWNER} per identity); commit or roll back some first"
+        ),
+    ))
+}
+
+fn check_rest_txn_capacity(shared: &Shared, owner: &str) -> std::result::Result<(), HttpError> {
+    let txns = shared.rest_txns.lock().unwrap();
+    if txns.len() >= MAX_REST_TXNS
+        || txns.values().filter(|t| t.owner == owner).count() >= MAX_REST_TXNS_PER_OWNER
+    {
+        return Err(rest_txn_limit_error());
+    }
+    Ok(())
 }
 
 fn txn_begin(shared: &Shared, identity: &Identity, request: &Request) -> HttpResult {
@@ -1625,6 +1748,7 @@ fn txn_begin(shared: &Shared, identity: &Identity, request: &Request) -> HttpRes
         ),
     };
     sweep_rest_txns(shared);
+    check_rest_txn_capacity(shared, &identity.rate_key())?;
     let mut session = shared.open_session_as_on(
         database.as_deref(),
         "vazi-http-txn",
@@ -1650,16 +1774,33 @@ fn txn_begin(shared: &Shared, identity: &Identity, request: &Request) -> HttpRes
         VaziError::internal("OS RNG unavailable; refusing to mint a transaction id")
     })?;
     let id = format!("txn_{}", crypto::hex(&random));
-    shared.rest_txns.lock().unwrap().insert(
-        id.clone(),
-        RestTxn {
-            database,
-            session,
-            router,
-            owner: identity.rate_key(),
-            expires_at: Instant::now() + Duration::from_secs(shared.config.rest_txn_ttl_secs),
-        },
-    );
+    {
+        // Re-check under the registry lock (concurrent begins).
+        let mut txns = shared.rest_txns.lock().unwrap();
+        let owner = identity.rate_key();
+        if txns.len() >= MAX_REST_TXNS
+            || txns.values().filter(|t| t.owner == owner).count() >= MAX_REST_TXNS_PER_OWNER
+        {
+            drop(txns);
+            session.disconnect();
+            return Err(rest_txn_limit_error());
+        }
+        txns.insert(
+            id.clone(),
+            Arc::new(RestTxnEntry {
+                owner,
+                expires_at: Mutex::new(
+                    Instant::now() + Duration::from_secs(shared.config.rest_txn_ttl_secs),
+                ),
+                closed: AtomicBool::new(false),
+                txn: Mutex::new(RestTxn {
+                    database,
+                    session,
+                    router,
+                }),
+            }),
+        );
+    }
     Ok((
         201,
         Json::obj(vec![
@@ -1682,22 +1823,34 @@ fn with_rest_txn<T>(
     f: impl FnOnce(&mut RestTxn) -> Result<T>,
 ) -> std::result::Result<T, HttpError> {
     sweep_rest_txns(shared);
-    let mut txns = shared.rest_txns.lock().unwrap();
-    let txn = txns.get_mut(id).ok_or_else(|| {
-        HttpError::from(VaziError::new(
-            ErrorCode::TransactionNotFound,
-            format!("transaction {id} not found (unknown, finished, or expired)"),
-        ))
-    })?;
-    if txn.owner != identity.rate_key() {
+    // Clone the entry and release the registry lock before running
+    // SQL: execution serializes on the per-transaction mutex only.
+    let entry = {
+        let txns = shared.rest_txns.lock().unwrap();
+        txns.get(id).cloned().ok_or_else(|| {
+            HttpError::from(VaziError::new(
+                ErrorCode::TransactionNotFound,
+                format!("transaction {id} not found (unknown, finished, or expired)"),
+            ))
+        })?
+    };
+    if entry.owner != identity.rate_key() {
         return Err(VaziError::new(
             ErrorCode::PermissionDenied,
             "transaction belongs to a different identity",
         )
         .into());
     }
-    txn.expires_at = Instant::now() + Duration::from_secs(shared.config.rest_txn_ttl_secs);
-    Ok(f(txn)?)
+    let mut txn = entry.txn.lock().unwrap();
+    if entry.closed.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(HttpError::from(VaziError::new(
+            ErrorCode::TransactionNotFound,
+            format!("transaction {id} not found (unknown, finished, or expired)"),
+        )));
+    }
+    *entry.expires_at.lock().unwrap() =
+        Instant::now() + Duration::from_secs(shared.config.rest_txn_ttl_secs);
+    Ok(f(&mut txn)?)
 }
 
 fn txn_status(shared: &Shared, identity: &Identity, id: &str) -> HttpResult {
@@ -1763,7 +1916,7 @@ fn txn_query(shared: &Shared, identity: &Identity, id: &str, request: &Request) 
 
 fn txn_finish(shared: &Shared, identity: &Identity, id: &str, commit: bool) -> HttpResult {
     sweep_rest_txns(shared);
-    let mut txn = {
+    let entry = {
         let mut txns = shared.rest_txns.lock().unwrap();
         match txns.get(id) {
             Some(t) if t.owner != identity.rate_key() => {
@@ -1783,13 +1936,22 @@ fn txn_finish(shared: &Shared, identity: &Identity, id: &str, commit: bool) -> H
             }
         }
     };
+    // Mark closed before waiting for any in-flight query on this
+    // transaction, so a queued query cannot run after the finish.
+    entry
+        .closed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut txn = entry.txn.lock().unwrap();
+    let RestTxn {
+        session, router, ..
+    } = &mut *txn;
     let result = shared.execute_routed(
-        &mut txn.session,
-        &mut txn.router,
+        session,
+        router,
         if commit { "COMMIT" } else { "ROLLBACK" },
         &[],
     );
-    txn.session.disconnect();
+    session.disconnect();
     let result = result?;
     Ok((
         200,
@@ -1857,9 +2019,25 @@ fn database_summary_json(shared: &Shared, db: &std::sync::Arc<vazi_sql::VaziDb>)
     ])
 }
 
-fn databases_json(shared: &Shared) -> Json {
-    let mut summaries = vec![database_summary_json(shared, &shared.db())];
+fn databases_json(shared: &Shared, identity: &Identity) -> Json {
+    // Only databases this identity may access (admin: all). Table
+    // lists / change seqs of other tenants' databases are not
+    // disclosed to non-admin identities.
+    let mut summaries = Vec::new();
+    let primary = shared.db();
+    if shared
+        .databases
+        .can_access(primary.database_name(), &identity.name, identity.role)
+    {
+        summaries.push(database_summary_json(shared, &primary));
+    }
     for name in shared.databases.list() {
+        if !shared
+            .databases
+            .can_access(&name, &identity.name, identity.role)
+        {
+            continue;
+        }
         if let Some(db) = shared.databases.get(&name) {
             summaries.push(database_summary_json(shared, &db));
         }
@@ -2484,7 +2662,11 @@ fn changes_endpoint(shared: &Shared, identity: &Identity, request: &Request) -> 
     let mut cursor = since;
     let mut scanned = 0usize;
     loop {
-        let page = db.changes_since(cursor, table, limit);
+        // Corrupt change log = server error, never an empty page
+        // that looks like "no events".
+        let page = db
+            .try_changes_since(cursor, table, limit)
+            .map_err(HttpError::from)?;
         if page.is_empty() {
             break;
         }

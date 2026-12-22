@@ -1309,8 +1309,32 @@ impl SchemaStore {
                         u8::from(f.dropped),
                         u8::from(f.transform_required),
                         default,
-                        f.default_expr.as_deref().unwrap_or("-"),
+                        // Same rule as the catalog: raw only when the
+                        // space-separated format can represent it,
+                        // else "-" plus an escaped `fielddef` line.
+                        f.default_expr
+                            .as_deref()
+                            .filter(|e| {
+                                !e.is_empty()
+                                    && *e != "-"
+                                    && !e.chars().any(|ch| ch.is_whitespace())
+                            })
+                            .unwrap_or("-"),
                     ));
+                    if let Some(expr) = &f.default_expr {
+                        if expr.is_empty()
+                            || expr == "-"
+                            || expr.chars().any(|ch| ch.is_whitespace())
+                        {
+                            out.push_str(&format!(
+                                "fielddef {} {} {} {}\n",
+                                rev.id.0,
+                                t.table_id.0,
+                                f.field_id.0,
+                                escape(expr)
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -1410,6 +1434,25 @@ impl SchemaStore {
                             None
                         },
                     });
+                }
+                Some("fielddef") if parts.len() == 5 => {
+                    let rev_id = RevisionId(num(parts[1])?);
+                    let table_id = TableId(num(parts[2])?);
+                    let field_id = FieldId(num(parts[3])?);
+                    let rev = store.revisions.get_mut(&rev_id).ok_or_else(|| {
+                        VaziError::encoding("schema fielddef for unknown revision")
+                    })?;
+                    let table = rev
+                        .tables
+                        .iter_mut()
+                        .find(|t| t.table_id == table_id)
+                        .ok_or_else(|| VaziError::encoding("schema fielddef for unknown table"))?;
+                    let field = table
+                        .fields
+                        .iter_mut()
+                        .find(|f| f.field_id == field_id)
+                        .ok_or_else(|| VaziError::encoding("schema fielddef for unknown field"))?;
+                    field.default_expr = Some(unescape(parts[4]));
                 }
                 _ => return Err(VaziError::encoding(format!("bad schema line: {line}"))),
             }

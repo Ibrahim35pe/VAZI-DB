@@ -354,12 +354,23 @@ impl Parser<'_> {
                 }
                 0x00..=0x1F => return Err(self.err("control character in string")),
                 _ => {
-                    // Copy one UTF-8 char (input is &str, always valid).
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                    // Copy the whole run up to the next quote,
+                    // backslash or control byte in one slice. The
+                    // input is &str (valid UTF-8) and every delimiter
+                    // is ASCII, so run boundaries are char
+                    // boundaries. (Validating the remaining input
+                    // per character made long strings quadratic.)
+                    let start = self.pos;
+                    while self.pos < self.bytes.len() {
+                        let b = self.bytes[self.pos];
+                        if b == b'"' || b == b'\\' || b < 0x20 {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    let run = std::str::from_utf8(&self.bytes[start..self.pos])
                         .map_err(|_| self.err("invalid UTF-8"))?;
-                    let c = rest.chars().next().unwrap();
-                    out.push(c);
-                    self.pos += c.len_utf8();
+                    out.push_str(run);
                 }
             }
         }
@@ -394,5 +405,22 @@ mod tests {
         assert!(parse("[1,]").is_err());
         assert!(parse("01").is_err());
         assert_eq!(parse("\"\\ud83d\\ude00\"").unwrap(), Json::str("😀"));
+    }
+
+    #[test]
+    fn long_string_parses_linearly_and_correctly() {
+        // 4 MiB single string with multibyte chars and escapes: the
+        // old per-char from_utf8(rest) scan was quadratic here.
+        let mut text = String::from("\"");
+        for _ in 0..200_000 {
+            text.push_str("مرحبا\\n");
+        }
+        text.push('"');
+        let value = parse(&text).unwrap();
+        let Json::String(s) = value else {
+            panic!("string")
+        };
+        assert_eq!(s.chars().count(), 200_000 * 6);
+        assert!(s.starts_with("مرحبا\n"));
     }
 }

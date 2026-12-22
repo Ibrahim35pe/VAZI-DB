@@ -41,6 +41,23 @@ impl Decimal {
         {
             return Err(VaziError::invalid(format!("invalid decimal: {s}")));
         }
+        // The scale check must happen BEFORE the `as u8` cast
+        // below: a 294-digit fraction used to wrap to scale 38 and
+        // silently change the value by 10^256. Scale is otherwise
+        // preserved exactly ("0.10" stays scale 2); only when the
+        // fraction is over-long do trailing zeros (which carry no
+        // value) get dropped before rejecting.
+        let frac_part = if frac_part.len() > 38 {
+            frac_part.trim_end_matches('0')
+        } else {
+            frac_part
+        };
+        if frac_part.len() > 38 {
+            return Err(VaziError::invalid(format!(
+                "decimal scale {} exceeds 38: {s}",
+                frac_part.len()
+            )));
+        }
         let digits = format!("{int_part}{frac_part}");
         let trimmed = digits.trim_start_matches('0');
         let mut scaled: i128 = if trimmed.is_empty() {
@@ -148,50 +165,80 @@ impl Interval {
         if t.is_empty() {
             return Err(VaziError::invalid("empty interval"));
         }
+        // Exact checked conversion: value * mul, truncated toward
+        // zero at the target unit, as i64. Every overflow (huge
+        // counts, i128 product, i64 range, running total) is an
+        // error — the old f64/`as` casts saturated and wrapped
+        // silently (e.g. "P99999999999999999D" became i64::MAX
+        // micros, and adding a second component overflowed).
+        fn scaled_mul(v: Decimal, mul: i128) -> Result<i64> {
+            let product = v
+                .scaled
+                .checked_mul(mul)
+                .ok_or_else(|| VaziError::invalid("interval overflow"))?;
+            let divisor = 10i128
+                .checked_pow(v.scale as u32)
+                .ok_or_else(|| VaziError::invalid("interval overflow"))?;
+            i64::try_from(product / divisor).map_err(|_| VaziError::invalid("interval overflow"))
+        }
+        fn add(total: &mut i64, delta: i64) -> Result<()> {
+            *total = total
+                .checked_add(delta)
+                .ok_or_else(|| VaziError::invalid("interval overflow"))?;
+            Ok(())
+        }
         // ISO-8601 duration subset: P[nY][nM][nW][nD][T[nH][nM][nS]]
         if let Some(rest) = t.strip_prefix('P').or_else(|| t.strip_prefix("p")) {
             let (date, time) = match rest.split_once(['T', 't']) {
                 Some((a, b)) => (a, Some(b)),
                 None => (rest, None),
             };
+            if date.is_empty() && time.map(|x| x.is_empty()).unwrap_or(true) {
+                return Err(VaziError::invalid(format!("invalid interval {s}")));
+            }
             let mut months = 0i64;
             let mut micros = 0i64;
-            let mut num = String::new();
-            for c in date.chars() {
-                if c.is_ascii_digit() || c == '.' || c == '-' {
-                    num.push(c);
-                } else {
-                    let v: f64 = num
-                        .parse()
-                        .map_err(|_| VaziError::invalid(format!("invalid interval {s}")))?;
-                    num.clear();
-                    match c {
-                        'Y' | 'y' => months += (v * 12.0) as i64,
-                        'M' | 'm' => months += v as i64,
-                        'W' | 'w' => micros += (v * 7.0 * 86400e6) as i64,
-                        'D' | 'd' => micros += (v * 86400e6) as i64,
-                        _ => return Err(VaziError::invalid(format!("invalid interval {s}"))),
-                    }
-                }
-            }
-            if let Some(time) = time {
+            // One component run: (number unit)* with per-section units.
+            let scan = |text: &str,
+                        months: &mut i64,
+                        micros: &mut i64,
+                        in_time: bool|
+             -> Result<()> {
                 let mut num = String::new();
-                for c in time.chars() {
+                for c in text.chars() {
                     if c.is_ascii_digit() || c == '.' || c == '-' {
                         num.push(c);
                     } else {
-                        let v: f64 = num
-                            .parse()
+                        let v = Decimal::parse(&num)
                             .map_err(|_| VaziError::invalid(format!("invalid interval {s}")))?;
                         num.clear();
-                        match c {
-                            'H' | 'h' => micros += (v * 3600e6) as i64,
-                            'M' | 'm' => micros += (v * 60e6) as i64,
-                            'S' | 's' => micros += (v * 1e6) as i64,
+                        match (in_time, c) {
+                            (false, 'Y' | 'y') => add(months, scaled_mul(v, 12)?)?,
+                            (false, 'M' | 'm') => add(months, scaled_mul(v, 1)?)?,
+                            (false, 'W' | 'w') => add(micros, scaled_mul(v, 7 * 86_400_000_000)?)?,
+                            (false, 'D' | 'd') => add(micros, scaled_mul(v, 86_400_000_000)?)?,
+                            (true, 'H' | 'h') => add(micros, scaled_mul(v, 3_600_000_000)?)?,
+                            (true, 'M' | 'm') => add(micros, scaled_mul(v, 60_000_000)?)?,
+                            (true, 'S' | 's') => add(micros, scaled_mul(v, 1_000_000)?)?,
                             _ => return Err(VaziError::invalid(format!("invalid interval {s}"))),
                         }
                     }
                 }
+                if !num.is_empty() {
+                    // Trailing number with no unit ("P5") used to be
+                    // silently dropped, yielding a zero interval.
+                    return Err(VaziError::invalid(format!(
+                        "invalid interval {s}: value without unit"
+                    )));
+                }
+                Ok(())
+            };
+            scan(date, &mut months, &mut micros, false)?;
+            if let Some(time) = time {
+                if time.is_empty() {
+                    return Err(VaziError::invalid(format!("invalid interval {s}")));
+                }
+                scan(time, &mut months, &mut micros, true)?;
             }
             return Ok(Self {
                 months: i32::try_from(months)
@@ -219,10 +266,22 @@ impl Interval {
                 let m: i64 = parts[1]
                     .parse()
                     .map_err(|_| VaziError::invalid(format!("invalid interval {s}")))?;
+                if h < 0 || m < 0 {
+                    return Err(VaziError::invalid(format!("invalid interval {s}")));
+                }
                 let sec = Decimal::parse(parts[2])?;
-                let sec_micros = (sec.scaled * 1_000_000 / 10i128.pow(sec.scale as u32)) as i64;
-                let v = ((h * 60 + m) * 60) * 1_000_000 + sec_micros;
-                micros += if neg { -v } else { v };
+                if sec.scaled < 0 {
+                    return Err(VaziError::invalid(format!("invalid interval {s}")));
+                }
+                let sec_micros = scaled_mul(sec, 1_000_000)?;
+                let v = h
+                    .checked_mul(60)
+                    .and_then(|x| x.checked_add(m))
+                    .and_then(|x| x.checked_mul(60))
+                    .and_then(|x| x.checked_mul(1_000_000))
+                    .and_then(|x| x.checked_add(sec_micros))
+                    .ok_or_else(|| VaziError::invalid("interval overflow"))?;
+                add(&mut micros, if neg { -v } else { v })?;
                 i += 1;
                 continue;
             }
@@ -235,22 +294,22 @@ impl Interval {
             }
             let unit = toks[i + 1].to_lowercase();
             i += 2;
-            let as_micros =
-                |per: i128| -> i64 { (v.scaled * per / 10i128.pow(v.scale as u32)) as i64 };
             match unit.as_str() {
-                "year" | "years" | "yr" | "yrs" | "y" => {
-                    months += (v.scaled * 12 / 10i128.pow(v.scale as u32)) as i64
+                "year" | "years" | "yr" | "yrs" | "y" => add(&mut months, scaled_mul(v, 12)?)?,
+                "month" | "months" | "mon" | "mons" => add(&mut months, scaled_mul(v, 1)?)?,
+                "week" | "weeks" | "w" => add(&mut micros, scaled_mul(v, 7 * 86_400_000_000)?)?,
+                "day" | "days" | "d" => add(&mut micros, scaled_mul(v, 86_400_000_000)?)?,
+                "hour" | "hours" | "hr" | "hrs" | "h" => {
+                    add(&mut micros, scaled_mul(v, 3_600_000_000)?)?
                 }
-                "month" | "months" | "mon" | "mons" => {
-                    months += (v.scaled / 10i128.pow(v.scale as u32)) as i64
+                "minute" | "minutes" | "min" | "mins" => {
+                    add(&mut micros, scaled_mul(v, 60_000_000)?)?
                 }
-                "week" | "weeks" | "w" => micros += as_micros(7 * 86_400_000_000),
-                "day" | "days" | "d" => micros += as_micros(86_400_000_000),
-                "hour" | "hours" | "hr" | "hrs" | "h" => micros += as_micros(3_600_000_000),
-                "minute" | "minutes" | "min" | "mins" => micros += as_micros(60_000_000),
-                "second" | "seconds" | "sec" | "secs" | "s" => micros += as_micros(1_000_000),
-                "millisecond" | "milliseconds" | "ms" => micros += as_micros(1_000),
-                "microsecond" | "microseconds" | "us" => micros += as_micros(1),
+                "second" | "seconds" | "sec" | "secs" | "s" => {
+                    add(&mut micros, scaled_mul(v, 1_000_000)?)?
+                }
+                "millisecond" | "milliseconds" | "ms" => add(&mut micros, scaled_mul(v, 1_000)?)?,
+                "microsecond" | "microseconds" | "us" => add(&mut micros, scaled_mul(v, 1)?)?,
                 _ => return Err(VaziError::invalid(format!("unknown interval unit {unit}"))),
             }
         }
@@ -541,23 +600,29 @@ pub fn convert_quantity(amount: Decimal, from: &str, to: &str) -> Result<Decimal
 pub struct Date(pub i32);
 
 impl Date {
-    /// Days-from-civil algorithm (Howard Hinnant), exact for all years.
+    /// Days-from-civil algorithm (Howard Hinnant), exact for all
+    /// years whose day count fits the stored i32. Computed in i64:
+    /// the old i32 arithmetic overflowed (panic in debug, wrap in
+    /// release) for extreme years like i32::MAX.
     pub fn from_ymd(year: i32, month: u32, day: u32) -> Result<Self> {
         if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
             return Err(VaziError::invalid(format!(
                 "invalid date: {year}-{month}-{day}"
             )));
         }
+        let year = year as i64;
         let y = if month <= 2 { year - 1 } else { year };
         let era = if y >= 0 { y } else { y - 399 } / 400;
         let yoe = y - era * 400;
-        let mp = ((month + 9) % 12) as i32;
-        let doy = (153 * mp + 2) / 5 + day as i32 - 1;
+        let mp = ((month + 9) % 12) as i64;
+        let doy = (153 * mp + 2) / 5 + day as i64 - 1;
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
         let days = era * 146_097 + doe - 719_468;
+        let days = i32::try_from(days)
+            .map_err(|_| VaziError::invalid(format!("date out of range: {year}-{month}-{day}")))?;
         // Round-trip check rejects e.g. Feb 30.
         let d = Date(days);
-        if d.to_ymd() != (year, month, day) {
+        if d.to_ymd() != (year as i32, month, day) {
             return Err(VaziError::invalid(format!(
                 "invalid date: {year}-{month}-{day}"
             )));
@@ -565,7 +630,8 @@ impl Date {
         Ok(d)
     }
     pub fn to_ymd(&self) -> (i32, u32, u32) {
-        let z = self.0 + 719_468;
+        // i64 throughout: Date(i32::MAX).0 + 719_468 overflowed i32.
+        let z = self.0 as i64 + 719_468;
         let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
         let doe = z - era * 146_097;
         let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -574,7 +640,7 @@ impl Date {
         let mp = (5 * doy + 2) / 153;
         let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
         let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-        (if m <= 2 { y + 1 } else { y }, m, d)
+        ((if m <= 2 { y + 1 } else { y }) as i32, m, d)
     }
 }
 
@@ -603,13 +669,16 @@ pub struct Uuid(pub [u8; 16]);
 
 impl Uuid {
     pub fn parse(s: &str) -> Result<Self> {
-        let hex: String = s.chars().filter(|c| *c != '-').collect();
-        if hex.len() != 32 {
+        // Byte-wise: 16 multibyte chars are 32 bytes, and slicing
+        // the old collected String at byte offsets panicked on
+        // non-char-boundaries instead of returning an error.
+        let hex: Vec<u8> = s.bytes().filter(|b| *b != b'-').collect();
+        if hex.len() != 32 || !hex.iter().all(|b| b.is_ascii_hexdigit()) {
             return Err(VaziError::invalid(format!("invalid uuid: {s}")));
         }
         let mut out = [0u8; 16];
         for i in 0..16 {
-            out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
+            out[i] = u8::from_str_radix(std::str::from_utf8(&hex[i * 2..i * 2 + 2]).unwrap(), 16)
                 .map_err(|_| VaziError::invalid(format!("invalid uuid: {s}")))?;
         }
         Ok(Uuid(out))
@@ -1314,6 +1383,13 @@ fn decode_value_body_depth(r: &mut Reader, depth: usize) -> Result<Value> {
             if n > 1_000_000 {
                 return Err(VaziError::encoding("array too large"));
             }
+            // Each element needs at least its 1-byte tag in the
+            // remaining input, so a count beyond that is truncated
+            // data — and must not pre-allocate n Values (a 5-byte
+            // input claiming 1M elements used to allocate ~48 MiB).
+            if n as usize > r.buf.len() - r.pos {
+                return Err(VaziError::encoding("array count exceeds remaining input"));
+            }
             let mut items = Vec::with_capacity(n as usize);
             for _ in 0..n {
                 items.push(decode_value_body_depth(r, depth + 1)?);
@@ -1949,5 +2025,56 @@ mod tests {
             v = Value::Array(vec![v]);
         }
         assert_eq!(decode_value(&encode_value(&v)).unwrap(), v);
+    }
+
+    #[test]
+    fn overflow_and_panic_regressions() {
+        // Interval: huge counts error instead of saturating/wrapping.
+        assert!(Interval::parse("P99999999999999999D").is_err());
+        assert!(Interval::parse("P100000000000D").is_err());
+        assert!(Interval::parse("99999999999999999999 years").is_err());
+        assert!(Interval::parse("100000000000 days").is_err());
+        assert!(Interval::parse("999999999999:00:00").is_err());
+        assert!(Interval::parse("P5").is_err(), "unit-less value dropped");
+        assert!(Interval::parse("P").is_err());
+        assert!(Interval::parse("PT").is_err());
+        // Legitimate intervals still parse exactly.
+        assert_eq!(Interval::parse("P1Y2M3DT4H5M6S").unwrap().months, 14);
+        assert_eq!(
+            Interval::parse("1.5 years").unwrap(),
+            Interval {
+                months: 18,
+                micros: 0
+            }
+        );
+        assert_eq!(
+            Interval::parse("-2 hours").unwrap().micros,
+            -2 * 3_600_000_000
+        );
+        // Decimal: over-long fraction must not wrap the u8 scale.
+        let long_frac = format!("0.{}1", "0".repeat(293));
+        assert!(Decimal::parse(&long_frac).is_err());
+        assert_eq!(Decimal::parse("0.10").unwrap().scale, 2);
+        // Trailing zeros beyond scale 38 carry no value.
+        assert_eq!(
+            Decimal::parse(&format!("1.1{}", "0".repeat(100))).unwrap(),
+            Decimal::parse("1.1").unwrap()
+        );
+        // Uuid: multibyte input errors, never panics.
+        assert!(Uuid::parse(&"é".repeat(16)).is_err());
+        assert!(Uuid::parse("550e8400-e29b-41d4-a716-446655440000").is_ok());
+        // Date: extreme years error / round-trip without overflow.
+        assert!(Date::from_ymd(i32::MAX, 1, 1).is_err());
+        assert!(Date::from_ymd(i32::MIN, 1, 1).is_err());
+        let _ = Date(i32::MAX).to_ymd();
+        let _ = Date(i32::MIN).to_ymd();
+        assert_eq!(
+            Date::from_ymd(9999, 12, 31).unwrap().to_ymd(),
+            (9999, 12, 31)
+        );
+        // Array count beyond remaining input: error before allocating.
+        let mut buf = vec![ENCODING_VERSION, tags::ARRAY];
+        buf.extend_from_slice(&1_000_000u32.to_le_bytes());
+        assert!(decode_value(&buf).is_err());
     }
 }

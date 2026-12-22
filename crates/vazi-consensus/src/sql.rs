@@ -27,37 +27,106 @@
 //! `SqlApplier::db()` keep reading the superseded copy after a
 //! restore and must re-fetch `db()`.
 
-use crate::{Applier, LogIndex};
+use crate::{local_apply_error, Applier, LogIndex};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use vazi_sql::{format_value, parse_all, Session, Statement, VaziDb};
 
 pub const WATERMARK_TABLE: &str = "_vazi_consensus_applied";
 
-const VOLATILE_TOKENS: &[&str] = &[
-    "now(",
+/// Uniqueness for restore staging/backup directory names (the
+/// timestamp alone can collide across rapid restores/processes).
+static RESTORE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Bare volatile/session keywords: the parser evaluates these
+/// without parentheses, so any word-boundary occurrence in a
+/// replicated write would diverge across nodes (clock or session
+/// identity differs per node).
+const VOLATILE_KEYWORDS: &[&str] = &[
     "current_timestamp",
-    "gen_random_uuid(",
-    "uuid(",
-    "random(",
-    "nextval(",
-    "currval(",
-    "setval(",
-    "pg_try_advisory_lock(",
-    "pg_advisory_lock(",
-    "pg_advisory_unlock(",
+    "current_date",
+    "current_time",
+    "localtime",
+    "localtimestamp",
+    "current_user",
+    "session_user",
+    "user",
 ];
+
+/// Volatile functions: word-boundary name followed by `(`,
+/// allowing whitespace in between (`now ()` is still `now()`).
+const VOLATILE_FUNCTIONS: &[&str] = &[
+    "now",
+    "clock_timestamp",
+    "statement_timestamp",
+    "transaction_timestamp",
+    "timeofday",
+    "gen_random_uuid",
+    "uuid",
+    "random",
+    "setseed",
+    "nextval",
+    "currval",
+    "lastval",
+    "setval",
+    "pg_try_advisory_lock",
+    "pg_advisory_lock",
+    "pg_advisory_unlock",
+    "txid_current",
+    "pg_backend_pid",
+    "version",
+];
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+/// First volatile token in `lower` (already lowercased), if any.
+/// Word-boundary aware: `snow()`, `my_user`, `current_datelike`
+/// are identifiers, not volatile tokens. (Occurrences inside
+/// string literals are still rejected — a pre-existing,
+/// conservative false positive.)
+fn find_volatile_token(lower: &str) -> Option<&'static str> {
+    let bytes = lower.as_bytes();
+    let boundary_before = |i: usize| i == 0 || !is_ident_byte(bytes[i - 1]);
+    for token in VOLATILE_KEYWORDS {
+        let mut from = 0;
+        while let Some(rel) = lower[from..].find(token) {
+            let i = from + rel;
+            let end = i + token.len();
+            if boundary_before(i) && (end == bytes.len() || !is_ident_byte(bytes[end])) {
+                return Some(token);
+            }
+            from = i + 1;
+        }
+    }
+    for token in VOLATILE_FUNCTIONS {
+        let mut from = 0;
+        while let Some(rel) = lower[from..].find(token) {
+            let i = from + rel;
+            let mut end = i + token.len();
+            if boundary_before(i) {
+                while end < bytes.len() && bytes[end].is_ascii_whitespace() {
+                    end += 1;
+                }
+                if end < bytes.len() && bytes[end] == b'(' {
+                    return Some(token);
+                }
+            }
+            from = i + 1;
+        }
+    }
+    None
+}
 
 /// Validate that `sql` is a single deterministic write statement
 /// suitable for replication.
 pub fn validate_write(sql: &str) -> Result<(), String> {
     let lower = sql.to_ascii_lowercase();
-    for token in VOLATILE_TOKENS {
-        if lower.contains(token) {
-            return Err(format!(
-                "volatile function {token}...) is not allowed in replicated writes (would diverge across nodes)"
-            ));
-        }
+    if let Some(token) = find_volatile_token(&lower) {
+        return Err(format!(
+            "volatile token {token} is not allowed in replicated writes (would diverge across nodes)"
+        ));
     }
     if lower.contains(WATERMARK_TABLE) {
         return Err(format!("{WATERMARK_TABLE} is reserved for consensus"));
@@ -528,6 +597,36 @@ impl SqlApplier {
     /// the watermark past the entry in its own transaction (the
     /// entry is committed in the log; it must fail identically on
     /// every node and never wedge replay).
+    /// True when `code` describes this node's local condition
+    /// (IO, corruption, resources, contention) rather than a
+    /// property of the statement: another node may apply the same
+    /// entry fine, so this node must stall and retry instead of
+    /// recording a failure and advancing past it (see
+    /// `crate::LOCAL_APPLY_ERROR_PREFIX`).
+    fn is_local_error(code: vazi_core::ErrorCode) -> bool {
+        use vazi_core::ErrorCode::*;
+        matches!(
+            code,
+            Io | PageCorrupt
+                | WalCorrupt
+                | RecoveryFailed
+                | BufferPoolExhausted
+                | Internal
+                | LockConflict
+                | SerializationFailure
+                | RateLimited
+                | RecordTooLarge
+                | PayloadTooLarge
+                | NotImplemented
+                | ProtocolError
+                | SessionLease
+                | RevisionRetired
+                | TxnNotFound
+                | TxnAlreadyFinished
+                | TransactionNotFound
+        )
+    }
+
     fn apply_commands(
         &mut self,
         index: LogIndex,
@@ -538,12 +637,16 @@ impl SqlApplier {
         // Re-pin to the schema head: replicated DDL advances the
         // active revision, and this session must resolve against it.
         *session = self.db().session();
-        if Self::watermark(&mut session)? >= index {
+        // Watermark/BEGIN failures are local infrastructure
+        // errors: stall and retry, never skip the entry.
+        let watermark = Self::watermark(&mut session)
+            .map_err(|e| local_apply_error(format!("watermark read failed: {e}")))?;
+        if watermark >= index {
             return Ok(b"already applied".to_vec());
         }
         session
             .execute("BEGIN", &[])
-            .map_err(|e| e.message.clone())?;
+            .map_err(|e| local_apply_error(format!("BEGIN failed: {}", e.message)))?;
         let mut frames: Vec<Vec<u8>> = Vec::with_capacity(commands.len());
         let mut outcome: Result<(), vazi_core::VaziError> = Ok(());
         for command in commands {
@@ -566,9 +669,13 @@ impl SqlApplier {
                 );
                 match update {
                     Ok(_) => {
-                        session
-                            .execute("COMMIT", &[])
-                            .map_err(|e| e.message.clone())?;
+                        // COMMIT failure is ambiguous, but the
+                        // watermark rides in the same transaction:
+                        // retrying re-checks it and either finds
+                        // the entry applied or replays it whole.
+                        session.execute("COMMIT", &[]).map_err(|e| {
+                            local_apply_error(format!("COMMIT failed: {}", e.message))
+                        })?;
                         if batch && commands.iter().any(|c| !c.legacy) {
                             Ok(encode_batch_results(&frames))
                         } else if batch {
@@ -579,29 +686,47 @@ impl SqlApplier {
                     }
                     Err(e) => {
                         let _ = session.execute("ROLLBACK", &[]);
-                        Err(format!("watermark update failed: {}", e.message))
+                        Err(local_apply_error(format!(
+                            "watermark update failed: {}",
+                            e.message
+                        )))
                     }
                 }
             }
             Err(e) => {
                 let _ = session.execute("ROLLBACK", &[]);
-                // Advance the watermark past the failed entry in its
-                // own transaction.
+                if Self::is_local_error(e.code) {
+                    // Local failure: do not advance the watermark
+                    // or record a result — stall and retry. The
+                    // entry is committed and applies elsewhere;
+                    // skipping it here would diverge this node.
+                    return Err(local_apply_error(encode_apply_error(&e)));
+                }
+                // Deterministic SQL rejection: identical on every
+                // node. Advance the watermark past the failed
+                // entry in its own transaction. If even that
+                // fails locally, stall instead (retry re-runs the
+                // statement, fails deterministically again, and
+                // retries the advance).
                 *session = self.db().session();
-                session
-                    .execute("BEGIN", &[])
-                    .map_err(|e2| e2.message.clone())?;
-                session
-                    .execute(
+                let advance = (|| -> Result<(), vazi_core::VaziError> {
+                    session.execute("BEGIN", &[])?;
+                    session.execute(
                         &format!(
                             "UPDATE {WATERMARK_TABLE} SET applied_index = {index} WHERE id = 1"
                         ),
                         &[],
-                    )
-                    .map_err(|e2| e2.message.clone())?;
-                session
-                    .execute("COMMIT", &[])
-                    .map_err(|e2| e2.message.clone())?;
+                    )?;
+                    session.execute("COMMIT", &[])?;
+                    Ok(())
+                })();
+                if let Err(e2) = advance {
+                    let _ = session.execute("ROLLBACK", &[]);
+                    return Err(local_apply_error(format!(
+                        "watermark advance past deterministic failure failed: {}",
+                        e2.message
+                    )));
+                }
                 Err(encode_apply_error(&e))
             }
         }
@@ -609,6 +734,37 @@ impl SqlApplier {
 }
 
 impl SqlApplier {
+    /// Advance the watermark past `index` in its own transaction
+    /// (for deterministic failures that never entered
+    /// `apply_commands`). Local failures stall via
+    /// `LOCAL_APPLY_ERROR_PREFIX`.
+    fn advance_watermark_past(&mut self, index: LogIndex) -> Result<(), String> {
+        let mut session = self.session.lock().unwrap();
+        *session = self.db().session();
+        let watermark = Self::watermark(&mut session)
+            .map_err(|e| local_apply_error(format!("watermark read failed: {e}")))?;
+        if watermark >= index {
+            return Ok(());
+        }
+        let advance = (|| -> Result<(), vazi_core::VaziError> {
+            session.execute("BEGIN", &[])?;
+            session.execute(
+                &format!("UPDATE {WATERMARK_TABLE} SET applied_index = {index} WHERE id = 1"),
+                &[],
+            )?;
+            session.execute("COMMIT", &[])?;
+            Ok(())
+        })();
+        if let Err(e) = advance {
+            let _ = session.execute("ROLLBACK", &[]);
+            return Err(local_apply_error(format!(
+                "watermark advance failed: {}",
+                e.message
+            )));
+        }
+        Ok(())
+    }
+
     /// Replace the database with the snapshot archive: unpack
     /// beside the live directory, verify it opens and carries a
     /// watermark, swap directories, reopen (with the configured
@@ -635,7 +791,12 @@ impl SqlApplier {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let staging = parent.join(format!(".{base_name}.snapshot-staging-{stamp}"));
+        let unique = format!(
+            "{stamp}-{}-{}",
+            std::process::id(),
+            RESTORE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        );
+        let staging = parent.join(format!(".{base_name}.snapshot-staging-{unique}"));
         let unpacked = (|| -> Result<(), String> {
             std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
             unpack(&staging)?;
@@ -661,7 +822,7 @@ impl SqlApplier {
             return Err(e);
         }
         // Swap: live -> pre-snapshot backup, staging -> live.
-        let backup = parent.join(format!("{base_name}.pre-snapshot-{stamp}"));
+        let backup = parent.join(format!("{base_name}.pre-snapshot-{unique}"));
         // Drop our session first so no session state pins the old
         // database; external Arc holders keep the old inode, which
         // is documented on `db()`.
@@ -686,7 +847,7 @@ impl SqlApplier {
                 // Put the superseded directory back and reopen it
                 // so the applier is never left pointing at a
                 // database that does not open.
-                let failed = parent.join(format!("{base_name}.snapshot-failed-{stamp}"));
+                let failed = parent.join(format!("{base_name}.snapshot-failed-{unique}"));
                 let _ = std::fs::rename(&db_dir, &failed);
                 let _ = std::fs::rename(&backup, &db_dir);
                 if let Ok(db) = self.reopen_db(&db_dir) {
@@ -696,38 +857,59 @@ impl SqlApplier {
             }
         };
         // Ensure watermark table exists and pin it to the snapshot
-        // index (never move it backwards).
-        {
+        // index (never move it backwards). A failure here must not
+        // leave the applier half-swapped (live path restored, db
+        // handle still on the superseded copy): roll the whole
+        // swap back, exactly like a reopen failure.
+        #[allow(clippy::redundant_closure_call)]
+        let pinned = (|| -> Result<(), String> {
             let mut session = reopened.session();
-            session
-                .execute(
-                    &format!(
-                        "CREATE TABLE IF NOT EXISTS {WATERMARK_TABLE} \
-                         (id BIGINT PRIMARY KEY, applied_index BIGINT NOT NULL)"
-                    ),
-                    &[],
-                )
-                .map_err(|e| e.message.clone())?;
-            session
-                .execute(
-                    &format!(
-                        "INSERT INTO {WATERMARK_TABLE} VALUES (1, 0) ON CONFLICT (id) DO NOTHING"
-                    ),
-                    &[],
-                )
-                .map_err(|e| e.message.clone())?;
-            let current_watermark = Self::watermark(&mut session)?;
-            if current_watermark < index {
+            let result = (|| -> Result<(), String> {
                 session
                     .execute(
                         &format!(
-                            "UPDATE {WATERMARK_TABLE} SET applied_index = {index} WHERE id = 1"
+                            "CREATE TABLE IF NOT EXISTS {WATERMARK_TABLE} \
+                             (id BIGINT PRIMARY KEY, applied_index BIGINT NOT NULL)"
                         ),
                         &[],
                     )
                     .map_err(|e| e.message.clone())?;
-            }
+                session
+                    .execute(
+                        &format!(
+                            "INSERT INTO {WATERMARK_TABLE} VALUES (1, 0) \
+                             ON CONFLICT (id) DO NOTHING"
+                        ),
+                        &[],
+                    )
+                    .map_err(|e| e.message.clone())?;
+                let current_watermark = Self::watermark(&mut session)?;
+                if current_watermark < index {
+                    session
+                        .execute(
+                            &format!(
+                                "UPDATE {WATERMARK_TABLE} SET applied_index = {index} \
+                                 WHERE id = 1"
+                            ),
+                            &[],
+                        )
+                        .map_err(|e| e.message.clone())?;
+                }
+                Ok(())
+            })();
             session.disconnect();
+            result
+        })();
+        if let Err(e) = pinned {
+            drop(reopened);
+            let failed = parent.join(format!("{base_name}.snapshot-failed-{unique}"));
+            let _ = std::fs::rename(&db_dir, &failed);
+            let _ = std::fs::rename(&backup, &db_dir);
+            if let Ok(db) = self.reopen_db(&db_dir) {
+                *self.session.lock().unwrap() = db.session();
+                *self.db.lock().unwrap() = db;
+            }
+            return Err(format!("pin watermark on restored database: {e}"));
         }
         *self.db.lock().unwrap() = reopened.clone();
         {
@@ -828,7 +1010,16 @@ impl SqlApplier {
 
 impl Applier for SqlApplier {
     fn apply(&mut self, index: LogIndex, command: &[u8]) -> Result<Vec<u8>, String> {
-        let command = decode_command(command)?;
+        let command = match decode_command(command) {
+            Ok(command) => command,
+            Err(e) => {
+                // Undecodable entry: deterministic on every node.
+                // Advance the watermark so a restart replay does
+                // not diverge from the in-memory last_applied.
+                self.advance_watermark_past(index)?;
+                return Err(e);
+            }
+        };
         self.apply_commands(index, &[command], false)
     }
 
@@ -837,10 +1028,17 @@ impl Applier for SqlApplier {
     /// local transaction. Any failure rolls the whole batch back
     /// (no partial effects on any node).
     fn apply_batch(&mut self, index: LogIndex, commands: &[Vec<u8>]) -> Result<Vec<u8>, String> {
-        let decoded: Vec<SqlCommand> = commands
+        let decoded: Vec<SqlCommand> = match commands
             .iter()
             .map(|command| decode_command(command))
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<_, _>>()
+        {
+            Ok(decoded) => decoded,
+            Err(e) => {
+                self.advance_watermark_past(index)?;
+                return Err(e);
+            }
+        };
         self.apply_commands(index, &decoded, true)
     }
 
@@ -1063,7 +1261,17 @@ fn unarchive_dir_from_reader(
         }
         let rel = String::from_utf8(take(&mut reader, path_len)?)
             .map_err(|_| "snapshot archive path is not UTF-8".to_string())?;
-        if rel.starts_with('/') || rel.split('/').any(|part| part == ".." || part.is_empty()) {
+        // Reject Windows forms too: backslash separators, drive
+        // letters and alternate-data-stream colons (`C:\x`,
+        // `file:stream`), and `.` components — on Windows these
+        // escape or alias outside `dest` even though they look
+        // like plain relative paths on Unix.
+        if rel.starts_with('/')
+            || rel.contains('\\')
+            || rel
+                .split('/')
+                .any(|part| part == ".." || part == "." || part.is_empty() || part.contains(':'))
+        {
             return Err(format!(
                 "snapshot archive path {rel:?} is not a safe relative path"
             ));
@@ -1189,5 +1397,94 @@ mod command_encoding_tests {
     fn truncated_sql2_is_rejected() {
         let encoded = encode_command("INSERT INTO t VALUES ($1)", &[Value::Int64(1)], None);
         assert!(decode_command(&encoded[..encoded.len() - 2]).is_err());
+    }
+
+    #[test]
+    fn volatile_tokens_all_variants_rejected() {
+        for sql in [
+            "INSERT INTO t VALUES (now())",
+            "INSERT INTO t VALUES (now ())",
+            "INSERT INTO t VALUES (CURRENT_DATE)",
+            "INSERT INTO t VALUES (current_time)",
+            "INSERT INTO t VALUES (localtime)",
+            "INSERT INTO t VALUES (localtimestamp)",
+            "INSERT INTO t VALUES (current_user)",
+            "INSERT INTO t VALUES (session_user)",
+            "INSERT INTO t VALUES (user)",
+            "INSERT INTO t VALUES (current_timestamp)",
+            "INSERT INTO t VALUES (random ())",
+        ] {
+            assert!(validate_write(sql).is_err(), "volatile accepted: {sql}");
+        }
+        // Identifiers merely containing the names are fine.
+        for sql in [
+            "INSERT INTO snow VALUES (1)",
+            "INSERT INTO t (my_user, current_datelike) VALUES (1, 2)",
+            "INSERT INTO users VALUES (1)",
+        ] {
+            assert!(
+                validate_write(sql).is_ok(),
+                "false positive: {sql}: {:?}",
+                validate_write(sql)
+            );
+        }
+    }
+
+    #[test]
+    fn local_vs_deterministic_error_classification() {
+        use vazi_core::ErrorCode::*;
+        for code in [
+            Io,
+            PageCorrupt,
+            WalCorrupt,
+            BufferPoolExhausted,
+            Internal,
+            LockConflict,
+        ] {
+            assert!(SqlApplier::is_local_error(code), "{code:?} must stall");
+        }
+        for code in [
+            SyntaxError,
+            UndefinedTable,
+            ConstraintViolation,
+            DuplicateKey,
+            PermissionDenied,
+        ] {
+            assert!(!SqlApplier::is_local_error(code), "{code:?} must advance");
+        }
+    }
+
+    #[test]
+    fn archive_windows_paths_rejected() {
+        fn archive_with_path(rel: &str) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(ARCHIVE_MAGIC);
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&(rel.len() as u32).to_le_bytes());
+            out.extend_from_slice(rel.as_bytes());
+            out.extend_from_slice(&1u64.to_le_bytes());
+            out.push(b'x');
+            out
+        }
+        let dest =
+            std::env::temp_dir().join(format!("vazi-archive-winpath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dest);
+        std::fs::create_dir_all(&dest).unwrap();
+        for rel in [
+            "..\\evil",
+            "C:\\evil",
+            "file:stream",
+            "./x",
+            "a/./b",
+            "/abs",
+            "../x",
+        ] {
+            assert!(
+                unarchive_dir(&archive_with_path(rel), &dest).is_err(),
+                "unsafe archive path accepted: {rel}"
+            );
+        }
+        assert!(unarchive_dir(&archive_with_path("ok/file.txt"), &dest).is_ok());
+        let _ = std::fs::remove_dir_all(&dest);
     }
 }

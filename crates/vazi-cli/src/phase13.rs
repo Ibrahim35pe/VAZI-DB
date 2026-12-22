@@ -3,9 +3,10 @@
 //!
 //! Backup model (honest scope): a backup is a directory containing a
 //! checkpointed copy of the data file (`data.vazi`), the post-checkpoint
-//! WAL, auth/token/audit files when present, a logical SQL export, a
-//! schema-only export, `manifest.txt` and `SHA256SUMS` covering every
-//! file.
+//! WAL, the cold tier (`cold/manifest` + `cold/seg-*.bin`, where
+//! demoted records live exclusively) when present, auth/token/audit
+//! files when present, a logical SQL export, a schema-only export,
+//! `manifest.txt` and `SHA256SUMS` covering every file.
 //!
 //! Phase B additions:
 //! - **Encrypted backups** (`--encrypt`, passphrase from
@@ -62,6 +63,21 @@
 //!   reference blob ids that will not exist after restore) instead
 //!   of silently succeeding. Incremental backups and WAL archives
 //!   still carry no blobs.
+//! - **Cold tier in full backups**: `backup create` and hot backup
+//!   copy every `cold/*` file (manifest + segments), list them in
+//!   `files=` with backup-relative paths (so SHA256SUMS and
+//!   `--encrypt` cover them — an encrypted backup must not leave
+//!   cold segments in plaintext beside the sealed heap), and record
+//!   `cold=<count>,<bytes>` in the manifest. Verify/restore check
+//!   that the listed cold files are exactly the ones present and
+//!   install them into the restored data dir, so demoted records
+//!   actually come back. A pre-cold-line backup that physically
+//!   contains an unlisted `cold/` (old hot backups copied it but
+//!   never listed it) is restored with those files plus an explicit
+//!   warning that they were not checksum-covered. Incremental
+//!   backups and WAL archives carry no cold tier: cold state is as
+//!   of the full base backup, and demotions/promotions after it are
+//!   not tracked (restore prints this limit with WAL/incrementals).
 //! - **Blob PITR semantics**: blob commits stamp `commit_lsn`
 //!   (engine LSN at commit) into the metadata. `restore
 //!   --target-lsn N` excludes blobs stamped after N; unstamped
@@ -110,6 +126,51 @@ pub fn dispatch(args: &[String]) -> Option<CmdResult> {
 
 fn sha256_hex(data: &[u8]) -> String {
     vazi_protocol::crypto::hex(&vazi_protocol::crypto::sha256(data))
+}
+
+/// Join a backup-relative path from a manifest/SHA256SUMS onto
+/// `base`, refusing anything that could escape it: absolute paths,
+/// `..` components, backslashes, empty names. A crafted backup
+/// must not read or write outside its own directory.
+fn safe_join(base: &Path, rel: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    if rel.is_empty() || rel.contains('\\') || rel.contains('\0') {
+        return Err(format!("unsafe backup path {rel:?}; refusing"));
+    }
+    let path = Path::new(rel);
+    let mut out = base.to_path_buf();
+    let mut components = 0usize;
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => {
+                out.push(part);
+                components += 1;
+            }
+            Component::CurDir => {}
+            _ => return Err(format!("unsafe backup path {rel:?}; refusing")),
+        }
+    }
+    if components == 0 {
+        return Err(format!("unsafe backup path {rel:?}; refusing"));
+    }
+    Ok(out)
+}
+
+/// SHA-256 of a file, streamed (backup payloads can be media-sized).
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    use std::io::Read as _;
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut hasher = vazi_protocol::crypto::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(vazi_protocol::crypto::hex(&hasher.finalize()))
 }
 
 fn now_micros() -> i64 {
@@ -378,8 +439,8 @@ const BACKUP_FILES: &[&str] = &[
 fn write_checksums(dir: &Path, files: &[String]) -> Result<(), String> {
     let mut lines = String::new();
     for name in files {
-        let data = std::fs::read(dir.join(name)).map_err(|e| format!("read {name}: {e}"))?;
-        lines.push_str(&format!("{}  {}\n", sha256_hex(&data), name));
+        let path = safe_join(dir, name)?;
+        lines.push_str(&format!("{}  {}\n", sha256_file_hex(&path)?, name));
     }
     std::fs::write(dir.join("SHA256SUMS"), lines).map_err(|e| e.to_string())
 }
@@ -522,6 +583,146 @@ fn verify_backup_blobs(
     Ok(Some(metas))
 }
 
+/// Cold-tier files of a materialized backup, verified against its
+/// manifest. `files` are backup-relative (`cold/<name>`), sorted.
+struct ColdBackup {
+    files: Vec<String>,
+    bytes: u64,
+    /// A pre-`cold=`-line backup (old hot backups) that physically
+    /// contains `cold/` files its manifest/SHA256SUMS never listed:
+    /// they are restored (the records exist nowhere else) but were
+    /// not checksum-covered, and callers must warn explicitly.
+    legacy_unlisted: bool,
+}
+
+/// Regular files directly under `<dir>/cold/`, as sorted
+/// (`cold/<name>`, bytes) pairs. Names that cannot be represented
+/// in the comma-separated `files=` list or line-based SHA256SUMS
+/// are an error, never silently skipped.
+fn cold_dir_files(dir: &Path) -> Result<Vec<(String, u64)>, String> {
+    let cold = dir.join("cold");
+    if !cold.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut out: Vec<(String, u64)> = Vec::new();
+    for entry in std::fs::read_dir(&cold).map_err(|e| format!("read {}: {e}", cold.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().map_err(|e| e.to_string())?.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.is_empty()
+            || name.contains([',', '\n', '\r', '\\'])
+            || entry.file_name().to_str().is_none()
+        {
+            return Err(format!(
+                "cold tier file name {name:?} cannot be listed in a backup manifest; refusing"
+            ));
+        }
+        let bytes = entry.metadata().map_err(|e| e.to_string())?.len();
+        out.push((format!("cold/{name}"), bytes));
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Copy `<src>/cold/*` into `<dst>/cold/` (offline `backup
+/// create`); returns the backup-relative names and total bytes to
+/// list in `files=` / `cold=`.
+fn copy_cold_tier(src_dir: &Path, dst_dir: &Path) -> Result<(Vec<String>, u64), String> {
+    let files = cold_dir_files(src_dir)?;
+    if files.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    std::fs::create_dir_all(dst_dir.join("cold")).map_err(|e| e.to_string())?;
+    let mut bytes = 0u64;
+    for (name, len) in &files {
+        let src = safe_join(src_dir, name)?;
+        let dst = safe_join(dst_dir, name)?;
+        std::fs::copy(&src, &dst).map_err(|e| format!("copy {name}: {e}"))?;
+        bytes += len;
+    }
+    Ok((files.into_iter().map(|(name, _)| name).collect(), bytes))
+}
+
+/// Verify the cold tier of a materialized (decrypted if needed)
+/// backup against its manifest: when a `cold=<count>,<bytes>` line
+/// is present, the manifest `files=` cold entries must be exactly
+/// the files present, with matching count/byte totals — a missing
+/// or extra segment refuses the restore instead of silently
+/// losing (or resurrecting) demoted records.
+fn verify_backup_cold(
+    materialized: &Path,
+    manifest: &HashMap<String, String>,
+) -> Result<ColdBackup, String> {
+    let actual = cold_dir_files(materialized)?;
+    let actual_names: Vec<String> = actual.iter().map(|(name, _)| name.clone()).collect();
+    let actual_bytes: u64 = actual.iter().map(|(_, len)| len).sum();
+    let listed: Vec<String> = {
+        let mut names: Vec<String> = manifest
+            .get("files")
+            .cloned()
+            .unwrap_or_default()
+            .split(',')
+            .filter(|n| !n.is_empty())
+            .map(|n| n.strip_suffix(".enc").unwrap_or(n).to_string())
+            .filter(|n| n.starts_with("cold/"))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    };
+    match manifest.get("cold") {
+        Some(text) => {
+            let (count, bytes) = text.split_once(',').ok_or_else(|| {
+                format!("manifest cold={text:?} is malformed (want <count>,<bytes>)")
+            })?;
+            let count: usize = count
+                .trim()
+                .parse()
+                .map_err(|_| format!("manifest cold={text:?} has a bad count"))?;
+            let bytes: u64 = bytes
+                .trim()
+                .parse()
+                .map_err(|_| format!("manifest cold={text:?} has a bad byte total"))?;
+            if listed != actual_names || count != actual_names.len() || bytes != actual_bytes {
+                return Err(format!(
+                    "manifest says cold={count},{bytes} with files= cold entries {listed:?} but the backup holds {actual_names:?} ({actual_bytes} byte(s)); the backup is incomplete or tampered"
+                ));
+            }
+            Ok(ColdBackup {
+                files: actual_names,
+                bytes: actual_bytes,
+                legacy_unlisted: false,
+            })
+        }
+        None if listed.is_empty() => Ok(ColdBackup {
+            // No cold= line and nothing listed: either the database
+            // had no cold tier, or this is an old hot backup that
+            // copied cold/ without listing it (legacy_unlisted).
+            legacy_unlisted: !actual_names.is_empty(),
+            files: actual_names,
+            bytes: actual_bytes,
+        }),
+        None => {
+            // Listed but no totals line: the list must still match
+            // exactly what is present.
+            if listed != actual_names {
+                return Err(format!(
+                    "manifest files= cold entries {listed:?} do not match the cold files in the backup {actual_names:?}; refusing"
+                ));
+            }
+            Ok(ColdBackup {
+                files: actual_names,
+                bytes: actual_bytes,
+                legacy_unlisted: false,
+            })
+        }
+    }
+}
+
+const LEGACY_COLD_WARNING: &str = "WARNING: this backup contains cold/ files that its manifest/SHA256SUMS do not list (taken before cold files were included in backup manifests); they are restored so demoted records are not lost, but they were not checksum-covered — verify the restored data before trusting it";
+
 /// Verify SHA256SUMS; returns manifest on success.
 fn verify_checksums(dir: &Path) -> Result<HashMap<String, String>, String> {
     let manifest = read_manifest(dir)?;
@@ -533,9 +734,9 @@ fn verify_checksums(dir: &Path) -> Result<HashMap<String, String>, String> {
         let Some((expected, name)) = line.split_once("  ") else {
             return Err(format!("malformed SHA256SUMS line: {line}"));
         };
-        let data =
-            std::fs::read(dir.join(name)).map_err(|_| format!("backup file {name} is missing"))?;
-        let actual = sha256_hex(&data);
+        let path = safe_join(dir, name)?;
+        let actual =
+            sha256_file_hex(&path).map_err(|_| format!("backup file {name} is missing"))?;
         if actual != expected {
             return Err(format!(
                 "checksum mismatch for {name}: expected {expected}, got {actual} (backup is corrupt)"
@@ -621,12 +822,13 @@ fn seal_backup_files(
         .map_err(|e| e.to_string())?;
     let mut stored = Vec::new();
     for name in files {
-        let src = std::fs::File::open(dir.join(name)).map_err(|e| format!("open {name}: {e}"))?;
+        let src_path = safe_join(dir, name)?;
+        let src = std::fs::File::open(&src_path).map_err(|e| format!("open {name}: {e}"))?;
         let enc_name = format!("{name}.enc");
-        let dst = std::fs::File::create(dir.join(&enc_name))
+        let dst = std::fs::File::create(safe_join(dir, &enc_name)?)
             .map_err(|e| format!("create {enc_name}: {e}"))?;
         vazi_crypto::seal_stream(&key, &salt, src, dst).map_err(|e| e.to_string())?;
-        std::fs::remove_file(dir.join(name)).map_err(|e| e.to_string())?;
+        std::fs::remove_file(&src_path).map_err(|e| e.to_string())?;
         stored.push(enc_name);
     }
     Ok(stored)
@@ -654,18 +856,22 @@ fn materialize_backup(
         let files = manifest.get("files").cloned().unwrap_or_default();
         for name in files.split(',').filter(|n| !n.is_empty()) {
             let plain_name = name.strip_suffix(".enc").unwrap_or(name);
-            let mut src = std::fs::File::open(backup_dir.join(name))
-                .map_err(|e| format!("open {name}: {e}"))?;
+            // Manifest paths are attacker-controlled in a crafted
+            // backup: never read/write outside the backup/temp dir.
+            let src_path = safe_join(backup_dir, name)?;
+            let dst_path = safe_join(&tmp, plain_name)?;
+            let mut src =
+                std::fs::File::open(&src_path).map_err(|e| format!("open {name}: {e}"))?;
             let (salt, header) =
                 vazi_crypto::encrypted_file_salt(&mut src).map_err(|e| e.to_string())?;
             let key =
                 vazi_crypto::derive_key(&passphrase, &salt, vazi_crypto::Argon2Params::default())
                     .map_err(|e| e.to_string())?;
             // Blob payloads live under blobs/ in the backup.
-            if let Some(parent) = tmp.join(plain_name).parent() {
+            if let Some(parent) = dst_path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            let dst = std::fs::File::create(tmp.join(plain_name)).map_err(|e| e.to_string())?;
+            let dst = std::fs::File::create(&dst_path).map_err(|e| e.to_string())?;
             vazi_crypto::open_stream(&key, &header, src, dst).map_err(|e| {
                 format!("decrypt {name} failed (wrong VAZI_BACKUP_PASSPHRASE?): {e}")
             })?;
@@ -774,7 +980,7 @@ fn backup_incremental(
         ),
     );
     println!(
-        "incremental backup created at {} base_lsn={through} through_lsn={new_through} wal_bytes={} encrypted={encrypt} (incrementals carry no blobs; blobs come from the full base backup)",
+        "incremental backup created at {} base_lsn={through} through_lsn={new_through} wal_bytes={} encrypted={encrypt} (incrementals carry no blobs or cold tier; both come from the full base backup)",
         backup_dir.display(),
         segment.len()
     );
@@ -901,6 +1107,15 @@ fn backup_create(data_dir: &Path, backup_dir: &Path, encrypt: bool) -> CmdResult
     }
     copied.extend(blobs.files.iter().cloned());
 
+    // Cold tier: demoted records exist ONLY in cold/ segments +
+    // manifest, so an offline backup that copies just the heap
+    // silently loses them on restore. Listed in files= with
+    // backup-relative paths, so SHA256SUMS and --encrypt cover
+    // them like every other payload file.
+    let (cold_files, cold_bytes) =
+        copy_cold_tier(data_dir, backup_dir).map_err(|e| format!("copy cold tier: {e}"))?;
+    copied.extend(cold_files.iter().cloned());
+
     let stored = if encrypt {
         let pass = backup_passphrase().ok_or("--encrypt needs VAZI_BACKUP_PASSPHRASE set")?;
         seal_backup_files(backup_dir, &copied, &pass)?
@@ -908,11 +1123,13 @@ fn backup_create(data_dir: &Path, backup_dir: &Path, encrypt: bool) -> CmdResult
         copied
     };
     let manifest = format!(
-        "format=vazi-backup-v1\ntype=full\ncreated_at_micros={}\ndatabase={database}\nbase_lsn={base_lsn}\nthrough_lsn={base_lsn}\nschema_revision={revision}\nencrypted={encrypt}\nvazi_version={}\nblobs={},{}\nfiles={}\n",
+        "format=vazi-backup-v1\ntype=full\ncreated_at_micros={}\ndatabase={database}\nbase_lsn={base_lsn}\nthrough_lsn={base_lsn}\nschema_revision={revision}\nencrypted={encrypt}\nvazi_version={}\nblobs={},{}\ncold={},{}\nfiles={}\n",
         now_micros(),
         env!("CARGO_PKG_VERSION"),
         blobs.count,
         blobs.bytes,
+        cold_files.len(),
+        cold_bytes,
         stored.join(",")
     );
     std::fs::write(backup_dir.join("manifest.txt"), manifest).map_err(|e| e.to_string())?;
@@ -920,10 +1137,12 @@ fn backup_create(data_dir: &Path, backup_dir: &Path, encrypt: bool) -> CmdResult
     summed.push("manifest.txt".into());
     write_checksums(backup_dir, &summed)?;
     println!(
-        "backup created at {} base_lsn={base_lsn} schema_revision={revision} encrypted={encrypt} blobs={} blob_bytes={} files={}",
+        "backup created at {} base_lsn={base_lsn} schema_revision={revision} encrypted={encrypt} blobs={} blob_bytes={} cold_files={} cold_bytes={} files={}",
         backup_dir.display(),
         blobs.count,
         blobs.bytes,
+        cold_files.len(),
+        cold_bytes,
         stored.join(",")
     );
     Ok(())
@@ -948,7 +1167,7 @@ fn backup_list(root: &Path) -> CmdResult {
         if let Ok(manifest) = read_manifest(&path) {
             found += 1;
             println!(
-                "{} database={} base_lsn={} schema_revision={} blobs={} created_at_micros={}",
+                "{} database={} base_lsn={} schema_revision={} blobs={} cold={} created_at_micros={}",
                 path.display(),
                 manifest.get("database").map(|s| s.as_str()).unwrap_or("?"),
                 manifest.get("base_lsn").map(|s| s.as_str()).unwrap_or("?"),
@@ -960,6 +1179,10 @@ fn backup_list(root: &Path) -> CmdResult {
                     .get("blobs")
                     .map(|s| s.as_str())
                     .unwrap_or("none(pre-blobs)"),
+                manifest
+                    .get("cold")
+                    .map(|s| s.as_str())
+                    .unwrap_or("none(pre-cold)"),
                 manifest
                     .get("created_at_micros")
                     .map(|s| s.as_str())
@@ -985,7 +1208,7 @@ fn backup_verify(backup_dir: &Path) -> CmdResult {
             let _ = std::fs::remove_dir_all(&materialized);
         }
         println!(
-            "incremental backup OK {} base_lsn={} through_lsn={} wal_segment_bytes={frames} checksums verified (restore with its full backup to query-prove; incrementals carry no blobs)",
+            "incremental backup OK {} base_lsn={} through_lsn={} wal_segment_bytes={frames} checksums verified (restore with its full backup to query-prove; incrementals carry no blobs or cold tier)",
             backup_dir.display(),
             manifest.get("base_lsn").map(|v| v.as_str()).unwrap_or("?"),
             manifest.get("through_lsn").map(|v| v.as_str()).unwrap_or("?"),
@@ -1007,6 +1230,21 @@ fn backup_verify(backup_dir: &Path) -> CmdResult {
     if blob_metas.is_none() {
         eprintln!("{OLD_BACKUP_NO_BLOBS_WARNING}");
     }
+    // Cold tier: listed files must be exactly the ones present
+    // (count/bytes vs the cold= line); a legacy unlisted cold/
+    // warns explicitly instead of passing silently.
+    let cold = match verify_backup_cold(&materialized, &manifest) {
+        Ok(cold) => cold,
+        Err(e) => {
+            if owned {
+                let _ = std::fs::remove_dir_all(&materialized);
+            }
+            return Err(e);
+        }
+    };
+    if cold.legacy_unlisted {
+        eprintln!("{LEGACY_COLD_WARNING}");
+    }
     // Query proof on a throwaway copy so verification never mutates the backup.
     let tmp = std::env::temp_dir().join(format!(
         "vazi-backup-verify-{}-{}",
@@ -1020,6 +1258,17 @@ fn backup_verify(backup_dir: &Path) -> CmdResult {
             if src.exists() {
                 std::fs::copy(&src, tmp.join(name)).map_err(|e| e.to_string())?;
             }
+        }
+        // Cold segments ride along: demoted records exist only
+        // there, so a heap-only proof copy would under-count (or
+        // fail to read) exactly the rows the backup must preserve.
+        for name in &cold.files {
+            let src = safe_join(&materialized, name)?;
+            let dst = safe_join(&tmp, name)?;
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::copy(&src, &dst).map_err(|e| format!("copy {name}: {e}"))?;
         }
         query_proof(&tmp)
     })();
@@ -1037,9 +1286,11 @@ fn backup_verify(backup_dir: &Path) -> CmdResult {
         None => "blobs=none (pre-blobs backup, see warning)".to_string(),
     };
     println!(
-        "backup OK {} base_lsn={} checksums verified, {blob_summary}, restored-copy query proof:",
+        "backup OK {} base_lsn={} checksums verified, {blob_summary}, cold_files={} cold_bytes={}, restored-copy query proof:",
         backup_dir.display(),
-        manifest.get("base_lsn").map(|s| s.as_str()).unwrap_or("?")
+        manifest.get("base_lsn").map(|s| s.as_str()).unwrap_or("?"),
+        cold.files.len(),
+        cold.bytes
     );
     for (table, count) in counts {
         println!("  {table}: {count} row(s)");
@@ -1273,6 +1524,12 @@ fn backup_restore(
         if blob_metas.is_none() {
             eprintln!("{OLD_BACKUP_NO_BLOBS_WARNING}");
         }
+        // Cold tier verified the same way (listed == present,
+        // count/bytes vs cold=) before the destination is touched.
+        let cold = verify_backup_cold(&materialized, &manifest)?;
+        if cold.legacy_unlisted {
+            eprintln!("{LEGACY_COLD_WARNING}");
+        }
         backup_restore_inner(
             &materialized,
             &manifest,
@@ -1283,6 +1540,7 @@ fn backup_restore(
             incrementals,
             backup_dir,
             blob_metas.as_deref(),
+            &cold,
         )
     })();
     if owned {
@@ -1377,11 +1635,10 @@ fn install_backup_blobs(
         std::fs::create_dir_all(&dest_blobs).map_err(|e| e.to_string())?;
         for suffix in ["blob", "meta.json"] {
             let name = format!("{}.{suffix}", meta.id);
-            std::fs::copy(
-                materialized.join("blobs").join(&name),
-                dest_blobs.join(&name),
-            )
-            .map_err(|e| format!("copy blob {name}: {e}"))?;
+            // meta.id comes from the backup's metadata file.
+            let src = safe_join(&materialized.join("blobs"), &name)?;
+            let dst = safe_join(&dest_blobs, &name)?;
+            std::fs::copy(&src, &dst).map_err(|e| format!("copy blob {name}: {e}"))?;
         }
         installed += 1;
         installed_bytes += meta.size;
@@ -1402,6 +1659,38 @@ fn install_backup_blobs(
     Ok(())
 }
 
+/// Install the verified cold tier from the materialized backup
+/// into `<staging>/cold/`, so demoted records (which exist only
+/// in these segments) actually come back on restore. Paths come
+/// from the manifest, so both sides go through `safe_join`.
+fn install_backup_cold(
+    materialized: &Path,
+    staging: &Path,
+    cold: &ColdBackup,
+    notes: &mut Vec<String>,
+) -> Result<(), String> {
+    if cold.files.is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(staging.join("cold")).map_err(|e| e.to_string())?;
+    for name in &cold.files {
+        let src = safe_join(materialized, name)?;
+        let dst = safe_join(staging, name)?;
+        std::fs::copy(&src, &dst).map_err(|e| format!("copy {name}: {e}"))?;
+    }
+    notes.push(format!(
+        "cold tier restored: {} file(s) ({} bytes){}",
+        cold.files.len(),
+        cold.bytes,
+        if cold.legacy_unlisted {
+            " (legacy unlisted cold/, see warning)"
+        } else {
+            ""
+        }
+    ));
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn backup_restore_inner(
     materialized: &Path,
@@ -1413,6 +1702,7 @@ fn backup_restore_inner(
     incrementals: &[PathBuf],
     backup_dir: &Path,
     blob_metas: Option<&[vazi_server::blob::BlobMeta]>,
+    cold: &ColdBackup,
 ) -> CmdResult {
     let base_lsn: u64 = manifest
         .get("base_lsn")
@@ -1472,6 +1762,7 @@ fn backup_restore_inner(
         target_lsn,
         incrementals,
         blob_metas,
+        cold,
     );
     let (counts, applied_through, notes) = match built {
         Ok(done) => done,
@@ -1523,6 +1814,7 @@ fn restore_into_staging(
     target_lsn: Option<u64>,
     incrementals: &[PathBuf],
     blob_metas: Option<&[vazi_server::blob::BlobMeta]>,
+    cold: &ColdBackup,
 ) -> Result<RestoreOutcome, String> {
     let mut notes: Vec<String> = Vec::new();
     for name in BACKUP_FILES {
@@ -1537,9 +1829,10 @@ fn restore_into_staging(
     if let Some(metas) = blob_metas {
         install_backup_blobs(materialized, staging, metas, target_lsn, &mut notes)?;
     }
+    install_backup_cold(materialized, staging, cold, &mut notes)?;
     if target_lsn.is_some() || !wal_archives.is_empty() || !incrementals.is_empty() {
         notes.push(
-            "note: blobs are restored as of the full base backup (filtered by commit_lsn when --target-lsn is given); blobs committed after the base backup are not in it, and blobs deleted after the base backup reappear — WAL archives/incrementals do not track blob changes"
+            "note: blobs and the cold tier are restored as of the full base backup (blobs filtered by commit_lsn when --target-lsn is given); blobs committed after the base backup are not in it, blobs deleted after the base backup reappear, and cold demotions/promotions after the base backup are not tracked — WAL archives/incrementals do not track blob or cold-tier changes"
                 .to_string(),
         );
     }
@@ -1816,14 +2109,17 @@ fn audit_command(args: &[String]) -> CmdResult {
 fn running_server_pid(dir: &Path) -> Option<String> {
     for name in ["vazi-server.pid", "vazi.pid"] {
         if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
-            if let Some(pid) = text.lines().find_map(|l| l.strip_prefix("pid=")) {
-                let pid = pid.trim();
-                #[cfg(unix)]
-                if Path::new(&format!("/proc/{pid}")).exists() {
+            let info: HashMap<String, String> = text
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+                .collect();
+            // pid <= 1 or a reused pid belonging to another program
+            // is not a running server.
+            if let Ok(pid) = crate::parse_pidfile_pid(&info) {
+                if crate::pid_identity_ok(&info, pid) {
                     return Some(pid.to_string());
                 }
-                #[cfg(not(unix))]
-                return Some(pid.to_string());
             }
         }
     }

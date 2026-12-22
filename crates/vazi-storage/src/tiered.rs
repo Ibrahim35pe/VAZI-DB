@@ -160,7 +160,7 @@ impl AccessTracker {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ColdRef {
+pub(crate) struct ColdRef {
     segment: u64,
     offset: u64,
     stored_len: u32,
@@ -253,11 +253,34 @@ impl ColdStore {
                                 .map_err(|_| VaziError::corrupt("cold manifest: bad number"))
                         };
                         let rid = RecordId(parse_u64(1)?);
+                        // Lengths are untrusted manifest input: a
+                        // value above u32 used to truncate silently
+                        // (`as u32`), and fetch() then allocated
+                        // stored_len bytes unchecked. Bound both by
+                        // the hard record cap (stored adds at most
+                        // AEAD overhead over the encoded record).
+                        let stored_len = parse_u64(4)?;
+                        let original_len = parse_u64(5)?;
+                        if original_len > vazi_core::HARD_MAX_RECORD_BYTES as u64
+                            || stored_len
+                                > vazi_core::HARD_MAX_RECORD_BYTES as u64
+                                    + vazi_crypto::SEAL_OVERHEAD as u64
+                        {
+                            return Err(VaziError::corrupt(
+                                "cold manifest: record length out of range",
+                            ));
+                        }
+                        if entries.contains_key(&rid) {
+                            return Err(VaziError::corrupt(format!(
+                                "cold manifest: duplicate record {}",
+                                rid.0
+                            )));
+                        }
                         let entry = ColdRef {
                             segment: parse_u64(2)?,
                             offset: parse_u64(3)?,
-                            stored_len: parse_u64(4)? as u32,
-                            original_len: parse_u64(5)? as u32,
+                            stored_len: stored_len as u32,
+                            original_len: original_len as u32,
                             original_crc: u32::from_str_radix(parts[6], 16)
                                 .map_err(|_| VaziError::corrupt("cold manifest: bad crc"))?,
                             compressed: parts[7] == "1",
@@ -295,6 +318,39 @@ impl ColdStore {
                         "cold manifest references missing segment seg-{segment}.bin"
                     )));
                 }
+            }
+            // Every referenced range must lie inside its segment
+            // file, and next_segment must be past every referenced
+            // segment: a manifest claiming next_segment <= an
+            // existing segment would make the next demotion
+            // truncate (File::create) a live segment file. Heal
+            // next_segment upward (the referenced data is intact);
+            // out-of-range record ranges are corruption.
+            let mut max_segment = 0u64;
+            for entry in entries.values() {
+                if entry.segment == 0 {
+                    return Err(VaziError::corrupt("cold manifest: segment id 0 is invalid"));
+                }
+                max_segment = max_segment.max(entry.segment);
+                let seg_len = std::fs::metadata(dir.join(format!("seg-{}.bin", entry.segment)))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                if entry
+                    .offset
+                    .checked_add(entry.stored_len as u64)
+                    .map(|end| end > seg_len)
+                    .unwrap_or(true)
+                {
+                    return Err(VaziError::corrupt(format!(
+                        "cold manifest: record range {}..{} beyond segment {} length {seg_len}",
+                        entry.offset,
+                        entry.offset.saturating_add(entry.stored_len as u64),
+                        entry.segment
+                    )));
+                }
+            }
+            if next_segment <= max_segment {
+                next_segment = max_segment + 1;
             }
             // Best-effort removal of orphan segments from crashed
             // demotions (written but never manifested).
@@ -454,6 +510,20 @@ impl ColdStore {
         };
         let seg_path = self.dir.join(format!("seg-{}.bin", entry.segment));
         let mut file = std::fs::File::open(&seg_path)?;
+        // Bound the allocation by the real segment size, not just
+        // the manifest's claim.
+        let seg_len = file.metadata()?.len();
+        if entry
+            .offset
+            .checked_add(entry.stored_len as u64)
+            .map(|end| end > seg_len)
+            .unwrap_or(true)
+        {
+            return Err(VaziError::corrupt(format!(
+                "cold record {} range beyond segment {} length {seg_len}",
+                record_id.0, entry.segment
+            )));
+        }
         file.seek(SeekFrom::Start(entry.offset))?;
         let mut stored = vec![0u8; entry.stored_len as usize];
         file.read_exact(&mut stored)?;
@@ -493,20 +563,41 @@ impl ColdStore {
     /// now-unreferenced segment files are removed best-effort.
     /// Returns how many entries were actually removed.
     pub fn remove_many(&mut self, ids: &[RecordId], persist: bool) -> Result<usize> {
-        let mut removed = 0usize;
+        let mut removed: Vec<(RecordId, ColdRef)> = Vec::new();
         for id in ids {
-            if self.entries.remove(id).is_some() {
-                removed += 1;
+            if let Some(entry) = self.entries.remove(id) {
+                removed.push((*id, entry));
             }
         }
-        if removed == 0 {
+        if removed.is_empty() {
             return Ok(0);
         }
         if persist {
-            self.persist_manifest()?;
+            if let Err(e) = self.persist_manifest() {
+                // Manifest did not land: restore the in-memory
+                // entries so a retry re-attempts the persist.
+                // Without this, the removal existed only in memory;
+                // a later checkpoint could truncate the WAL delete
+                // that justified it, and the record would resurrect
+                // from the stale manifest on reopen.
+                for (id, entry) in removed {
+                    self.entries.insert(id, entry);
+                }
+                return Err(e);
+            }
             self.delete_unreferenced_segments();
         }
-        Ok(removed)
+        Ok(removed.len())
+    }
+
+    /// Snapshot/restore of the in-memory entry map, for callers
+    /// (vacuum) that must roll back deferred removals when a later
+    /// step fails before the manifest is persisted.
+    pub(crate) fn snapshot_entries(&self) -> BTreeMap<RecordId, ColdRef> {
+        self.entries.clone()
+    }
+    pub(crate) fn restore_entries(&mut self, entries: BTreeMap<RecordId, ColdRef>) {
+        self.entries = entries;
     }
 
     /// Persist the current in-memory manifest (after deferred
@@ -574,5 +665,57 @@ mod tests {
         assert_eq!(tracker.last_access(2), None);
         assert_eq!(tracker.access_count(1), 2);
         assert_eq!(tracker.last_access(4), Some(50));
+    }
+    #[test]
+    fn manifest_validation_and_remove_many_rollback() {
+        let dir = std::env::temp_dir().join(format!("vazi-cold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("cold")).unwrap();
+        // Crafted manifest: next_segment (1) <= referenced segment
+        // (5). Open must heal it upward so the next demotion does
+        // not truncate seg-5.bin.
+        let payload = b"encoded-record-bytes";
+        std::fs::write(dir.join("cold/seg-5.bin"), payload).unwrap();
+        std::fs::write(
+            dir.join("cold/manifest"),
+            format!(
+                "vazi-cold-v1\nnext_segment 1\nrec 7 5 0 {} {} {:08x} 0 0\n",
+                payload.len(),
+                payload.len(),
+                crc32(payload)
+            ),
+        )
+        .unwrap();
+        let mut store = ColdStore::open(&dir, None).unwrap();
+        assert_eq!(store.next_segment, 6);
+        assert_eq!(store.fetch(RecordId(7)).unwrap().unwrap(), payload);
+        store
+            .demote_batch(&[(RecordId(8), b"other-record".to_vec())])
+            .unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("cold/seg-5.bin")).unwrap(),
+            payload,
+            "live segment truncated by demotion"
+        );
+        assert_eq!(store.fetch(RecordId(7)).unwrap().unwrap(), payload);
+
+        // remove_many with a failing manifest persist restores the
+        // in-memory entries (retry can re-attempt), instead of the
+        // removal existing only in memory.
+        std::fs::remove_file(dir.join("cold/manifest")).unwrap();
+        std::fs::create_dir(dir.join("cold/manifest")).unwrap();
+        assert!(store.remove_many(&[RecordId(7)], true).is_err());
+        assert!(store.contains(RecordId(7)), "entry lost on failed persist");
+        std::fs::remove_dir(dir.join("cold/manifest")).unwrap();
+
+        // Over-u32 lengths in the manifest are corruption, not a
+        // silent truncation.
+        std::fs::write(
+            dir.join("cold/manifest"),
+            "vazi-cold-v1\nnext_segment 9\nrec 7 5 0 4294967296 20 00000000 0 0\n",
+        )
+        .unwrap();
+        assert!(ColdStore::open(&dir, None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -638,3 +638,111 @@ fn ddl_transaction_is_isolated_from_other_sessions() {
     s1.execute("ROLLBACK", &[]).unwrap();
     assert_eq!(ints(&mut s4, "SELECT id FROM base ORDER BY id"), vec![1, 2]);
 }
+
+#[test]
+fn ddl_lifecycle_races_never_leak_or_wipe_snapshot() {
+    // Regression: owner and committed snapshot were separate
+    // mutexes cleared in two steps, so a successor DDL transaction
+    // could claim the slot and publish its snapshot, only for the
+    // predecessor to clear it — leaking uncommitted DDL. Readers
+    // also straddled snapshot/meta locks. Stress: writers commit
+    // and roll back DDL transactions back-to-back while readers
+    // assert rolled-back tables are never visible.
+    let dir = temp_dir("ddl-race");
+    let db = VaziDb::open(&dir).unwrap();
+    let mut s = db.session();
+    s.execute("CREATE TABLE base (id BIGINT PRIMARY KEY)", &[])
+        .unwrap();
+    s.disconnect();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..2 {
+        let db = std::sync::Arc::clone(&db);
+        let stop = std::sync::Arc::clone(&stop);
+        readers.push(std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let catalog = db.catalog_snapshot();
+                assert!(
+                    catalog.tables.iter().all(|t| !t.name.starts_with("rb_")),
+                    "rolled-back DDL leaked into committed catalog"
+                );
+                let _ = db.schema_store();
+                let mut session = db.session();
+                let shown = session.execute("SHOW TABLES", &[]).unwrap();
+                assert!(
+                    !shown
+                        .rows
+                        .iter()
+                        .flatten()
+                        .any(|v| format!("{v:?}").contains("rb_")),
+                    "rolled-back DDL leaked into a session"
+                );
+                session.disconnect();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }));
+    }
+    let mut writers = Vec::new();
+    for w in 0..2u64 {
+        let db = std::sync::Arc::clone(&db);
+        writers.push(std::thread::spawn(move || {
+            for i in 0..10u64 {
+                let mut session = db.session();
+                // Rollback writer: table must never become visible.
+                // Another writer may hold the DDL slot; retry.
+                for _attempt in 0..200 {
+                    session.execute("BEGIN", &[]).unwrap();
+                    match session.execute(
+                        &format!("CREATE TABLE rb_{w}_{i} (id BIGINT PRIMARY KEY)"),
+                        &[],
+                    ) {
+                        Ok(_) => break,
+                        Err(_) => {
+                            let _ = session.execute("ROLLBACK", &[]);
+                            session.disconnect();
+                            session = db.session();
+                            std::thread::yield_now();
+                        }
+                    }
+                }
+                session.execute("ROLLBACK", &[]).unwrap();
+                // Commit writer: successor transactions immediately
+                // after a commit must keep their own snapshot.
+                for _attempt in 0..200 {
+                    session.execute("BEGIN", &[]).unwrap();
+                    match session.execute(
+                        &format!("CREATE TABLE cm_{w}_{i} (id BIGINT PRIMARY KEY)"),
+                        &[],
+                    ) {
+                        Ok(_) => break,
+                        Err(_) => {
+                            let _ = session.execute("ROLLBACK", &[]);
+                            session.disconnect();
+                            session = db.session();
+                            std::thread::yield_now();
+                        }
+                    }
+                }
+                session.execute("COMMIT", &[]).unwrap();
+                session.disconnect();
+            }
+        }));
+    }
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for reader in readers {
+        reader.join().unwrap();
+    }
+    let catalog = db.catalog_snapshot();
+    assert!(catalog.tables.iter().all(|t| !t.name.starts_with("rb_")));
+    assert_eq!(
+        catalog
+            .tables
+            .iter()
+            .filter(|t| t.name.starts_with("cm_"))
+            .count(),
+        20
+    );
+}

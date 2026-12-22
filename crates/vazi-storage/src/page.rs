@@ -115,7 +115,10 @@ pub fn free_space(page: &[u8]) -> usize {
 }
 
 fn has_dead_slot(page: &[u8]) -> bool {
-    (0..slot_count(page)).any(|i| page[HEADER_SIZE + i * SLOT_SIZE + 4] == 0)
+    (0..slot_count(page)).any(|i| {
+        let base = HEADER_SIZE + i * SLOT_SIZE;
+        base + SLOT_SIZE <= page.len() && page[base + 4] == 0
+    })
 }
 
 pub fn can_fit(page: &[u8], payload_len: usize) -> bool {
@@ -139,7 +142,11 @@ fn slot_offset_len(page: &[u8], slot: usize) -> (usize, usize, bool) {
 /// Insert payload into a heap page; returns slot index, or None if it
 /// does not fit in this page.
 pub fn insert_record(page: &mut [u8], payload: &[u8]) -> Option<u16> {
-    if !can_fit(page, payload.len()) {
+    if page.len() != PAGE_SIZE
+        || HEADER_SIZE + slot_count(page) * SLOT_SIZE > data_start(page)
+        || data_start(page) > PAGE_SIZE
+        || !can_fit(page, payload.len())
+    {
         return None;
     }
     let new_start = data_start(page) - payload.len();
@@ -148,7 +155,7 @@ pub fn insert_record(page: &mut [u8], payload: &[u8]) -> Option<u16> {
     // Reuse a dead slot if one exists.
     for i in 0..slot_count(page) {
         let base = HEADER_SIZE + i * SLOT_SIZE;
-        if page[base + 4] == 0 {
+        if base + SLOT_SIZE <= PAGE_SIZE && page[base + 4] == 0 {
             page[base..base + 2].copy_from_slice(&(new_start as u16).to_le_bytes());
             page[base + 2..base + 4].copy_from_slice(&(payload.len() as u16).to_le_bytes());
             page[base + 4] = 1;
@@ -165,18 +172,34 @@ pub fn insert_record(page: &mut [u8], payload: &[u8]) -> Option<u16> {
 }
 
 pub fn get_record(page: &[u8], slot: u16) -> Option<&[u8]> {
-    if (slot as usize) >= slot_count(page) {
+    // Defensive bounds even for pages that never went through
+    // verify(): a crafted slot_count used to index past the page
+    // and panic in slot_offset_len.
+    if page.len() != PAGE_SIZE || (slot as usize) >= slot_count(page) {
+        return None;
+    }
+    let base = HEADER_SIZE + slot as usize * SLOT_SIZE;
+    if base + SLOT_SIZE > PAGE_SIZE {
         return None;
     }
     let (offset, len, live) = slot_offset_len(page, slot as usize);
-    if !live || offset + len > PAGE_SIZE {
+    if !live
+        || offset < HEADER_SIZE
+        || offset
+            .checked_add(len)
+            .map(|e| e > PAGE_SIZE)
+            .unwrap_or(true)
+    {
         return None;
     }
     Some(&page[offset..offset + len])
 }
 
 pub fn delete_record(page: &mut [u8], slot: u16) -> bool {
-    if (slot as usize) >= slot_count(page) {
+    if page.len() != PAGE_SIZE
+        || (slot as usize) >= slot_count(page)
+        || HEADER_SIZE + slot as usize * SLOT_SIZE + SLOT_SIZE > PAGE_SIZE
+    {
         return false;
     }
     let base = HEADER_SIZE + slot as usize * SLOT_SIZE;
@@ -248,6 +271,46 @@ pub fn verify(page: &[u8], expected: PageId) -> Result<()> {
             expected.0
         )));
     }
+    // Slot-directory bounds (heap pages): the CRC proves the bytes
+    // are as written, not that they are sane — a crafted or
+    // bug-written page can carry a valid CRC over a slot directory
+    // that points outside the page, and readers used to panic or
+    // return header bytes as records. Other page types use the
+    // body differently and keep their own parsers.
+    if matches!(page_type(page), Ok(PageType::Heap)) {
+        let slots = slot_count(page);
+        let dir_end = HEADER_SIZE + slots * SLOT_SIZE;
+        let start = data_start(page);
+        if dir_end > PAGE_SIZE || start < dir_end || start > PAGE_SIZE {
+            return Err(VaziError::corrupt(format!(
+                "page {}: slot directory out of bounds (slots={slots}, data_start={start})",
+                expected.0
+            )));
+        }
+        for i in 0..slots {
+            let (offset, len, live) = slot_offset_len(page, i);
+            let state = page[HEADER_SIZE + i * SLOT_SIZE + 4];
+            if state > 1 {
+                return Err(VaziError::corrupt(format!(
+                    "page {} slot {i}: invalid state {state}",
+                    expected.0
+                )));
+            }
+            if live
+                && (offset < start
+                    || offset
+                        .checked_add(len)
+                        .map(|e| e > PAGE_SIZE)
+                        .unwrap_or(true))
+            {
+                return Err(VaziError::corrupt(format!(
+                    "page {} slot {i}: record range {offset}..{} out of bounds",
+                    expected.0,
+                    offset.saturating_add(len)
+                )));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -293,5 +356,38 @@ mod tests {
             assert!(verify(&bad, PageId(3)).is_err(), "flip at {pos} undetected");
         }
         assert!(verify(&page, PageId(4)).is_err());
+    }
+    #[test]
+    fn verify_rejects_crafted_slot_directory_with_valid_crc() {
+        // Valid CRC, insane directory: slot_count beyond the page.
+        let mut page = new_page(PageId(1), PageType::Heap);
+        insert_record(&mut page, b"hello").unwrap();
+        page[28..30].copy_from_slice(&60_000u16.to_le_bytes());
+        finalize_checksum(&mut page);
+        assert!(verify(&page, PageId(1)).is_err());
+        // Readers must not panic on such a page either.
+        assert_eq!(get_record(&page, 5000), None);
+        let _ = live_records(&page); // must not panic
+
+        // Live slot pointing into the header.
+        let mut page = new_page(PageId(1), PageType::Heap);
+        let s = insert_record(&mut page, b"hello").unwrap();
+        let base = HEADER_SIZE + s as usize * SLOT_SIZE;
+        page[base..base + 2].copy_from_slice(&8u16.to_le_bytes());
+        finalize_checksum(&mut page);
+        assert!(verify(&page, PageId(1)).is_err());
+
+        // data_start before the directory end.
+        let mut page = new_page(PageId(1), PageType::Heap);
+        insert_record(&mut page, b"hello").unwrap();
+        page[30..32].copy_from_slice(&64u16.to_le_bytes());
+        finalize_checksum(&mut page);
+        assert!(verify(&page, PageId(1)).is_err());
+
+        // A sane page still verifies.
+        let mut page = new_page(PageId(1), PageType::Heap);
+        insert_record(&mut page, b"hello").unwrap();
+        finalize_checksum(&mut page);
+        verify(&page, PageId(1)).unwrap();
     }
 }

@@ -510,8 +510,17 @@ impl ErrorMessage {
     }
 }
 
+/// Hard cap on statement parameters (the PG wire Bind count is an
+/// i16; anything above this can never be bound). `count_parameters`
+/// saturates at `MAX_PARAMETERS + 1` so callers can reject over-cap
+/// statements instead of allocating per-parameter vectors sized by
+/// an attacker-chosen `$n`.
+pub const MAX_PARAMETERS: usize = 65_535;
+
 /// Count `?` / `$n` placeholders outside string literals (for PREPARE).
-/// Returns the highest parameter index (positional `?` count, or max `$n`).
+/// Returns the highest parameter index (positional `?` count, or max
+/// `$n`), saturated at `MAX_PARAMETERS + 1`. The `$n` accumulation is
+/// saturating: `$99999999999999999999` must not overflow.
 pub fn count_parameters(sql: &str) -> usize {
     let bytes = sql.as_bytes();
     let mut i = 0;
@@ -540,14 +549,17 @@ pub fn count_parameters(sql: &str) -> usize {
                 }
             }
             b'?' => {
-                positional += 1;
+                positional = positional.saturating_add(1).min(MAX_PARAMETERS + 1);
                 i += 1;
             }
             b'$' => {
                 let mut j = i + 1;
                 let mut n = 0usize;
                 while j < bytes.len() && bytes[j].is_ascii_digit() {
-                    n = n * 10 + (bytes[j] - b'0') as usize;
+                    n = n
+                        .saturating_mul(10)
+                        .saturating_add((bytes[j] - b'0') as usize)
+                        .min(MAX_PARAMETERS + 1);
                     j += 1;
                 }
                 if j > i + 1 {
@@ -655,5 +667,12 @@ mod tests {
         assert_eq!(count_parameters("SELECT ? , $2, '?' -- ?\n"), 2);
         assert_eq!(count_parameters("SELECT 'it''s ?', ?"), 1);
         assert_eq!(count_parameters("SELECT 1"), 0);
+        // Over-cap / overflowing $n saturates instead of wrapping.
+        assert_eq!(
+            count_parameters("SELECT $99999999999999999999999999"),
+            MAX_PARAMETERS + 1
+        );
+        assert_eq!(count_parameters("SELECT $65535"), MAX_PARAMETERS);
+        assert_eq!(count_parameters("SELECT $65536"), MAX_PARAMETERS + 1);
     }
 }

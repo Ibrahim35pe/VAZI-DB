@@ -584,6 +584,9 @@ struct Reader<'a> {
     pos: usize,
 }
 impl<'a> Reader<'a> {
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
         if self.pos + n > self.data.len() {
             return Err("truncated frame".to_string());
@@ -782,10 +785,14 @@ pub fn decode_rpc(data: &[u8]) -> Result<Rpc, String> {
             let prev_log_term = r.u64()?;
             let leader_commit = r.u64()?;
             let count = r.u32()? as usize;
-            if count > 1_000_000 {
+            // Each entry needs at least term+index+len = 20 bytes
+            // on the wire: a count the remaining frame cannot hold
+            // is malformed, and initial capacity is capped so a
+            // hostile count cannot force a huge preallocation.
+            if count > 1_000_000 || count > r.remaining() / 20 {
                 return Err("too many entries in frame".to_string());
             }
-            let mut entries = Vec::with_capacity(count);
+            let mut entries = Vec::with_capacity(count.min(1024));
             for _ in 0..count {
                 entries.push(Entry {
                     term: r.u64()?,
@@ -1040,10 +1047,21 @@ pub fn read_frame(stream: &mut impl Read) -> Result<Vec<u8>, String> {
     if len > MAX_FRAME_BYTES {
         return Err(format!("frame too large: {len} bytes"));
     }
-    let mut payload = vec![0u8; len];
-    stream
-        .read_exact(&mut payload)
-        .map_err(|e| format!("read frame payload: {e}"))?;
+    // Grow with bytes actually received: the announced length is
+    // unauthenticated, so it must not force a full-size allocation
+    // up front (a 320 MiB announcement costs 64 KiB until data
+    // actually arrives).
+    let mut payload = Vec::with_capacity(len.min(64 * 1024));
+    let mut chunk = [0u8; 64 * 1024];
+    while payload.len() < len {
+        let want = (len - payload.len()).min(chunk.len());
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) => return Err("read frame payload: connection closed".to_string()),
+            Ok(n) => payload.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read frame payload: {e}")),
+        }
+    }
     Ok(payload)
 }
 
@@ -1333,5 +1351,32 @@ mod tests {
         assert!(w.check_and_record(2000));
         assert!(!w.check_and_record(12)); // too old
         assert!(!w.check_and_record(0));
+    }
+}
+
+#[cfg(test)]
+mod count_limit_tests {
+    use super::*;
+
+    #[test]
+    fn append_entries_count_cannot_exceed_frame() {
+        // Tag 2 + term/leader/prev/prev_term/commit (5*u64) +
+        // count claiming a million entries in an empty frame.
+        let mut data = vec![2u8];
+        for _ in 0..5 {
+            data.extend_from_slice(&1u64.to_be_bytes());
+        }
+        data.extend_from_slice(&1_000_000u32.to_be_bytes());
+        assert!(decode_rpc(&data).is_err());
+    }
+
+    #[test]
+    fn read_frame_truncated_huge_announcement_errors() {
+        // Announces 320 MiB, delivers nothing: error, and the
+        // reader grows only with received bytes.
+        let mut data = (MAX_FRAME_BYTES as u32).to_be_bytes().to_vec();
+        data.extend_from_slice(b"tiny");
+        let mut cursor = std::io::Cursor::new(data);
+        assert!(read_frame(&mut cursor).is_err());
     }
 }

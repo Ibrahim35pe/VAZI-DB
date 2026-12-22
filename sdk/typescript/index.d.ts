@@ -136,8 +136,11 @@ export interface RestClientOptions {
   password?: string;
   tlsCaPath?: string;
   tlsServerName?: string;
-  /** Client-side request timeout in ms (no server cancellation). */
-  timeoutMs?: number;
+  /** Client-side TOTAL request timeout in ms (default 30000;
+   * 0/null disables; no server cancellation). */
+  timeoutMs?: number | null;
+  /** Largest response body buffered, in bytes (default 512 MiB). */
+  maxResponseBytes?: number;
 }
 
 export interface AppUserGrant {

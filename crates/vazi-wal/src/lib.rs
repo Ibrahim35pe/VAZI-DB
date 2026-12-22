@@ -245,32 +245,119 @@ pub struct ReplayResult {
     pub entries: Vec<WalEntry>,
     /// Byte offset just past the last valid frame.
     pub valid_len: u64,
-    /// True if a torn/corrupt tail was found (expected after a crash).
+    /// True if scanning stopped before EOF (torn tail or corruption).
     pub torn_tail: bool,
+    /// Bytes from `valid_len` to EOF that recovery discards.
+    pub discarded_bytes: u64,
+    /// Offset of the first corrupt frame, when the stop was
+    /// corruption rather than a plain torn tail (incomplete final
+    /// frame). A complete frame with a bad CRC, a CRC-valid frame
+    /// that does not decode, or an over-limit length is corruption:
+    /// a crash mid-append cannot produce those.
+    pub corruption_offset: Option<u64>,
+    /// True when corruption is NOT at the tail: valid-looking bytes
+    /// follow the corrupt frame, so committed transactions after it
+    /// exist in the file but cannot be recovered by replay. This
+    /// must be surfaced loudly, never treated as a routine torn
+    /// tail (which is exactly what silently truncating it did).
+    pub mid_file_corruption: bool,
     pub max_lsn: u64,
     pub max_txn: u64,
     pub max_record_id: u64,
 }
 
 impl ReplayResult {
-    /// Transactions that have a Commit record.
+    /// Transactions with a Commit record that validly closes an
+    /// open incarnation (see [`CommitTracker`]).
     pub fn committed_txns(&self) -> HashSet<TxnId> {
+        let mut tracker = CommitTracker::new();
+        for entry in &self.entries {
+            tracker.observe(entry);
+        }
+        tracker.committed_txns()
+    }
+    /// Put/Delete ops that belong to a committed incarnation, in
+    /// LSN order. Ops after their transaction's Commit/Abort (or
+    /// after an Abort that a later Commit tries to resurrect) are
+    /// NOT included: position relative to Commit/Abort matters.
+    pub fn committed_ops(&self) -> Vec<&WalEntry> {
+        let mut tracker = CommitTracker::new();
+        for entry in &self.entries {
+            tracker.observe(entry);
+        }
         self.entries
             .iter()
-            .filter(|e| e.op == WalOp::Commit)
-            .map(|e| e.txn)
+            .filter(|e| tracker.is_committed_op(e))
             .collect()
     }
-    /// Put/Delete ops belonging to committed transactions, in LSN order.
-    pub fn committed_ops(&self) -> Vec<&WalEntry> {
-        let committed = self.committed_txns();
-        self.entries
-            .iter()
-            .filter(|e| {
-                committed.contains(&e.txn)
-                    && matches!(e.op, WalOp::Put { .. } | WalOp::Delete { .. })
+}
+
+/// Tracks transaction incarnations across a WAL scan so replay
+/// applies exactly the ops a Commit frame closes.
+///
+/// State per txn id: an incarnation opens at Begin (or implicitly
+/// at its first op, for segments that start mid-transaction) and
+/// closes at Commit (its ops count) or Abort (its ops are
+/// discarded). Ops arriving after Commit/Abort belong to no
+/// incarnation and never apply, even if a later Commit for the
+/// same id appears; a later Begin starts a fresh incarnation that
+/// needs its own Commit. The old set-based replay applied every
+/// Put/Delete whose txn id had a Commit anywhere in the file,
+/// including ops written after the Commit or after an Abort.
+#[derive(Debug, Default)]
+pub struct CommitTracker {
+    /// txn -> LSN the open incarnation started after (0 = implicit).
+    open: std::collections::HashMap<TxnId, u64>,
+    /// txn -> incarnation closed by Abort/Commit with no new Begin:
+    /// further ops are orphans until a Begin reopens the id.
+    closed: HashSet<TxnId>,
+    /// (txn, start_lsn_exclusive, commit_lsn) per committed incarnation.
+    committed: Vec<(TxnId, u64, u64)>,
+}
+
+impl CommitTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn observe(&mut self, entry: &WalEntry) {
+        match entry.op {
+            WalOp::Begin => {
+                self.closed.remove(&entry.txn);
+                self.open.entry(entry.txn).or_insert(entry.lsn.0);
+            }
+            WalOp::Put { .. } | WalOp::Delete { .. } => {
+                if !self.closed.contains(&entry.txn) {
+                    self.open.entry(entry.txn).or_insert(0);
+                }
+            }
+            WalOp::Commit => {
+                if let Some(start) = self.open.remove(&entry.txn) {
+                    self.committed.push((entry.txn, start, entry.lsn.0));
+                }
+                // A Commit with no open incarnation (duplicate, or
+                // after Abort) commits nothing.
+                self.closed.insert(entry.txn);
+            }
+            WalOp::Abort => {
+                self.open.remove(&entry.txn);
+                self.closed.insert(entry.txn);
+            }
+            WalOp::Checkpoint { .. } => {}
+        }
+    }
+    /// True if `entry` is a Put/Delete inside a committed incarnation.
+    pub fn is_committed_op(&self, entry: &WalEntry) -> bool {
+        matches!(entry.op, WalOp::Put { .. } | WalOp::Delete { .. })
+            && self.committed.iter().any(|(txn, start, commit)| {
+                *txn == entry.txn && entry.lsn.0 > *start && entry.lsn.0 < *commit
             })
-            .collect()
+    }
+    pub fn committed_txns(&self) -> HashSet<TxnId> {
+        self.committed.iter().map(|(txn, _, _)| *txn).collect()
+    }
+    /// Number of committed incarnations observed.
+    pub fn committed_count(&self) -> usize {
+        self.committed.len()
     }
 }
 
@@ -285,6 +372,12 @@ pub fn replay(path: &Path) -> Result<ReplayResult> {
 pub struct ReplaySummary {
     pub valid_len: u64,
     pub torn_tail: bool,
+    /// See [`ReplayResult::discarded_bytes`].
+    pub discarded_bytes: u64,
+    /// See [`ReplayResult::corruption_offset`].
+    pub corruption_offset: Option<u64>,
+    /// See [`ReplayResult::mid_file_corruption`].
+    pub mid_file_corruption: bool,
     pub max_lsn: u64,
     pub max_txn: u64,
     pub max_record_id: u64,
@@ -306,6 +399,9 @@ pub fn replay_with_key(path: &Path, key: Option<&AeadKey>) -> Result<ReplayResul
         entries,
         valid_len: summary.valid_len,
         torn_tail: summary.torn_tail,
+        discarded_bytes: summary.discarded_bytes,
+        corruption_offset: summary.corruption_offset,
+        mid_file_corruption: summary.mid_file_corruption,
         max_lsn: summary.max_lsn,
         max_txn: summary.max_txn,
         max_record_id: summary.max_record_id,
@@ -347,6 +443,7 @@ fn scan_frames(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(summary),
         Err(e) => return Err(e.into()),
     };
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     // Peek the first 16 bytes for the encrypted header without
     // consuming plaintext frame bytes.
@@ -381,6 +478,29 @@ fn scan_frames(
     };
     let mut pos: u64 = if encrypted { 16 } else { 0 };
     summary.valid_len = pos;
+    // Record a corrupt-frame stop: `frame_end` is where the bad
+    // frame would end if its length is believable (None when it is
+    // not). Bytes beyond that point mean later frames exist that
+    // replay cannot reach: mid-file corruption, not a torn tail.
+    macro_rules! corrupt_stop {
+        ($frame_end:expr) => {{
+            summary.torn_tail = true;
+            summary.corruption_offset = Some(pos);
+            summary.discarded_bytes = file_len.saturating_sub(pos);
+            summary.mid_file_corruption = match $frame_end {
+                Some(end) => end < file_len,
+                None => file_len > pos + 8,
+            };
+            break;
+        }};
+    }
+    macro_rules! torn_stop {
+        () => {{
+            summary.torn_tail = true;
+            summary.discarded_bytes = file_len.saturating_sub(pos);
+            break;
+        }};
+    }
     let mut header = [0u8; 8];
     loop {
         // Frame header: 8 bytes, partly from `pending` at first.
@@ -403,16 +523,23 @@ fn scan_frames(
             break; // clean EOF at a frame boundary
         }
         if got < 8 {
-            summary.torn_tail = true;
-            break;
+            torn_stop!();
         }
         let len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
         let expected_crc = u32::from_le_bytes(header[4..].try_into().unwrap());
         if len > MAX_WAL_FRAME_BYTES {
-            summary.torn_tail = true;
-            break;
+            corrupt_stop!(Option::<u64>::None);
         }
-        let mut payload = Vec::with_capacity(len);
+        if pos + 8 + len as u64 > file_len {
+            // Header promises more payload than the file holds:
+            // crash mid-append. Checked against the real file size
+            // BEFORE allocating, so an untrusted length field
+            // cannot force a huge allocation.
+            torn_stop!();
+        }
+        // Bounded initial capacity; the read loop grows it only as
+        // bytes actually arrive.
+        let mut payload = Vec::with_capacity(len.min(64 * 1024));
         if !pending.is_empty() {
             let take = pending.len().min(len);
             payload.extend_from_slice(&pending[..take]);
@@ -440,12 +567,10 @@ fn scan_frames(
             }
         }
         if short || payload.len() < len {
-            summary.torn_tail = true;
-            break;
+            torn_stop!();
         }
         if crc32(&payload) != expected_crc {
-            summary.torn_tail = true;
-            break;
+            corrupt_stop!(Some(pos + 8 + len as u64));
         }
         let plain;
         let payload_ref: &[u8] = match key {
@@ -476,8 +601,9 @@ fn scan_frames(
                 }
             }
             Err(_) => {
-                summary.torn_tail = true;
-                break;
+                // CRC-valid but undecodable: bytes are as written,
+                // so this is corruption/tampering, not a torn tail.
+                corrupt_stop!(Some(pos + 8 + len as u64));
             }
         }
     }
@@ -1282,5 +1408,108 @@ mod tests {
         for pair in ranges.windows(2) {
             assert_eq!(pair[0].2, pair[1].1, "frames tile without gaps");
         }
+    }
+    #[test]
+    fn mid_file_corruption_is_distinguished_from_torn_tail() {
+        // Three committed txns; corrupt a payload byte of the
+        // MIDDLE frame. Replay must stop there, classify it as
+        // mid-file corruption (later committed frames exist but
+        // are unreachable), and report discarded bytes — not pass
+        // it off as a routine torn tail.
+        let path = temp_wal("midcorrupt");
+        let _ = std::fs::remove_file(&path);
+        let mut w = WalWriter::open(&path, 0, 0).unwrap();
+        for txn in 1..=3u64 {
+            w.append(TxnId(txn), &WalOp::Begin).unwrap();
+            w.append(
+                TxnId(txn),
+                &WalOp::Put {
+                    record_id: RecordId(txn),
+                    record: rec(txn as i64),
+                },
+            )
+            .unwrap();
+            w.append(TxnId(txn), &WalOp::Commit).unwrap();
+        }
+        w.sync().unwrap();
+        drop(w);
+        let ranges = frame_ranges(&path, None).unwrap();
+        let mut data = std::fs::read(&path).unwrap();
+        let file_len = data.len() as u64;
+        // Frame 4 (index 3) is txn 2's Begin; flip a payload byte.
+        let (start, end) = (ranges[3].1, ranges[3].2);
+        data[end - 1] ^= 0xFF;
+        std::fs::write(&path, &data).unwrap();
+
+        let r = replay(&path).unwrap();
+        assert!(r.torn_tail);
+        assert_eq!(r.corruption_offset, Some(start as u64));
+        assert!(r.mid_file_corruption, "later frames follow the bad one");
+        assert_eq!(r.discarded_bytes, file_len - start as u64);
+        assert_eq!(r.committed_ops().len(), 1, "only txn 1 recovers");
+
+        // Contrast: a genuinely torn tail (partial final frame)
+        // is not corruption.
+        let path2 = temp_wal("tornonly");
+        let _ = std::fs::remove_file(&path2);
+        let mut w = WalWriter::open(&path2, 0, 0).unwrap();
+        w.append(TxnId(1), &WalOp::Commit).unwrap();
+        w.sync().unwrap();
+        drop(w);
+        let mut f = OpenOptions::new().append(true).open(&path2).unwrap();
+        f.write_all(&[200, 0, 0, 0, 1, 2]).unwrap();
+        drop(f);
+        let r2 = replay(&path2).unwrap();
+        assert!(r2.torn_tail);
+        assert_eq!(r2.corruption_offset, None);
+        assert!(!r2.mid_file_corruption);
+        assert_eq!(r2.discarded_bytes, 6);
+    }
+
+    #[test]
+    fn ops_after_commit_or_abort_do_not_apply() {
+        // Position matters: a Put after Commit, a Put after Abort
+        // followed by a Commit for the same id, and a duplicate
+        // Commit must not resurrect/apply those ops. A fresh
+        // Begin reopens the id and its ops apply on its Commit.
+        let path = temp_wal("position");
+        let _ = std::fs::remove_file(&path);
+        let mut w = WalWriter::open(&path, 0, 0).unwrap();
+        let put = |w: &mut WalWriter, txn: u64, rid: u64| {
+            w.append(
+                TxnId(txn),
+                &WalOp::Put {
+                    record_id: RecordId(rid),
+                    record: rec(rid as i64),
+                },
+            )
+            .unwrap();
+        };
+        w.append(TxnId(1), &WalOp::Begin).unwrap();
+        put(&mut w, 1, 1);
+        w.append(TxnId(1), &WalOp::Commit).unwrap();
+        put(&mut w, 1, 2); // after Commit: orphan
+        w.append(TxnId(1), &WalOp::Commit).unwrap(); // duplicate
+        w.append(TxnId(2), &WalOp::Begin).unwrap();
+        put(&mut w, 2, 3);
+        w.append(TxnId(2), &WalOp::Abort).unwrap();
+        put(&mut w, 2, 4); // after Abort: orphan
+        w.append(TxnId(2), &WalOp::Commit).unwrap(); // cannot resurrect
+        w.append(TxnId(2), &WalOp::Begin).unwrap(); // fresh incarnation
+        put(&mut w, 2, 5);
+        w.append(TxnId(2), &WalOp::Commit).unwrap();
+        w.sync().unwrap();
+        drop(w);
+
+        let r = replay(&path).unwrap();
+        let applied: Vec<u64> = r
+            .committed_ops()
+            .iter()
+            .map(|e| match e.op {
+                WalOp::Put { record_id, .. } => record_id.0,
+                _ => 0,
+            })
+            .collect();
+        assert_eq!(applied, vec![1, 5]);
     }
 }

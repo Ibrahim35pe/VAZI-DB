@@ -101,22 +101,22 @@ fn esc(s: &str) -> String {
     out
 }
 
-fn unesc(s: &str) -> String {
+fn unesc(s: &str) -> Result<String> {
+    let corrupt = || VaziError::encoding(format!("corrupt {EVOLUTION_FILE} field: {s:?}"));
     let bytes = s.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%' {
+            let hex = s.get(i + 1..i + 3).ok_or_else(corrupt)?;
+            out.push(u8::from_str_radix(hex, 16).map_err(|_| corrupt())?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
         }
-        out.push(bytes[i]);
-        i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).map_err(|_| corrupt())
 }
 
 fn esc_list(items: &[String]) -> String {
@@ -127,22 +127,38 @@ fn esc_list(items: &[String]) -> String {
     )
 }
 
-fn unesc_list(s: &str) -> Vec<String> {
-    let Some((count, rest)) = s.split_once(':') else {
-        return Vec::new();
-    };
-    let count: usize = count.parse().unwrap_or(0);
+fn unesc_list(s: &str) -> Result<Vec<String>> {
+    let corrupt = || VaziError::encoding(format!("corrupt {EVOLUTION_FILE} list: {s:?}"));
+    let (count, rest) = s.split_once(':').ok_or_else(corrupt)?;
+    let count: usize = count.parse().map_err(|_| corrupt())?;
     if count == 0 {
-        return Vec::new();
+        if !rest.is_empty() {
+            return Err(corrupt());
+        }
+        return Ok(Vec::new());
     }
-    rest.split(',').take(count).map(unesc).collect()
+    let items: Vec<String> = rest.split(',').map(unesc).collect::<Result<Vec<_>>>()?;
+    if items.len() != count {
+        return Err(corrupt());
+    }
+    Ok(items)
 }
 
 fn opt_u64(v: Option<u64>) -> String {
     v.map(|n| n.to_string()).unwrap_or_else(|| "-".into())
 }
-fn parse_opt_u64(s: &str) -> Option<u64> {
-    s.parse().ok()
+fn parse_opt_u64(s: &str) -> Result<Option<u64>> {
+    if s == "-" {
+        return Ok(None);
+    }
+    s.parse()
+        .map(Some)
+        .map_err(|_| VaziError::encoding(format!("corrupt {EVOLUTION_FILE} number: {s:?}")))
+}
+
+fn parse_field<T: std::str::FromStr>(s: &str) -> Result<T> {
+    s.parse()
+        .map_err(|_| VaziError::encoding(format!("corrupt {EVOLUTION_FILE} number: {s:?}")))
 }
 
 impl EvolutionState {
@@ -154,64 +170,91 @@ impl EvolutionState {
             Err(e) => return Err(e.into()),
         };
         let mut state = Self::default();
+        let mut seen_header = false;
         for line in text.lines() {
             let f: Vec<&str> = line.split('\t').collect();
             match f.as_slice() {
-                ["evora-evolution", "1"] => {}
-                ["seq", n] => state.next_seq = n.parse().unwrap_or(0),
+                ["evora-evolution", "1"] => seen_header = true,
+                ["seq", n] => state.next_seq = parse_field(n)?,
                 ["client", id, name, version, revision, queries, contracts, at] => {
                     state.clients.push(RegisteredClient {
-                        id: unesc(id),
-                        name: unesc(name),
-                        version: unesc(version),
-                        revision: revision.parse().unwrap_or(0),
-                        queries: unesc_list(queries),
-                        contracts: unesc_list(contracts),
-                        registered_at_micros: at.parse().unwrap_or(0),
+                        id: unesc(id)?,
+                        name: unesc(name)?,
+                        version: unesc(version)?,
+                        revision: parse_field(revision)?,
+                        queries: unesc_list(queries)?,
+                        contracts: unesc_list(contracts)?,
+                        registered_at_micros: parse_field(at)?,
                     });
                 }
                 ["approval", evidence, hash, baseline, approver, at, consumed] => {
+                    // A corrupt `consumed` field must error, never
+                    // parse as None: that would resurrect a spent
+                    // single-use approval.
                     state.approvals.push(GateApproval {
-                        evidence_id: unesc(evidence),
-                        change_hash: unesc(hash),
-                        baseline_revision: parse_opt_u64(baseline),
-                        approver: unesc(approver),
-                        approved_at_micros: at.parse().unwrap_or(0),
-                        consumed_at_micros: parse_opt_u64(consumed).map(|n| n as i64),
+                        evidence_id: unesc(evidence)?,
+                        change_hash: unesc(hash)?,
+                        baseline_revision: parse_opt_u64(baseline)?,
+                        approver: unesc(approver)?,
+                        approved_at_micros: parse_field(at)?,
+                        consumed_at_micros: parse_opt_u64(consumed)?
+                            .map(|n| {
+                                i64::try_from(n).map_err(|_| {
+                                    VaziError::encoding(format!(
+                                        "corrupt {EVOLUTION_FILE} consumed timestamp"
+                                    ))
+                                })
+                            })
+                            .transpose()?,
                     });
                 }
                 ["evidence", id, desc, passed, hash, baseline, at, json, txt] => {
                     state.evidence.push(EvidenceSummary {
-                        id: unesc(id),
-                        description: unesc(desc),
-                        passed: *passed == "1",
-                        change_hash: unesc(hash),
-                        baseline_revision: parse_opt_u64(baseline),
-                        created_at_micros: at.parse().unwrap_or(0),
-                        json_path: unesc(json),
-                        text_path: unesc(txt),
+                        id: unesc(id)?,
+                        description: unesc(desc)?,
+                        passed: match *passed {
+                            "1" => true,
+                            "0" => false,
+                            _ => {
+                                return Err(VaziError::encoding(format!(
+                                    "corrupt {EVOLUTION_FILE} line: {line:?}"
+                                )))
+                            }
+                        },
+                        change_hash: unesc(hash)?,
+                        baseline_revision: parse_opt_u64(baseline)?,
+                        created_at_micros: parse_field(at)?,
+                        json_path: unesc(json)?,
+                        text_path: unesc(txt)?,
                     });
                 }
                 ["twin", dest, tables, rows, budget, spent, at, detail] => {
+                    let epsilon_budget: f64 = parse_field(budget)?;
+                    let epsilon_spent: f64 = parse_field(spent)?;
+                    if !epsilon_budget.is_finite() || !epsilon_spent.is_finite() {
+                        return Err(VaziError::encoding(format!(
+                            "corrupt {EVOLUTION_FILE} line: {line:?}"
+                        )));
+                    }
                     state.twins.push(TwinSummary {
-                        dest: unesc(dest),
-                        tables: tables.parse().unwrap_or(0),
-                        rows: rows.parse().unwrap_or(0),
-                        epsilon_budget: budget.parse().unwrap_or(0.0),
-                        epsilon_spent: spent.parse().unwrap_or(0.0),
-                        created_at_micros: at.parse().unwrap_or(0),
-                        detail: unesc(detail),
+                        dest: unesc(dest)?,
+                        tables: parse_field(tables)?,
+                        rows: parse_field(rows)?,
+                        epsilon_budget,
+                        epsilon_spent,
+                        created_at_micros: parse_field(at)?,
+                        detail: unesc(detail)?,
                     });
                 }
                 ["op", seq, kind, desc, status, actor, at, detail] => {
                     state.operations.push(EvolutionOperation {
-                        seq: seq.parse().unwrap_or(0),
-                        kind: unesc(kind),
-                        description: unesc(desc),
-                        status: unesc(status),
-                        actor: unesc(actor),
-                        at_micros: at.parse().unwrap_or(0),
-                        detail: unesc(detail),
+                        seq: parse_field(seq)?,
+                        kind: unesc(kind)?,
+                        description: unesc(desc)?,
+                        status: unesc(status)?,
+                        actor: unesc(actor)?,
+                        at_micros: parse_field(at)?,
+                        detail: unesc(detail)?,
                     });
                 }
                 [] | [""] => {}
@@ -221,6 +264,11 @@ impl EvolutionState {
                     )))
                 }
             }
+        }
+        if !seen_header {
+            return Err(VaziError::encoding(format!(
+                "corrupt {EVOLUTION_FILE}: missing header"
+            )));
         }
         Ok(state)
     }
@@ -289,13 +337,19 @@ impl EvolutionState {
                 esc(&op.detail)
             ));
         }
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let tmp = dir.join(format!(
-            ".evora-evolution.tmp-{}-{}",
+            ".evora-evolution.tmp-{}-{}-{}",
             std::process::id(),
-            now_micros()
+            now_micros(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        std::fs::write(&tmp, out)?;
-        std::fs::rename(&tmp, dir.join(EVOLUTION_FILE))?;
+        let result =
+            std::fs::write(&tmp, out).and_then(|_| std::fs::rename(&tmp, dir.join(EVOLUTION_FILE)));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result?;
         Ok(())
     }
 

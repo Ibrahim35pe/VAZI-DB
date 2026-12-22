@@ -1130,7 +1130,7 @@ impl VaziDb {
         target: RevisionId,
     ) -> Result<TranslatedChanges> {
         let target_rev = self.schema_revision(target)?;
-        let raw = self.changes_since(since, None, limit);
+        let raw = self.try_changes_since(since, None, limit)?;
         let meta = self.meta.lock().unwrap();
         let compat_state = meta.compat.clone();
         let schema = meta.schema.clone();
@@ -1509,11 +1509,17 @@ fn hex_bytes(s: &str) -> Result<Vec<u8>> {
 }
 
 impl PhaseDState {
-    pub fn load(dir: &Path) -> Self {
-        let Ok(text) = std::fs::read_to_string(dir.join(PHASE_D_FILE)) else {
-            return Self::default();
+    /// Load the sidecar. A missing file is a fresh database; a
+    /// present-but-corrupt file is an error, never a silent reset
+    /// to empty (which would drop contracts/TTL/MVs unnoticed and
+    /// then overwrite the evidence on the next save).
+    pub fn load(dir: &Path) -> Result<Self> {
+        let text = match std::fs::read_to_string(dir.join(PHASE_D_FILE)) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.into()),
         };
-        Self::deserialize(&text).unwrap_or_default()
+        Self::deserialize(&text)
     }
 
     fn serialize(&self) -> String {
@@ -1589,29 +1595,48 @@ impl PhaseDState {
     }
 
     fn deserialize(text: &str) -> Result<Self> {
+        let corrupt =
+            |line: &str| VaziError::encoding(format!("corrupt phase-d sidecar line: {line:?}"));
+        let mut lines = text.lines();
+        match lines.next() {
+            Some("evora-phase-d v1") => {}
+            other => {
+                return Err(VaziError::encoding(format!(
+                    "corrupt phase-d sidecar header: {other:?}"
+                )))
+            }
+        }
         let mut state = Self::default();
-        for line in text.lines() {
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
             let parts: Vec<&str> = line.split(' ').collect();
             match parts.first().copied() {
                 Some("contract") if parts.len() == 8 => {
+                    let num =
+                        |i: usize| -> Result<f64> { parts[i].parse().map_err(|_| corrupt(line)) };
+                    let opt_num = |i: usize| -> Result<Option<f64>> {
+                        if parts[i] == "-" {
+                            Ok(None)
+                        } else {
+                            Ok(Some(num(i)?))
+                        }
+                    };
                     let kind = match parts[4] {
-                        "nonnull" => ContractKind::NonNullRatio {
-                            min_ratio: parts[5].parse().unwrap_or(0.0),
-                        },
-                        "unique" => ContractKind::UniqueRatio {
-                            min_ratio: parts[5].parse().unwrap_or(0.0),
-                        },
+                        "nonnull" => ContractKind::NonNullRatio { min_ratio: num(5)? },
+                        "unique" => ContractKind::UniqueRatio { min_ratio: num(5)? },
                         "range" => ContractKind::Range {
-                            min: parts[5].parse().ok(),
-                            max: parts[6].parse().ok(),
+                            min: opt_num(5)?,
+                            max: opt_num(6)?,
                         },
                         "fresh" => ContractKind::Freshness {
-                            max_age_micros: parts[5].parse().unwrap_or(0),
+                            max_age_micros: parts[5].parse().map_err(|_| corrupt(line))?,
                         },
                         "minrows" => ContractKind::MinRows {
-                            min: parts[5].parse().unwrap_or(0),
+                            min: parts[5].parse().map_err(|_| corrupt(line))?,
                         },
-                        _ => continue,
+                        _ => return Err(corrupt(line)),
                     };
                     state.contracts.push(DataContract {
                         name: hex_decode(parts[1])?,
@@ -1622,7 +1647,11 @@ impl PhaseDState {
                             Some(hex_decode(parts[3])?)
                         },
                         kind,
-                        report_only: parts[7] == "1",
+                        report_only: match parts[7] {
+                            "1" => true,
+                            "0" => false,
+                            _ => return Err(corrupt(line)),
+                        },
                     });
                 }
                 Some("ttl") if parts.len() == 3 => state.ttl_policies.push(TtlPolicy {
@@ -1632,8 +1661,16 @@ impl PhaseDState {
                 Some("mv") if parts.len() == 6 => state.materialized_views.push(MaterializedView {
                     name: hex_decode(parts[1])?,
                     sql: hex_decode(parts[2])?,
-                    refreshed_at_micros: parts[3].parse().ok(),
-                    refreshed_revision: parts[4].parse().ok().map(RevisionId),
+                    refreshed_at_micros: if parts[3] == "-" {
+                        None
+                    } else {
+                        Some(parts[3].parse().map_err(|_| corrupt(line))?)
+                    },
+                    refreshed_revision: if parts[4] == "-" {
+                        None
+                    } else {
+                        Some(RevisionId(parts[4].parse().map_err(|_| corrupt(line))?))
+                    },
                     columns: if parts[5].is_empty() {
                         Vec::new()
                     } else {
@@ -1654,17 +1691,17 @@ impl PhaseDState {
                             .map(|h| decode_value(&hex_bytes(h)?))
                             .collect::<Result<Vec<_>>>()?
                     };
-                    if let Some(mv) = state.materialized_views.iter_mut().find(|m| m.name == name) {
-                        mv.rows.push(row);
+                    match state.materialized_views.iter_mut().find(|m| m.name == name) {
+                        Some(mv) => mv.rows.push(row),
+                        None => return Err(corrupt(line)),
                     }
                 }
-                _ => {}
+                _ => return Err(corrupt(line)),
             }
         }
         Ok(state)
     }
 }
-
 fn valid_ident(name: &str) -> bool {
     !name.is_empty()
         && name.chars().all(|c| c.is_alphanumeric() || c == '_')
@@ -1689,10 +1726,24 @@ fn numeric(v: &Value) -> Option<f64> {
 
 impl VaziDb {
     fn save_phase_d(&self) -> Result<()> {
-        let text = self.phase_d.lock().unwrap().serialize();
-        let tmp = self.dir().join(format!("{PHASE_D_FILE}.tmp"));
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, self.dir().join(PHASE_D_FILE))?;
+        // Hold the state lock across serialize+write+rename and use
+        // a unique tmp name: concurrent saves can neither interleave
+        // on one tmp file nor rename an older snapshot over a newer
+        // one.
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let state = self.phase_d.lock().unwrap();
+        let text = state.serialize();
+        let tmp = self.dir().join(format!(
+            "{PHASE_D_FILE}.tmp-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let result = std::fs::write(&tmp, text)
+            .and_then(|_| std::fs::rename(&tmp, self.dir().join(PHASE_D_FILE)));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result?;
         Ok(())
     }
 

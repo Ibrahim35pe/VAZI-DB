@@ -759,7 +759,8 @@ impl BlobStore {
             }
         }
         // Idempotent retry of the last chunk (response was lost).
-        if index + 1 == meta.next_chunk
+        // checked_add: index == u64::MAX must not overflow.
+        if index.checked_add(1) == Some(meta.next_chunk)
             && meta.last_chunk_len == bytes.len() as u64
             && meta.chunk_crc32.last() == Some(&chunk_crc)
         {
@@ -776,7 +777,10 @@ impl BlobStore {
                 "a short final chunk was already received; commit or abort this upload",
             ));
         }
-        let new_total = meta.received_bytes + bytes.len() as u64;
+        let new_total = meta
+            .received_bytes
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| VaziError::new(ErrorCode::PayloadTooLarge, "blob size overflow"))?;
         if new_total > self.max_blob_bytes {
             return Err(VaziError::new(
                 ErrorCode::PayloadTooLarge,
@@ -803,7 +807,9 @@ impl BlobStore {
             file.sync_data()?;
         }
         meta.received_bytes = new_total;
-        meta.next_chunk += 1;
+        meta.next_chunk = meta.next_chunk.checked_add(1).ok_or_else(|| {
+            VaziError::new(ErrorCode::PayloadTooLarge, "blob chunk count overflow")
+        })?;
         meta.last_chunk_len = bytes.len() as u64;
         meta.chunk_crc32.push(chunk_crc);
         self.save_upload(&meta)?;
@@ -1345,7 +1351,7 @@ pub(crate) fn handle(
 ) -> std::result::Result<BlobHttpResponse, HttpError> {
     // Same auth + rate-limit pipeline as the JSON routes.
     shared.rate_check(&format!("ip:{peer_ip}"))?;
-    let identity = shared.authenticate(request.header("authorization"), None, Some(peer_ip))?;
+    let identity = request.authenticate(shared, peer_ip)?;
     shared.rate_check(&identity.rate_key())?;
     if shared.db().engine().is_encrypted() {
         return Err(err(
@@ -1744,6 +1750,17 @@ mod tests {
         // Empty chunk.
         assert!(store
             .put_chunk(&up.upload_id, "user:a", false, 0, &[], None)
+            .is_err());
+        // u64::MAX chunk index: rejected, never an overflow panic.
+        assert!(store
+            .put_chunk(
+                &up.upload_id,
+                "user:a",
+                false,
+                u64::MAX,
+                &payload(1, 3),
+                None
+            )
             .is_err());
         // Short chunk ends the stream.
         store

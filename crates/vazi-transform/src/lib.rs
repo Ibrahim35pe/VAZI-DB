@@ -699,6 +699,10 @@ fn lex(src: &str) -> Result<Vec<Tok>> {
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
+    /// Recursion budget shared by nested parens/calls/CASE and unary
+    /// chains, so adversarial input errors instead of overflowing
+    /// the stack in the parser, typechecker, evaluator, or drop.
+    depth: usize,
 }
 
 impl Parser {
@@ -749,12 +753,32 @@ impl Parser {
         )
     }
 
+    fn enter_depth(&mut self) -> Result<()> {
+        self.depth += 1;
+        if self.depth > 64 {
+            self.depth -= 1;
+            return Err(self.err("expression nesting too deep (limit 64)"));
+        }
+        Ok(())
+    }
+    fn check_chain(&self, len: usize) -> Result<()> {
+        if len > 64 {
+            return Err(self.err("expression chain too long (limit 64 operators)"));
+        }
+        Ok(())
+    }
     fn expr(&mut self) -> Result<Expr> {
-        self.or_expr()
+        self.enter_depth()?;
+        let result = self.or_expr();
+        self.depth -= 1;
+        result
     }
     fn or_expr(&mut self) -> Result<Expr> {
         let mut left = self.and_expr()?;
+        let mut chain = 0usize;
         while self.eat_kw("or") {
+            chain += 1;
+            self.check_chain(chain)?;
             let right = self.and_expr()?;
             left = Expr::Binary {
                 op: "or".into(),
@@ -766,7 +790,10 @@ impl Parser {
     }
     fn and_expr(&mut self) -> Result<Expr> {
         let mut left = self.cmp_expr()?;
+        let mut chain = 0usize;
         while self.eat_kw("and") {
+            chain += 1;
+            self.check_chain(chain)?;
             let right = self.cmp_expr()?;
             left = Expr::Binary {
                 op: "and".into(),
@@ -793,7 +820,10 @@ impl Parser {
     }
     fn add_expr(&mut self) -> Result<Expr> {
         let mut left = self.mul_expr()?;
+        let mut chain = 0usize;
         loop {
+            chain += 1;
+            self.check_chain(chain)?;
             if self.eat_sym("+") {
                 let right = self.mul_expr()?;
                 left = Expr::Binary {
@@ -815,7 +845,10 @@ impl Parser {
     }
     fn mul_expr(&mut self) -> Result<Expr> {
         let mut left = self.unary()?;
+        let mut chain = 0usize;
         loop {
+            chain += 1;
+            self.check_chain(chain)?;
             if self.eat_sym("*") {
                 let right = self.unary()?;
                 left = Expr::Binary {
@@ -837,10 +870,16 @@ impl Parser {
     }
     fn unary(&mut self) -> Result<Expr> {
         if self.eat_sym("-") {
-            return Ok(Expr::Neg(Box::new(self.unary()?)));
+            self.enter_depth()?;
+            let result = self.unary();
+            self.depth -= 1;
+            return Ok(Expr::Neg(Box::new(result?)));
         }
         if self.eat_kw("not") {
-            return Ok(Expr::Not(Box::new(self.unary()?)));
+            self.enter_depth()?;
+            let result = self.unary();
+            self.depth -= 1;
+            return Ok(Expr::Not(Box::new(result?)));
         }
         self.atom()
     }
@@ -905,6 +944,7 @@ pub fn parse_expr(src: &str) -> Result<Expr> {
     let mut parser = Parser {
         toks: lex(src)?,
         pos: 0,
+        depth: 0,
     };
     let expr = parser.expr()?;
     if parser.pos != parser.toks.len() {

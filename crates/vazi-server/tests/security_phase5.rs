@@ -320,17 +320,39 @@ fn http_head_and_preauth_body_caps() {
     assert_eq!(raw_status(&request), 431);
 
     // Unauthenticated announced body above the 1 MiB pre-auth cap:
-    // 413 before the body is sent/read.
+    // refused (401) before the body is sent/read.
     let request = b"POST /v1/query HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2097152\r\n\r\n";
-    assert_eq!(raw_status(request), 413);
+    assert_eq!(raw_status(request), 401);
 
-    // Chunked: first chunk announcement above the cap: 413.
+    // A bogus Authorization header does NOT raise the cap: the
+    // credentials are verified before the body is buffered.
+    let request = b"POST /v1/query HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer not-a-real-token\r\nContent-Length: 2097152\r\n\r\n";
+    assert_eq!(raw_status(request), 401);
+    let request = b"POST /v1/query HTTP/1.1\r\nHost: localhost\r\nAuthorization: Whatever xyz\r\nTransfer-Encoding: chunked\r\n\r\n200000\r\n";
+    assert_eq!(raw_status(request), 401);
+
+    // Chunked without credentials: refused before reading chunks.
     let request = b"POST /v1/query HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n200000\r\n";
-    assert_eq!(raw_status(request), 413);
+    assert_eq!(raw_status(request), 401);
 
-    // Public route still fine.
-    let (status, _) = http(addr, "GET", "/v1/health", None, None);
+    // Verified credentials keep the full configured cap: a >1 MiB
+    // query body from the admin succeeds.
+    let admin = basic("admin", ADMIN_PW);
+    let padding = "x".repeat(2 * 1024 * 1024);
+    let body = format!("{{\"sql\":\"SELECT 1 -- {padding}\"}}");
+    let (status, resp) = http(addr, "POST", "/v1/query", Some(&admin), Some(&body));
+    assert_eq!(status, 200, "{resp:?}");
+
+    // Public health is liveness-only; detail is admin-only.
+    let (status, health) = http(addr, "GET", "/v1/health", None, None);
     assert_eq!(status, 200);
+    assert_eq!(health.get("status").and_then(|v| v.as_str()), Some("ok"));
+    assert!(health.get("disk_available_bytes").is_none(), "{health:?}");
+    assert!(health.get("wal_health").is_none(), "{health:?}");
+    assert!(health.get("consensus").is_none(), "{health:?}");
+    let (status, health) = http(addr, "GET", "/v1/health", Some(&admin), None);
+    assert_eq!(status, 200);
+    assert!(health.get("disk_available_bytes").is_some(), "{health:?}");
 
     handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);

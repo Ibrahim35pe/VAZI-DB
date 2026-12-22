@@ -29,7 +29,14 @@ class ConnectOptions {
   final String clientVersion;
   final bool allowRetired;
   final int maxFrame;
+  /// Connect timeout.
   final Duration timeout;
+  /// Total per-request read deadline (request sent -> full
+  /// response read). Defaults to [timeout] when null;
+  /// `Duration.zero` disables it. On expiry the socket is
+  /// destroyed — a late response would desynchronise the
+  /// protocol — and the client must be reconnected.
+  final Duration? readTimeout;
 
   const ConnectOptions({
     this.host = '127.0.0.1',
@@ -43,6 +50,7 @@ class ConnectOptions {
     this.allowRetired = false,
     this.maxFrame = 160 * 1024 * 1024,
     this.timeout = const Duration(seconds: 10),
+    this.readTimeout,
   });
 }
 
@@ -209,6 +217,7 @@ class VaziClient {
   final Socket _socket;
   final StreamIterator<Uint8List> _incoming;
   final List<int> _buffer = [];
+  final Duration _readTimeout;
   int _maxFrame;
   bool _closed = false;
   Future<void> _queue = Future.value();
@@ -224,7 +233,7 @@ class VaziClient {
   int? leaseId;
   bool inTransaction = false;
 
-  VaziClient._(this._socket, this._maxFrame)
+  VaziClient._(this._socket, this._maxFrame, this._readTimeout)
       : _incoming = StreamIterator(_socket);
 
   // CRC-32 (IEEE), table-driven — same checksum as the Rust core.
@@ -279,7 +288,8 @@ class VaziClient {
       options.port,
       timeout: options.timeout,
     );
-    final client = VaziClient._(socket, options.maxFrame);
+    final client = VaziClient._(
+        socket, options.maxFrame, options.readTimeout ?? options.timeout);
     try {
       final hello = _Writer()
           .u16(1)
@@ -393,10 +403,26 @@ class VaziClient {
     _socket.add(encodeFrame(msgType, payload));
   }
 
+  /// Apply the total read deadline to one request/response
+  /// exchange. A trickling or silent server hits it; on expiry
+  /// the socket is destroyed so no late frame can be mistaken
+  /// for the next response.
+  Future<T> _withReadTimeout<T>(Future<T> future) {
+    if (_readTimeout <= Duration.zero) {
+      return future;
+    }
+    return future.timeout(_readTimeout, onTimeout: () {
+      _closed = true;
+      _socket.destroy();
+      throw VaziError(
+          1012, 'read timed out after $_readTimeout; connection destroyed');
+    });
+  }
+
   Future<Uint8List> _request(
       int msgType, Uint8List payload, int expected) async {
     _send(msgType, payload);
-    return _expect(expected);
+    return _withReadTimeout(_expect(expected));
   }
 
   Future<QueryResult> _readResult() async {
@@ -468,7 +494,7 @@ class VaziClient {
       [List<Object?> params = const []]) {
     return _serialized(() async {
       _send(_query, _Writer().string(sql).values(params).build());
-      return _readResult();
+      return _withReadTimeout(_readResult());
     });
   }
 
@@ -568,7 +594,7 @@ class PreparedStatement {
     return _client._serialized(() async {
       _client._send(
           VaziClient._execute, _Writer().u64(id).values(params).build());
-      return _client._readResult();
+      return _client._withReadTimeout(_client._readResult());
     });
   }
 

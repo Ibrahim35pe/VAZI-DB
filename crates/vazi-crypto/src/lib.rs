@@ -321,9 +321,12 @@ pub fn seal_stream<R: Read, W: Write>(
     mut reader: R,
     mut writer: W,
 ) -> Result<u64> {
-    if salt.len() > 255 {
+    // Same bounds derive_key enforces on the reading side: never
+    // write a header whose salt the reader would reject (or whose
+    // short salt would weaken the KDF).
+    if !(8..=255).contains(&salt.len()) {
         return Err(VaziError::invalid(
-            "salt too long for encrypted file header",
+            "salt for encrypted file header must be 8..=255 bytes",
         ));
     }
     let mut header = Vec::new();

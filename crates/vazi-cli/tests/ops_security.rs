@@ -141,11 +141,37 @@ fn rotate_key_end_to_end() {
     assert!(!ok, "old passphrase must no longer open the database");
 
     // Refuse while a server pidfile says a server is running.
-    std::fs::write(
-        db.join("vazi-server.pid"),
-        format!("pid={}\n", std::process::id()),
-    )
-    .unwrap();
+    // The pidfile must identify a real `vazi server start`
+    // process (pid + start ticks + cmdline are verified; a stale
+    // or reused pid is ignored), so spawn one on a scratch dir
+    // and copy its pidfile in.
+    let scratch = temp_dir("rotate-pidfile-server");
+    let mut server = Command::new(vazi_bin())
+        .args([
+            "server",
+            "start",
+            "--data-dir",
+            &scratch.display().to_string(),
+            "--port",
+            "0",
+            "--http-port",
+            "off",
+            "--pg-port",
+            "off",
+            "--allow-anonymous",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let server_pidfile = scratch.join("vazi-server.pid");
+    for _ in 0..100 {
+        if server_pidfile.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::fs::copy(&server_pidfile, db.join("vazi-server.pid")).unwrap();
     let raw_hex = "cd".repeat(32);
     let (ok, out) = run_env(
         &["database", "rotate-key", &db.display().to_string()],
@@ -156,6 +182,9 @@ fn rotate_key_end_to_end() {
     );
     assert!(!ok && out.contains("appears to be running"), "{out}");
     std::fs::remove_file(db.join("vazi-server.pid")).unwrap();
+    let _ = server.kill();
+    let _ = server.wait();
+    let _ = std::fs::remove_dir_all(&scratch);
 
     // Passphrase -> raw key.
     let (ok, out) = run_env(

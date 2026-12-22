@@ -53,6 +53,16 @@ const OP_BINARY: u8 = 0x2;
 const OP_CLOSE: u8 = 0x8;
 const OP_PING: u8 = 0x9;
 const OP_PONG: u8 = 0xA;
+/// Bounded outbound queue: a client that stops reading is
+/// disconnected by the write timeout / pruned on a full queue
+/// instead of buffering frames without limit.
+const MAX_WS_OUTBOUND_FRAMES: usize = 1024;
+const MAX_WS_BROADCAST_FRAMES: usize = 256;
+/// Broadcast subscriptions per connection (changes pump is one).
+const MAX_WS_SUBSCRIPTIONS: usize = 16;
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+type OutTx = mpsc::SyncSender<Vec<u8>>;
 
 pub(crate) fn handle_websocket(
     mut reader: BufReader<ConnStream>,
@@ -122,9 +132,9 @@ pub(crate) fn handle_websocket(
     // Outbound queue: control replies, broadcast messages and change
     // events all funnel through this channel; the poll loop below is
     // the only writer (frame atomicity).
-    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
-    let send_text = |tx: &mpsc::Sender<Vec<u8>>, text: String| -> bool {
-        tx.send(encode_frame(OP_TEXT, text.as_bytes())).is_ok()
+    let (out_tx, out_rx) = mpsc::sync_channel::<Vec<u8>>(MAX_WS_OUTBOUND_FRAMES);
+    let send_text = |tx: &OutTx, text: String| -> bool {
+        tx.try_send(encode_frame(OP_TEXT, text.as_bytes())).is_ok()
     };
     send_text(
         &out_tx,
@@ -143,7 +153,7 @@ pub(crate) fn handle_websocket(
         .to_string_compact(),
     );
 
-    let mut subscriptions: Vec<u64> = Vec::new(); // broadcast subscriber ids
+    let mut subscriptions: Vec<(u64, String)> = Vec::new(); // (broadcast subscriber id, channel)
     let mut change_pump: Option<std::thread::JoinHandle<()>> = None;
     let mut change_stop: Option<mpsc::Sender<()>> = None;
     let max_message = shared.config.max_request_bytes;
@@ -155,6 +165,9 @@ pub(crate) fn handle_websocket(
     let _ = reader
         .get_ref()
         .set_read_timeout(Some(Duration::from_millis(50)));
+    // A client that stops reading must not wedge this thread (and
+    // grow the outbound queue) forever.
+    let _ = reader.get_ref().set_write_timeout(Some(WS_WRITE_TIMEOUT));
     let idle_limit = shared.config.read_timeout();
     let mut last_activity = std::time::Instant::now();
     let mut last_ping = std::time::Instant::now();
@@ -223,18 +236,18 @@ pub(crate) fn handle_websocket(
                     Ok(Some(frame)) => frame,
                     Ok(None) => break,
                     Err(e) => {
-                        let _ = out_tx.send(encode_close(1002, &e.message));
+                        let _ = out_tx.try_send(encode_close(1002, &e.message));
                         close_after_flush = true;
                         break;
                     }
                 };
                 match frame.opcode {
                     OP_PING => {
-                        let _ = out_tx.send(encode_frame(OP_PONG, &frame.payload));
+                        let _ = out_tx.try_send(encode_frame(OP_PONG, &frame.payload));
                     }
                     OP_PONG => {}
                     OP_CLOSE => {
-                        let _ = out_tx.send(encode_frame(OP_CLOSE, &frame.payload));
+                        let _ = out_tx.try_send(encode_frame(OP_CLOSE, &frame.payload));
                         close_after_flush = true;
                     }
                     OP_TEXT | OP_BINARY | OP_CONTINUATION => {
@@ -245,7 +258,7 @@ pub(crate) fn handle_websocket(
                             fragment.extend_from_slice(&frame.payload);
                         }
                         if fragment.len() > max_message {
-                            let _ = out_tx.send(encode_close(1009, "message too large"));
+                            let _ = out_tx.try_send(encode_close(1009, "message too large"));
                             close_after_flush = true;
                             break;
                         }
@@ -279,7 +292,8 @@ pub(crate) fn handle_websocket(
                         );
                     }
                     other => {
-                        let _ = out_tx.send(encode_close(1002, &format!("unknown opcode {other}")));
+                        let _ =
+                            out_tx.try_send(encode_close(1002, &format!("unknown opcode {other}")));
                         close_after_flush = true;
                     }
                 }
@@ -300,7 +314,7 @@ pub(crate) fn handle_websocket(
     }
     {
         let mut broadcast = shared.broadcast.lock().unwrap();
-        broadcast.retain(|(id, _, _)| !subscriptions.contains(id));
+        broadcast.retain(|(id, _, _)| !subscriptions.iter().any(|(sub_id, _)| sub_id == id));
     }
     drop(out_tx);
     // Final flush of anything queued (e.g. close frame).
@@ -332,8 +346,8 @@ fn reject(writer: &mut ConnStream, status: u16, error: &VaziError) -> Result<()>
     Ok(())
 }
 
-fn send_error(tx: &mpsc::Sender<Vec<u8>>, code: u32, message: &str) {
-    let _ = tx.send(encode_frame(
+fn send_error(tx: &OutTx, code: u32, message: &str) {
+    let _ = tx.try_send(encode_frame(
         OP_TEXT,
         Json::obj(vec![
             ("type", Json::str("error")),
@@ -350,8 +364,8 @@ fn handle_client_message(
     shared: &Shared,
     identity: &Identity,
     text: &str,
-    out_tx: &mpsc::Sender<Vec<u8>>,
-    subscriptions: &mut Vec<u64>,
+    out_tx: &OutTx,
+    subscriptions: &mut Vec<(u64, String)>,
     change_pump: &mut Option<std::thread::JoinHandle<()>>,
     change_stop: &mut Option<mpsc::Sender<()>>,
 ) {
@@ -365,7 +379,7 @@ fn handle_client_message(
     let msg_type = message.get("type").and_then(|v| v.as_str()).unwrap_or("");
     match msg_type {
         "ping" => {
-            let _ = out_tx.send(encode_frame(
+            let _ = out_tx.try_send(encode_frame(
                 OP_TEXT,
                 Json::obj(vec![("type", Json::str("pong"))])
                     .to_string_compact()
@@ -375,7 +389,7 @@ fn handle_client_message(
         "ack" => {
             // Optional acknowledgement; delivery does not depend on it.
             let seq = message.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
-            let _ = out_tx.send(encode_frame(
+            let _ = out_tx.try_send(encode_frame(
                 OP_TEXT,
                 Json::obj(vec![("type", Json::str("acked")), ("seq", Json::u64(seq))])
                     .to_string_compact()
@@ -404,7 +418,7 @@ fn handle_client_message(
                         .get("table")
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string());
-                    let _ = out_tx.send(encode_frame(
+                    let _ = out_tx.try_send(encode_frame(
                         OP_TEXT,
                         Json::obj(vec![
                             ("type", Json::str("subscribed")),
@@ -431,12 +445,22 @@ fn handle_client_message(
                             if stop_rx.try_recv().is_ok() {
                                 break;
                             }
-                            let events = db.wait_changes_since(
+                            let events = match db.try_wait_changes_since(
                                 cursor,
                                 table.as_deref(),
                                 256,
                                 Duration::from_millis(250),
-                            );
+                            ) {
+                                Ok(events) => events,
+                                Err(e) => {
+                                    // Corrupt change log: tell the
+                                    // client and end the subscription
+                                    // instead of silently streaming
+                                    // nothing forever.
+                                    send_error(&tx, e.code.as_u32(), &e.message);
+                                    return;
+                                }
+                            };
                             if let Some(last) = events.last() {
                                 cursor = last.seq;
                             }
@@ -448,7 +472,10 @@ fn handle_client_message(
                                     ("event", change_event_json(&event)),
                                 ])
                                 .to_string_compact();
-                                if tx.send(encode_frame(OP_TEXT, payload.as_bytes())).is_err() {
+                                if tx
+                                    .try_send(encode_frame(OP_TEXT, payload.as_bytes()))
+                                    .is_err()
+                                {
                                     return;
                                 }
                             }
@@ -457,26 +484,51 @@ fn handle_client_message(
                     *change_stop = Some(stop_tx);
                 }
                 "migrations" | "server" => {
+                    // Server events name users/tokens/backups:
+                    // admin-only channel.
+                    if channel == "server" && identity.role != Role::Admin {
+                        send_error(
+                            out_tx,
+                            ErrorCode::PermissionDenied.as_u32(),
+                            "the server channel requires the admin role",
+                        );
+                        return;
+                    }
+                    if subscriptions.iter().any(|(_, ch)| ch == channel) {
+                        send_error(out_tx, 1001, &format!("already subscribed to {channel:?}"));
+                        return;
+                    }
+                    if subscriptions.len() >= MAX_WS_SUBSCRIPTIONS {
+                        send_error(
+                            out_tx,
+                            ErrorCode::RateLimited.as_u32(),
+                            "too many subscriptions on this connection",
+                        );
+                        return;
+                    }
                     let id = shared
                         .next_subscriber
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let (tx, rx) = mpsc::channel::<String>();
+                    let (tx, rx) = mpsc::sync_channel::<String>(MAX_WS_BROADCAST_FRAMES);
                     shared
                         .broadcast
                         .lock()
                         .unwrap()
                         .push((id, channel.to_string(), tx));
-                    subscriptions.push(id);
+                    subscriptions.push((id, channel.to_string()));
                     // Forward broadcast messages into the outbound queue.
                     let out = out_tx.clone();
                     std::thread::spawn(move || {
                         while let Ok(text) = rx.recv() {
-                            if out.send(encode_frame(OP_TEXT, text.as_bytes())).is_err() {
+                            if out
+                                .try_send(encode_frame(OP_TEXT, text.as_bytes()))
+                                .is_err()
+                            {
                                 break;
                             }
                         }
                     });
-                    let _ = out_tx.send(encode_frame(
+                    let _ = out_tx.try_send(encode_frame(
                         OP_TEXT,
                         Json::obj(vec![
                             ("type", Json::str("subscribed")),
@@ -493,7 +545,7 @@ fn handle_client_message(
                                 ("migration", migration_json(&migration)),
                             ])
                             .to_string_compact();
-                            let _ = out_tx.send(encode_frame(OP_TEXT, payload.as_bytes()));
+                            let _ = out_tx.try_send(encode_frame(OP_TEXT, payload.as_bytes()));
                         }
                     }
                 }
@@ -518,9 +570,12 @@ fn handle_client_message(
                 }
             } else {
                 let mut broadcast = shared.broadcast.lock().unwrap();
-                broadcast.retain(|(id, ch, _)| !(ch == channel && subscriptions.contains(id)));
+                broadcast.retain(|(id, ch, _)| {
+                    !(ch == channel && subscriptions.iter().any(|(sub_id, _)| sub_id == id))
+                });
+                subscriptions.retain(|(_, ch)| ch != channel);
             }
-            let _ = out_tx.send(encode_frame(
+            let _ = out_tx.try_send(encode_frame(
                 OP_TEXT,
                 Json::obj(vec![
                     ("type", Json::str("unsubscribed")),

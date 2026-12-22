@@ -59,7 +59,13 @@ impl TokenStore {
 
     pub fn open(data_dir: &Path) -> Result<TokenStore> {
         std::fs::create_dir_all(data_dir)?;
-        vazi_core::migrate_legacy_data_files(data_dir);
+        // Checked migration, propagated: if a legacy tokens.evora
+        // cannot be renamed, opening anyway would present an empty
+        // token store beside the stranded legacy one (every issued
+        // token suddenly invalid), so startup must fail loudly
+        // here rather than degrade silently. When no legacy file
+        // exists this is a no-op and never blocks start.
+        vazi_core::migrate_legacy_data_files_checked(data_dir)?;
         let path = Self::path_in(data_dir);
         let tokens = if path.exists() {
             parse_tokens(&std::fs::read_to_string(&path)?)?
@@ -272,6 +278,25 @@ fn parse_tokens(text: &str) -> Result<Vec<ApiToken>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_tokens_evora_is_migrated_on_open() {
+        // Checked legacy migration is wired into open: a pre-rename
+        // tokens.evora must come back as tokens.vazi with its
+        // tokens, not as an empty store beside the stranded file.
+        let dir =
+            std::env::temp_dir().join(format!("vazi-tokens-legacy-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = TokenStore::open(&dir).unwrap();
+        let (_, plaintext) = store.create("ci", Role::ReadWrite, None).unwrap();
+        drop(store);
+        std::fs::rename(dir.join("tokens.vazi"), dir.join("tokens.evora")).unwrap();
+        let reopened = TokenStore::open(&dir).unwrap();
+        assert!(dir.join("tokens.vazi").exists());
+        assert!(!dir.join("tokens.evora").exists());
+        assert_eq!(reopened.verify(&plaintext).unwrap().role, Role::ReadWrite);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn create_verify_expire_revoke() {

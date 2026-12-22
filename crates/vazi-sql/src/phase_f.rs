@@ -177,12 +177,24 @@ pub fn sql_setval(name: &str, value: i64, called: bool) -> Result<i64> {
     })
 }
 
+fn require_lock_owner(owner: u64) -> Result<u64> {
+    // Owner 0 means "no lease" (disconnected/embedded context):
+    // every such caller would share one identity and could unlock
+    // each other's locks, and the locks would never be released.
+    if owner == 0 {
+        return Err(VaziError::invalid(
+            "advisory locks require an active session lease",
+        ));
+    }
+    Ok(owner)
+}
+
 pub fn sql_try_advisory_lock(key: i64) -> Result<bool> {
-    with_db(|db, owner, _| Ok(db.try_advisory_lock(key, owner)))
+    with_db(|db, owner, _| Ok(db.try_advisory_lock(key, require_lock_owner(owner)?)))
 }
 
 pub fn sql_advisory_unlock(key: i64) -> Result<bool> {
-    with_db(|db, owner, _| Ok(db.advisory_unlock(key, owner)))
+    with_db(|db, owner, _| Ok(db.advisory_unlock(key, require_lock_owner(owner)?)))
 }
 
 pub fn sql_advisory_lock(key: i64) -> Result<()> {
@@ -236,6 +248,9 @@ pub fn explain_json(
 // ---------------------------------------------------------------------------
 // Session savepoint / cursor state
 // ---------------------------------------------------------------------------
+
+/// (field, committed_at_micros, revision, seq) per field.
+pub type FieldLineage = Vec<(String, i64, Option<u64>, u64)>;
 
 pub struct SavepointState {
     engine: TxnSavepoint,
@@ -334,11 +349,17 @@ fn hex_value(s: &str) -> Result<Option<Value>> {
 }
 
 impl PhaseFState {
-    pub fn load(dir: &Path) -> Self {
-        let Ok(text) = std::fs::read_to_string(dir.join(PHASE_F_FILE)) else {
-            return Self::default();
+    /// Load the sidecar. A missing file is a fresh database; a
+    /// present-but-corrupt file is an error, never a silent reset
+    /// to empty (which would drop indexes/types unnoticed and then
+    /// overwrite the evidence on the next save).
+    pub fn load(dir: &Path) -> Result<Self> {
+        let text = match std::fs::read_to_string(dir.join(PHASE_F_FILE)) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.into()),
         };
-        Self::deserialize(&text).unwrap_or_default()
+        Self::deserialize(&text)
     }
 
     fn serialize(&self) -> String {
@@ -418,69 +439,103 @@ impl PhaseFState {
     }
 
     fn deserialize(text: &str) -> Result<Self> {
+        let corrupt =
+            |line: &str| VaziError::encoding(format!("corrupt phase-f sidecar line: {line:?}"));
+        let mut lines = text.lines();
+        match lines.next() {
+            Some("evora-phase-f v1") => {}
+            other => {
+                return Err(VaziError::encoding(format!(
+                    "corrupt phase-f sidecar header: {other:?}"
+                )))
+            }
+        }
         let mut state = Self::default();
-        for line in text.lines() {
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
             let parts: Vec<&str> = line.split(' ').collect();
             match parts.first().copied() {
                 Some("fts") if parts.len() == 5 => state.fts_indexes.push(FtsIndex {
                     name: hex_decode(parts[1])?,
                     table: hex_decode(parts[2])?,
                     column: hex_decode(parts[3])?,
-                    built_commit_seq: parts[4].parse().unwrap_or(0),
+                    built_commit_seq: parts[4].parse().map_err(|_| corrupt(line))?,
                     postings: BTreeMap::new(),
                     docs: BTreeMap::new(),
                 }),
                 Some("ftsdoc") if parts.len() == 6 => {
                     let name = hex_decode(parts[1])?;
-                    if let Some(idx) = state.fts_indexes.iter_mut().find(|i| i.name == name) {
-                        idx.docs.insert(
-                            parts[2].parse().unwrap_or(0),
-                            (
-                                hex_value(parts[3])?,
-                                parts[4].parse().unwrap_or(0),
-                                hex_decode(parts[5])?,
-                            ),
-                        );
+                    let row_id: u64 = parts[2].parse().map_err(|_| corrupt(line))?;
+                    let len: usize = parts[4].parse().map_err(|_| corrupt(line))?;
+                    let doc = (hex_value(parts[3])?, len, hex_decode(parts[5])?);
+                    match state.fts_indexes.iter_mut().find(|i| i.name == name) {
+                        Some(idx) => {
+                            idx.docs.insert(row_id, doc);
+                        }
+                        None => return Err(corrupt(line)),
                     }
                 }
                 Some("ftspost") if parts.len() == 4 => {
                     let name = hex_decode(parts[1])?;
-                    if let Some(idx) = state.fts_indexes.iter_mut().find(|i| i.name == name) {
-                        let postings = parts[3]
+                    let postings: Vec<(u64, usize)> = if parts[3].is_empty() {
+                        Vec::new()
+                    } else {
+                        parts[3]
                             .split(',')
-                            .filter_map(|item| {
-                                let (r, tf) = item.split_once(':')?;
-                                Some((r.parse().ok()?, tf.parse().ok()?))
+                            .map(|item| {
+                                let (r, tf) = item.split_once(':').ok_or_else(|| corrupt(line))?;
+                                Ok((
+                                    r.parse().map_err(|_| corrupt(line))?,
+                                    tf.parse().map_err(|_| corrupt(line))?,
+                                ))
                             })
-                            .collect();
-                        idx.postings.insert(hex_decode(parts[2])?, postings);
+                            .collect::<Result<Vec<_>>>()?
+                    };
+                    match state.fts_indexes.iter_mut().find(|i| i.name == name) {
+                        Some(idx) => {
+                            idx.postings.insert(hex_decode(parts[2])?, postings);
+                        }
+                        None => return Err(corrupt(line)),
                     }
                 }
                 Some("geo") if parts.len() == 5 => state.geo_indexes.push(GeoIndex {
                     name: hex_decode(parts[1])?,
                     table: hex_decode(parts[2])?,
                     column: hex_decode(parts[3])?,
-                    built_commit_seq: parts[4].parse().unwrap_or(0),
+                    built_commit_seq: parts[4].parse().map_err(|_| corrupt(line))?,
                     cells: BTreeMap::new(),
                     points: BTreeMap::new(),
                 }),
                 Some("geopoint") if parts.len() == 6 => {
                     let name = hex_decode(parts[1])?;
-                    if let Some(idx) = state.geo_indexes.iter_mut().find(|i| i.name == name) {
-                        let row_id: u64 = parts[2].parse().unwrap_or(0);
-                        let lat: f64 = parts[4].parse().unwrap_or(0.0);
-                        let lon: f64 = parts[5].parse().unwrap_or(0.0);
-                        idx.points.insert(row_id, (hex_value(parts[3])?, lat, lon));
-                        idx.cells
-                            .entry((lat.floor() as i32, lon.floor() as i32))
-                            .or_default()
-                            .push(row_id);
+                    let row_id: u64 = parts[2].parse().map_err(|_| corrupt(line))?;
+                    let lat: f64 = parts[4].parse().map_err(|_| corrupt(line))?;
+                    let lon: f64 = parts[5].parse().map_err(|_| corrupt(line))?;
+                    if !lat.is_finite() || !lon.is_finite() {
+                        return Err(corrupt(line));
+                    }
+                    let pk = hex_value(parts[3])?;
+                    match state.geo_indexes.iter_mut().find(|i| i.name == name) {
+                        Some(idx) => {
+                            idx.points.insert(row_id, (pk, lat, lon));
+                            idx.cells
+                                .entry((lat.floor() as i32, lon.floor() as i32))
+                                .or_default()
+                                .push(row_id);
+                        }
+                        None => return Err(corrupt(line)),
                     }
                 }
                 Some("slow") if parts.len() == 5 => state.slow_queries.push(SlowQuery {
-                    at_micros: parts[1].parse().unwrap_or(0),
-                    elapsed_ms: parts[2].parse().unwrap_or(0.0),
-                    ok: parts[3] == "1",
+                    at_micros: parts[1].parse().map_err(|_| corrupt(line))?,
+                    elapsed_ms: parts[2].parse().map_err(|_| corrupt(line))?,
+                    ok: match parts[3] {
+                        "1" => true,
+                        "0" => false,
+                        _ => return Err(corrupt(line)),
+                    },
                     sql: hex_decode(parts[4])?,
                 }),
                 Some("semtype") if parts.len() == 5 => state.semantic_types.push(SemanticTypeDef {
@@ -493,19 +548,32 @@ impl PhaseFState {
                     },
                     description: hex_decode(parts[4])?,
                 }),
-                _ => {}
+                _ => return Err(corrupt(line)),
             }
         }
         Ok(state)
     }
 }
-
 impl VaziDb {
     fn save_phase_f(&self) -> Result<()> {
-        let text = self.phase_f.lock().unwrap().serialize();
-        let tmp = self.dir().join(format!("{PHASE_F_FILE}.tmp"));
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, self.dir().join(PHASE_F_FILE))?;
+        // Hold the state lock across serialize+write+rename and use
+        // a unique tmp name: concurrent saves can neither interleave
+        // on one tmp file nor rename an older snapshot over a newer
+        // one.
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let state = self.phase_f.lock().unwrap();
+        let text = state.serialize();
+        let tmp = self.dir().join(format!(
+            "{PHASE_F_FILE}.tmp-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let result = std::fs::write(&tmp, text)
+            .and_then(|_| std::fs::rename(&tmp, self.dir().join(PHASE_F_FILE)));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result?;
         Ok(())
     }
 
@@ -515,8 +583,29 @@ impl VaziDb {
     /// like PostgreSQL: rolled-back transactions do not reclaim values.
     pub fn nextval(&self, name: &str) -> Result<i64> {
         let mut meta = self.meta.lock().unwrap();
-        let value = meta.catalog.next_sequence_value(name)?;
-        self.persist_meta(&meta)?;
+        let before = meta
+            .catalog
+            .sequence(name)
+            .map(|seq| (seq.current, seq.called));
+        let restore = |meta: &mut crate::Meta| {
+            if let (Some((current, called)), Some(seq)) = (before, meta.catalog.sequence_mut(name))
+            {
+                seq.current = current;
+                seq.called = called;
+            }
+        };
+        let value = match meta.catalog.next_sequence_value(name) {
+            Ok(v) => v,
+            Err(e) => {
+                restore(&mut meta);
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.persist_meta(&meta) {
+            // Memory must not advance past persisted state.
+            restore(&mut meta);
+            return Err(e);
+        }
         Ok(value)
     }
 
@@ -531,9 +620,16 @@ impl VaziDb {
                 "setval value {value} outside sequence {name} bounds"
             )));
         }
+        let before = (seq.current, seq.called);
         seq.current = value;
         seq.called = called;
-        self.persist_meta(&meta)?;
+        if let Err(e) = self.persist_meta(&meta) {
+            if let Some(seq) = meta.catalog.sequence_mut(name) {
+                seq.current = before.0;
+                seq.called = before.1;
+            }
+            return Err(e);
+        }
         Ok(value)
     }
 
@@ -549,6 +645,9 @@ impl VaziDb {
 
     // -- advisory locks --------------------------------------------------------
     pub fn try_advisory_lock(&self, key: i64, owner: u64) -> bool {
+        if owner == 0 {
+            return false;
+        }
         let mut locks = self.advisory_locks.lock().unwrap();
         match locks.get(&key) {
             Some(existing) => *existing == owner,
@@ -560,6 +659,9 @@ impl VaziDb {
     }
 
     pub fn advisory_unlock(&self, key: i64, owner: u64) -> bool {
+        if owner == 0 {
+            return false;
+        }
         let mut locks = self.advisory_locks.lock().unwrap();
         if locks.get(&key) == Some(&owner) {
             locks.remove(&key);
@@ -579,8 +681,13 @@ impl VaziDb {
     // -- strict permissions ----------------------------------------------------
     pub fn set_strict_permissions(&self, enabled: bool) -> Result<()> {
         let mut meta = self.meta.lock().unwrap();
+        let before = meta.catalog.strict_permissions;
         meta.catalog.strict_permissions = enabled;
-        self.persist_meta(&meta)
+        if let Err(e) = self.persist_meta(&meta) {
+            meta.catalog.strict_permissions = before;
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn strict_permissions(&self) -> bool {
@@ -1083,13 +1190,23 @@ impl VaziDb {
     // -- field lineage ---------------------------------------------------------------------
     /// Who/when/which-revision last wrote each field of a row, derived
     /// from the durable change log (events carry commit time + revision).
-    pub fn field_lineage(
-        &self,
-        table: &str,
-        pk_value: &Value,
-    ) -> Vec<(String, i64, Option<u64>, u64)> {
+    pub fn field_lineage(&self, table: &str, pk_value: &Value) -> FieldLineage {
+        // Compatibility wrapper: corruption is logged by the
+        // infallible change-feed read. Prefer try_field_lineage.
+        match self.try_field_lineage(table, pk_value) {
+            Ok(lineage) => lineage,
+            Err(e) => {
+                eprintln!("vazi: field lineage read failed: {}", e.message);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Fallible [`Self::field_lineage`]: a corrupt change-log
+    /// segment is an error, not an empty lineage.
+    pub fn try_field_lineage(&self, table: &str, pk_value: &Value) -> Result<FieldLineage> {
         let mut latest: BTreeMap<String, (i64, Option<u64>, u64)> = BTreeMap::new();
-        for event in self.changes_since(0, Some(table), usize::MAX) {
+        for event in self.try_changes_since(0, Some(table), usize::MAX)? {
             let matches = event
                 .pk
                 .as_ref()
@@ -1105,10 +1222,10 @@ impl VaziDb {
                 );
             }
         }
-        latest
+        Ok(latest
             .into_iter()
             .map(|(field, (at, rev, seq))| (field, at, rev, seq))
-            .collect()
+            .collect())
     }
 
     // -- schema contract tests ---------------------------------------------------------------
@@ -1591,24 +1708,57 @@ impl VaziDb {
 
     /// Replay a logical dump into this (empty) database.
     pub fn restore_logical_dump(self: &Arc<Self>, dump: &str) -> Result<usize> {
+        self.restore_logical_dump_with(dump, |_| Ok(()))
+    }
+
+    /// Replay a logical dump as ONE transaction: either the whole
+    /// dump lands or none of it does, and the commit pays a single
+    /// WAL/meta fsync instead of one per statement. (Autocommit
+    /// replay made snapshot install on a standby take minutes for
+    /// a few thousand rows — every INSERT fsynced — long past the
+    /// replication timeouts, and left a half-restored database
+    /// visible to readers meanwhile.) `before_commit` runs inside
+    /// the same transaction after the last dump statement, so a
+    /// caller can publish bookkeeping (e.g. the replication
+    /// watermark) atomically with the restored data. A dump that
+    /// contains its own BEGIN/COMMIT degrades gracefully: nested
+    /// BEGIN is a warning no-op and an inner COMMIT commits early,
+    /// as before.
+    pub fn restore_logical_dump_with<F>(
+        self: &Arc<Self>,
+        dump: &str,
+        before_commit: F,
+    ) -> Result<usize>
+    where
+        F: FnOnce(&mut Session) -> Result<()>,
+    {
         let mut session = self.session();
-        let mut executed = 0;
-        for stmt in dump.split(";\n") {
-            let stmt = stmt.trim();
-            let stmt = stmt
-                .lines()
-                .filter(|l| !l.trim_start().starts_with("--"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let stmt = stmt.trim();
-            if stmt.is_empty() {
-                continue;
+        let replay = (|| -> Result<usize> {
+            session.execute("BEGIN", &[])?;
+            let mut executed = 0;
+            for stmt in dump.split(";\n") {
+                let stmt = stmt.trim();
+                let stmt = stmt
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("--"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let stmt = stmt.trim();
+                if stmt.is_empty() {
+                    continue;
+                }
+                session.execute(stmt, &[])?;
+                executed += 1;
             }
-            session.execute(stmt, &[])?;
-            executed += 1;
+            before_commit(&mut session)?;
+            session.execute("COMMIT", &[])?;
+            Ok(executed)
+        })();
+        if replay.is_err() {
+            let _ = session.execute("ROLLBACK", &[]);
         }
         session.disconnect();
-        Ok(executed)
+        replay
     }
 
     /// Migration dry-run: fork a branch, create+validate+stage the

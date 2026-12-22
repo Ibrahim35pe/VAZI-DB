@@ -233,10 +233,20 @@ impl Transport for TcpTransport {
 
     fn add_peer(&self, id: NodeId, addr: Option<&str>) {
         if let Some(addr) = addr {
-            if let Ok(parsed) = addr.parse::<SocketAddr>() {
-                self.peers.lock().unwrap().insert(id, parsed);
-            } else {
-                eprintln!("level=warn event=consensus_bad_peer_addr node={id} addr=\"{addr}\"");
+            // Hostnames are valid membership addresses: resolve
+            // (bounded) instead of silently dropping the peer.
+            // Resolution happens once here; the pooled transport
+            // re-resolves per connection and is preferred where a
+            // peer may move.
+            match resolve_peer_addr_timeout(addr, Duration::from_secs(2)) {
+                Ok(addrs) => {
+                    self.peers.lock().unwrap().insert(id, addrs[0]);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "level=warn event=consensus_bad_peer_addr node={id} addr=\"{addr}\" error=\"{e}\""
+                    );
+                }
             }
         }
     }
@@ -287,15 +297,37 @@ pub fn serve_tcp_until(
     node: Node,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) {
+    // Bound concurrent connection threads: an unauthenticated
+    // connection flood must not spawn unbounded threads. Excess
+    // connections are dropped immediately.
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for stream in listener.incoming() {
         if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
             break;
         }
         match stream {
             Ok(stream) => {
+                if active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 256 {
+                    active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    drop(stream);
+                    continue;
+                }
                 let node = node.clone();
+                let active = active.clone();
                 std::thread::spawn(move || {
+                    struct Guard(Arc<std::sync::atomic::AtomicUsize>);
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                    let _guard = Guard(active);
                     let _ = stream.set_nodelay(true);
+                    // Per-read inactivity bound so a silent or
+                    // trickling connection cannot pin the thread
+                    // forever (large frames still progress).
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                     let mut reader = BufReader::new(stream);
                     let payload = match read_frame(&mut reader) {
                         Ok(payload) => payload,
@@ -428,22 +460,46 @@ pub fn split_host_port(addr: &str) -> Result<(String, u16), String> {
 /// again after its pooled connections die.
 pub fn resolve_peer_addr(addr: &str) -> Result<Vec<SocketAddr>, String> {
     let (host, port) = split_host_port(addr)?;
-    let addrs: Vec<SocketAddr> = (host.as_str(), port)
+    let mut addrs: Vec<SocketAddr> = (host.as_str(), port)
         .to_socket_addrs()
         .map_err(|e| format!("resolve peer address {addr:?}: {e}"))?
         .collect();
     if addrs.is_empty() {
         return Err(format!("resolve peer address {addr:?}: no addresses"));
     }
+    addrs.truncate(16);
     Ok(addrs)
+}
+
+/// [`resolve_peer_addr`] with a total time bound. The std resolver
+/// has no timeout, so resolution runs on a helper thread and the
+/// caller waits at most `timeout` (the helper may linger inside a
+/// stuck resolver, but the caller's budget is honoured).
+pub fn resolve_peer_addr_timeout(addr: &str, timeout: Duration) -> Result<Vec<SocketAddr>, String> {
+    // IP literals need no resolver thread.
+    if let Ok(parsed) = addr.parse::<SocketAddr>() {
+        return Ok(vec![parsed]);
+    }
+    let owned = addr.to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(resolve_peer_addr(&owned));
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "resolve peer address {addr:?}: timed out after {timeout:?}"
+        )),
+    }
 }
 
 /// Connect to the first reachable resolved address for `addr`
 /// (DNS name or IP literal), trying each resolved address in order
 /// within the overall `timeout` budget.
 pub fn connect_peer(addr: &str, timeout: Duration) -> Result<TcpStream, String> {
-    let addrs = resolve_peer_addr(addr)?;
+    // DNS is inside the same total budget as the connect attempts.
     let deadline = Instant::now() + timeout;
+    let addrs = resolve_peer_addr_timeout(addr, timeout)?;
     let mut last_err = String::new();
     for socket_addr in &addrs {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -509,8 +565,16 @@ pub fn read_frame_limited<S: PooledStream>(
     if len > max_bytes {
         return Err(format!("frame too large: {len} bytes (limit {max_bytes})"));
     }
-    let mut payload = vec![0u8; len];
-    read_exact_deadline(stream, &mut payload, frame_deadline)?;
+    // Grow with bytes actually received under the same total
+    // deadline: the announced length is unauthenticated and must
+    // not force a full-size allocation up front.
+    let mut payload = Vec::with_capacity(len.min(64 * 1024));
+    let mut chunk = [0u8; 64 * 1024];
+    while payload.len() < len {
+        let want = (len - payload.len()).min(chunk.len());
+        read_exact_deadline(stream, &mut chunk[..want], frame_deadline)?;
+        payload.extend_from_slice(&chunk[..want]);
+    }
     Ok(payload)
 }
 
@@ -632,6 +696,9 @@ struct IdleConn<S> {
     stream: S,
     idle_since: Instant,
     fingerprint: Option<Fingerprint>,
+    /// Address this connection was opened to; reuse/checkin must
+    /// verify it still matches the peer's configured address.
+    addr: String,
 }
 
 struct PeerState<S> {
@@ -680,23 +747,47 @@ impl<S: PooledStream> ConnectionPool<S> {
     }
 
     fn peer(&self, id: NodeId) -> Arc<PeerPool<S>> {
-        let mut peers = self.peers.lock().unwrap();
-        peers
-            .entry(id)
-            .or_insert_with(|| {
-                Arc::new(PeerPool {
-                    state: Mutex::new(PeerState {
-                        addr: None,
-                        idle: Vec::new(),
-                        total: 0,
-                        consecutive_connect_failures: 0,
-                        next_connect_attempt: None,
-                        last_fingerprint: None,
-                    }),
-                    available: Condvar::new(),
-                })
+        fn fresh<S>() -> Arc<PeerPool<S>> {
+            Arc::new(PeerPool {
+                state: Mutex::new(PeerState {
+                    addr: None,
+                    idle: Vec::new(),
+                    total: 0,
+                    consecutive_connect_failures: 0,
+                    next_connect_attempt: None,
+                    last_fingerprint: None,
+                }),
+                available: Condvar::new(),
             })
-            .clone()
+        }
+        let mut peers = self.peers.lock().unwrap();
+        if let Some(peer) = peers.get(&id) {
+            return peer.clone();
+        }
+        // Bound the peer map: arbitrary ids must not grow it
+        // without limit. Evict an idle, address-less entry if one
+        // exists; otherwise hand back an unstored ephemeral pool
+        // (its checkout fails with "no address configured").
+        const MAX_POOL_PEERS: usize = 1024;
+        if peers.len() >= MAX_POOL_PEERS {
+            let evictable = peers.iter().find_map(|(pid, pool)| {
+                let state = pool.state.lock().unwrap();
+                if state.addr.is_none() && state.total == 0 && state.idle.is_empty() {
+                    Some(*pid)
+                } else {
+                    None
+                }
+            });
+            match evictable {
+                Some(pid) => {
+                    peers.remove(&pid);
+                }
+                None => return fresh(),
+            }
+        }
+        let peer = fresh();
+        peers.insert(id, peer.clone());
+        peer
     }
 
     /// Learn/update a peer address (`host:port`, hostname allowed).
@@ -778,7 +869,7 @@ impl<S: PooledStream> ConnectionPool<S> {
         &self,
         to: NodeId,
         deadline: Instant,
-    ) -> Result<(S, Option<Fingerprint>, bool), String> {
+    ) -> Result<(S, Option<Fingerprint>, bool, String), String> {
         let peer = self.peer(to);
         let mut state = peer.state.lock().unwrap();
         loop {
@@ -788,11 +879,11 @@ impl<S: PooledStream> ConnectionPool<S> {
                 .ok_or_else(|| format!("no address configured for node {to}"))?;
             // Reuse the freshest idle connection; discard stale ones.
             while let Some(conn) = state.idle.pop() {
-                if conn.idle_since.elapsed() <= self.config.idle_timeout {
+                if conn.addr == addr && conn.idle_since.elapsed() <= self.config.idle_timeout {
                     self.stats
                         .connections_reused
                         .fetch_add(1, Ordering::Relaxed);
-                    return Ok((conn.stream, conn.fingerprint, true));
+                    return Ok((conn.stream, conn.fingerprint, true, addr));
                 }
                 state.total -= 1;
                 conn.stream.shutdown();
@@ -842,7 +933,7 @@ impl<S: PooledStream> ConnectionPool<S> {
                         self.stats
                             .connections_opened
                             .fetch_add(1, Ordering::Relaxed);
-                        return Ok((stream, fingerprint, false));
+                        return Ok((stream, fingerprint, false, addr));
                     }
                     Err(e) => {
                         state.total -= 1;
@@ -872,15 +963,31 @@ impl<S: PooledStream> ConnectionPool<S> {
         }
     }
 
-    fn checkin(&self, to: NodeId, stream: S, fingerprint: Option<Fingerprint>) {
+    fn checkin(&self, to: NodeId, stream: S, fingerprint: Option<Fingerprint>, addr: String) {
         let peer = self.peer(to);
-        {
+        let discard = {
             let mut state = peer.state.lock().unwrap();
-            state.idle.push(IdleConn {
-                stream,
-                idle_since: Instant::now(),
-                fingerprint,
-            });
+            if state.addr.as_deref() == Some(addr.as_str()) {
+                state.idle.push(IdleConn {
+                    stream,
+                    idle_since: Instant::now(),
+                    fingerprint,
+                    addr,
+                });
+                None
+            } else {
+                // Address changed while the RPC was in flight:
+                // never pool a connection to the old address for
+                // reuse against the new one.
+                state.total = state.total.saturating_sub(1);
+                Some(stream)
+            }
+        };
+        if let Some(stream) = discard {
+            stream.shutdown();
+            self.stats
+                .connections_discarded
+                .fetch_add(1, Ordering::Relaxed);
         }
         peer.available.notify_one();
     }
@@ -922,7 +1029,7 @@ impl<S: PooledStream> ConnectionPool<S> {
         timeout: Duration,
     ) -> Result<Envelope, String> {
         let deadline = Instant::now() + timeout;
-        let (mut stream, fingerprint, _reused) = self.checkout(to, deadline)?;
+        let (mut stream, fingerprint, _reused, addr) = self.checkout(to, deadline)?;
         let exchange = (|| -> Result<Envelope, String> {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -950,7 +1057,7 @@ impl<S: PooledStream> ConnectionPool<S> {
         })();
         match exchange {
             Ok(response) => {
-                self.checkin(to, stream, fingerprint);
+                self.checkin(to, stream, fingerprint, addr);
                 Ok(response)
             }
             Err(e) => {
@@ -1430,5 +1537,31 @@ mod pooled_unit_tests {
             resolve_peer_addr("127.0.0.1:7400").unwrap(),
             vec!["127.0.0.1:7400".parse::<SocketAddr>().unwrap()]
         );
+    }
+}
+
+#[cfg(test)]
+mod pool_checkin_tests {
+    use super::*;
+
+    #[test]
+    fn checkin_after_address_change_discards_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let connector: Connector<TcpStream> =
+            Arc::new(|_to, addr, budget| connect_peer(addr, budget).map(|s| (s, None)));
+        let pool = ConnectionPool::new(PoolConfig::default(), connector).unwrap();
+        pool.add_peer(7, Some(&addr));
+        let (stream, fingerprint, _reused, checkout_addr) = pool
+            .checkout(7, Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(checkout_addr, addr);
+        // Address changes while the connection is checked out.
+        pool.add_peer(7, Some("127.0.0.1:9"));
+        pool.checkin(7, stream, fingerprint, checkout_addr);
+        let peer = pool.peer(7);
+        let state = peer.state.lock().unwrap();
+        assert!(state.idle.is_empty(), "old-address connection was pooled");
+        assert_eq!(state.total, 0);
     }
 }

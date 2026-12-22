@@ -606,12 +606,15 @@ fn write_pidfile(
     std::fs::write(
         path,
         format!(
-            "pid={}\nhost={}\nport={}\ndata_dir={}\ntls={}\n",
+            "pid={}\nhost={}\nport={}\ndata_dir={}\ntls={}\nstart_ticks={}\n",
             std::process::id(),
             host,
             port,
             data_dir.display(),
-            tls
+            tls,
+            proc_start_ticks(std::process::id() as i64)
+                .map(|t| t.to_string())
+                .unwrap_or_default()
         ),
     )
     .map_err(|e| e.to_string())
@@ -627,14 +630,101 @@ fn read_pidfile(path: &Path) -> Result<HashMap<String, String>, String> {
         .collect())
 }
 
-fn pid_alive(pid: &str) -> bool {
+/// Parse and sanity-check a pidfile pid. `pid <= 1` is refused
+/// outright: signalling pid 1 or -1 (every process the user owns)
+/// from a stale/crafted pidfile must never happen.
+pub(crate) fn parse_pidfile_pid(info: &HashMap<String, String>) -> Result<i64, String> {
+    let raw = info.get("pid").map(|v| v.trim()).unwrap_or("");
+    let pid: i64 = raw
+        .parse()
+        .map_err(|_| format!("pidfile has no valid pid (got {raw:?}); refusing to signal it"))?;
+    if pid <= 1 {
+        return Err(format!(
+            "pidfile pid {pid} is not a plausible server pid; refusing to signal it"
+        ));
+    }
+    Ok(pid)
+}
+
+fn pid_alive(pid: i64) -> bool {
+    if pid <= 1 {
+        return false;
+    }
     std::process::Command::new("kill")
-        .args(["-0", pid])
+        .args(["-0", &pid.to_string()])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// Process start time (clock ticks since boot) from /proc — with
+/// the pid it uniquely identifies a process instance, so a reused
+/// pid is detected instead of signalled.
+pub(crate) fn proc_start_ticks(pid: i64) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // comm (field 2) may contain spaces/parens; fields after the
+    // last ')' start at field 3, so starttime (field 22) is the
+    // 20th token after it.
+    let after = stat.rsplit(')').next()?;
+    after.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Verify the pid in a pidfile is really this server: start-ticks
+/// match when recorded (Linux), and the command line looks like
+/// `vazi ... server start ...`. A reused pid fails both.
+pub(crate) fn pid_identity_ok(info: &HashMap<String, String>, pid: i64) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    if let Some(recorded) = info
+        .get("start_ticks")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        if let Some(actual) = proc_start_ticks(pid) {
+            if actual != recorded {
+                return false;
+            }
+        }
+    }
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|bytes| {
+            bytes
+                .split(|b| *b == 0)
+                .map(|part| String::from_utf8_lossy(part).into_owned())
+                .collect::<Vec<_>>()
+        })
+        .ok()
+        .filter(|parts| !parts.is_empty() && !parts[0].is_empty())
+        .or_else(|| {
+            // Non-Linux Unix fallback.
+            let out = std::process::Command::new("ps")
+                .args(["-p", &pid.to_string(), "-o", "command="])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            Some(
+                String::from_utf8_lossy(&out.stdout)
+                    .split_whitespace()
+                    .map(|w| w.to_string())
+                    .collect(),
+            )
+        });
+    match cmdline {
+        Some(parts) => {
+            let exe = parts
+                .first()
+                .map(|p| p.to_ascii_lowercase())
+                .unwrap_or_default();
+            exe.contains("vazi")
+                && parts.iter().any(|p| p == "server")
+                && parts.iter().any(|p| p == "start" || p == "restart")
+        }
+        None => false,
+    }
 }
 
 /// Protocol probe: HELLO + PING without auth (PING is allowed pre-auth
@@ -727,8 +817,11 @@ fn server_command(args: &[String]) -> Result<(), String> {
             // detached with the same flags.
             let running = read_pidfile(&pidfile)
                 .ok()
-                .and_then(|info| info.get("pid").cloned())
-                .map(|pid| pid_alive(&pid))
+                .and_then(|info| {
+                    parse_pidfile_pid(&info)
+                        .ok()
+                        .map(|pid| pid_alive(pid) && pid_identity_ok(&info, pid))
+                })
                 .unwrap_or(false);
             if running {
                 let mut stop_args = vec!["stop".to_string()];
@@ -744,12 +837,18 @@ fn server_command(args: &[String]) -> Result<(), String> {
         "start" => {
             config.validate().map_err(|e| e.to_string())?;
             if let Ok(existing) = read_pidfile(&pidfile) {
-                if let Some(pid) = existing.get("pid") {
-                    if pid_alive(pid) {
+                if let Ok(pid) = parse_pidfile_pid(&existing) {
+                    if pid_alive(pid) && pid_identity_ok(&existing, pid) {
                         return Err(format!(
                             "server already running (pid {pid}, pidfile {})",
                             pidfile.display()
                         ));
+                    }
+                    if pid_alive(pid) {
+                        println!(
+                            "ignoring stale pidfile {} (pid {pid} is not a vazi server; pid reused?)",
+                            pidfile.display()
+                        );
                     }
                 }
             }
@@ -804,7 +903,7 @@ fn server_command(args: &[String]) -> Result<(), String> {
                         );
                         return Ok(());
                     }
-                    if !pid_alive(&child.id().to_string()) {
+                    if !pid_alive(child.id() as i64) {
                         break;
                     }
                 }
@@ -827,15 +926,21 @@ fn server_command(args: &[String]) -> Result<(), String> {
         }
         "status" => {
             let info = read_pidfile(&pidfile)?;
-            let pid = info.get("pid").cloned().unwrap_or_default();
+            let pid = parse_pidfile_pid(&info)?;
             let host = info.get("host").cloned().unwrap_or(config.host.clone());
             let port: u16 = info
                 .get("port")
                 .and_then(|p| p.parse().ok())
                 .unwrap_or(config.port);
-            if !pid_alive(&pid) {
+            if !pid_alive(pid) {
                 return Err(format!(
                     "server not running (stale pidfile {}, pid {pid})",
+                    pidfile.display()
+                ));
+            }
+            if !pid_identity_ok(&info, pid) {
+                return Err(format!(
+                    "pid {pid} is alive but is not a vazi server (stale pidfile {}, pid reused?); not reporting it as running",
                     pidfile.display()
                 ));
             }
@@ -849,22 +954,28 @@ fn server_command(args: &[String]) -> Result<(), String> {
         }
         "stop" => {
             let info = read_pidfile(&pidfile)?;
-            let pid = info.get("pid").cloned().unwrap_or_default();
-            if !pid_alive(&pid) {
+            let pid = parse_pidfile_pid(&info)?;
+            if !pid_alive(pid) {
                 let _ = std::fs::remove_file(&pidfile);
                 return Err(format!(
                     "server not running (stale pidfile removed, pid {pid})"
                 ));
             }
+            if !pid_identity_ok(&info, pid) {
+                return Err(format!(
+                    "pid {pid} is alive but is not a vazi server (stale pidfile {}, pid reused?); refusing to signal it — remove the pidfile manually if the server is gone",
+                    pidfile.display()
+                ));
+            }
             let status = std::process::Command::new("kill")
-                .args(["-TERM", &pid])
+                .args(["-TERM", &pid.to_string()])
                 .status()
                 .map_err(|e| e.to_string())?;
             if !status.success() {
                 return Err(format!("failed to signal pid {pid}"));
             }
             for _ in 0..50 {
-                if !pid_alive(&pid) {
+                if !pid_alive(pid) {
                     let _ = std::fs::remove_file(&pidfile);
                     println!("vazi server stopped pid={pid}");
                     return Ok(());
@@ -1001,6 +1112,37 @@ fn query_command(args: &[String], interactive: bool) -> Result<(), String> {
     }
 }
 
+/// Read a password from the terminal without echo (stty), when
+/// stdin is a TTY. Falls back to a plain read for piped input.
+fn read_password_no_echo(prompt: &str) -> Result<String, String> {
+    use std::io::IsTerminal as _;
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let tty = std::io::stdin().is_terminal();
+    let stty = |arg: &str| {
+        let _ = std::process::Command::new("stty")
+            .arg(arg)
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    };
+    if tty {
+        stty("-echo");
+    }
+    let mut line = String::new();
+    let result = std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| e.to_string());
+    if tty {
+        stty("echo");
+        eprintln!();
+    }
+    result?;
+    Ok(line.trim_end_matches(['\n', '\r']).to_string())
+}
+
 fn user_command(args: &[String]) -> Result<(), String> {
     let iterations: u32 = std::env::var("VAZI_PBKDF2_ITERATIONS")
         .ok()
@@ -1011,16 +1153,7 @@ fn user_command(args: &[String]) -> Result<(), String> {
             let role = vazi_protocol::Role::parse(role).map_err(|e| e.to_string())?;
             let password = match std::env::var("VAZI_USER_PASSWORD") {
                 Ok(p) if !p.is_empty() => p,
-                _ => {
-                    eprint!("password for {username}: ");
-                    let _ = std::io::stderr().flush();
-                    let mut line = String::new();
-                    std::io::stdin()
-                        .lock()
-                        .read_line(&mut line)
-                        .map_err(|e| e.to_string())?;
-                    line.trim_end_matches(['\n', '\r']).to_string()
-                }
+                _ => read_password_no_echo(&format!("password for {username}: "))?,
             };
             let store = vazi_server::auth::AuthStore::open(Path::new(dir), iterations)
                 .map_err(|e| e.to_string())?;

@@ -10,7 +10,7 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use vazi_core::{ErrorCode, Result, VaziError};
 
 /// Minimal JSON value (numbers keep raw text for exact 64-bit ints).
@@ -330,6 +330,11 @@ pub struct RestClient {
     pub tls_ca_path: Option<std::path::PathBuf>,
     pub tls_server_name: Option<String>,
     authorization: Option<String>,
+    /// Total per-request deadline (DNS + connect + TLS + write +
+    /// read). Default 30s; `Duration::ZERO` disables it.
+    pub timeout: Duration,
+    /// Largest response body accepted. Default 512 MiB.
+    pub max_response_bytes: usize,
 }
 
 impl RestClient {
@@ -340,6 +345,8 @@ impl RestClient {
             tls_ca_path: None,
             tls_server_name: None,
             authorization: None,
+            timeout: Duration::from_secs(30),
+            max_response_bytes: 512 * 1024 * 1024,
         }
     }
     /// Enable HTTPS, verifying against this CA bundle PEM.
@@ -349,6 +356,16 @@ impl RestClient {
     }
     pub fn tls_server_name(mut self, name: &str) -> Self {
         self.tls_server_name = Some(name.to_string());
+        self
+    }
+    /// Total per-request deadline (zero disables).
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+    /// Largest response body accepted, in bytes.
+    pub fn max_response_bytes(mut self, max: usize) -> Self {
+        self.max_response_bytes = max;
         self
     }
     pub fn bearer(mut self, token: &str) -> Self {
@@ -407,17 +424,92 @@ impl RestClient {
         content_type: &str,
         extra_headers: &[(String, String)],
     ) -> Result<RawResponse> {
-        use std::io::BufRead;
-        let tcp = TcpStream::connect((self.host.as_str(), self.port))?;
+        // One total deadline for DNS + connect + TLS + write +
+        // read: per-read inactivity timeouts alone let a trickling
+        // peer extend a request indefinitely.
+        let deadline = if self.timeout.is_zero() {
+            None
+        } else {
+            Some(Instant::now() + self.timeout)
+        };
+        let remaining = |deadline: Option<Instant>| -> Result<Option<Duration>> {
+            match deadline {
+                None => Ok(None),
+                Some(d) => {
+                    let left = d.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        Err(VaziError::new(
+                            ErrorCode::Io,
+                            "REST request timed out (total deadline exceeded)",
+                        ))
+                    } else {
+                        Ok(Some(left))
+                    }
+                }
+            }
+        };
+        // Bounded DNS (std resolver has no timeout: helper thread
+        // + recv_timeout; the helper may linger, caller is bounded).
+        let addrs: Vec<std::net::SocketAddr> = {
+            let host = self.host.clone();
+            let port = self.port;
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                use std::net::ToSocketAddrs;
+                let result = (host.as_str(), port)
+                    .to_socket_addrs()
+                    .map(|iter| iter.take(16).collect::<Vec<_>>());
+                let _ = tx.send(result);
+            });
+            match remaining(deadline)? {
+                Some(left) => rx
+                    .recv_timeout(left)
+                    .map_err(|_| VaziError::new(ErrorCode::Io, "REST DNS resolution timed out"))?
+                    .map_err(VaziError::from)?,
+                None => rx
+                    .recv()
+                    .map_err(|_| VaziError::new(ErrorCode::Io, "REST DNS resolver failed"))?
+                    .map_err(VaziError::from)?,
+            }
+        };
+        if addrs.is_empty() {
+            return Err(VaziError::new(
+                ErrorCode::Io,
+                format!("resolve {}: no addresses", self.host),
+            ));
+        }
+        let mut tcp = None;
+        let mut last_err: Option<std::io::Error> = None;
+        for addr in &addrs {
+            let result = match remaining(deadline)? {
+                Some(left) => TcpStream::connect_timeout(addr, left),
+                None => TcpStream::connect(addr),
+            };
+            match result {
+                Ok(stream) => {
+                    tcp = Some(stream);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let tcp = match tcp {
+            Some(stream) => stream,
+            None => return Err(VaziError::from(last_err.unwrap())),
+        };
+        if let Some(left) = remaining(deadline)? {
+            tcp.set_read_timeout(Some(left))?;
+            tcp.set_write_timeout(Some(left))?;
+        }
         let mut stream = match &self.tls_ca_path {
-            Some(ca_path) => crate::tls::connect_tls(
+            Some(ca_path) => crate::tls::connect_tls_timeout(
                 tcp,
                 ca_path,
                 self.tls_server_name.as_deref().unwrap_or(&self.host),
+                remaining(deadline)?.unwrap_or(Duration::from_secs(30)),
             )?,
             None => crate::tls::ClientStream::Plain(tcp),
         };
-        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
         let body = body.unwrap_or(&[]);
         let mut head = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n",
@@ -431,12 +523,94 @@ impl RestClient {
             head.push_str(&format!("{name}: {value}\r\n"));
         }
         head.push_str("\r\n");
+        if let Some(left) = remaining(deadline)? {
+            stream.set_write_timeout(Some(left))?;
+        }
         stream.write_all(head.as_bytes())?;
+        if let Some(left) = remaining(deadline)? {
+            stream.set_write_timeout(Some(left))?;
+        }
         stream.write_all(body)?;
         stream.flush()?;
-        let mut reader = std::io::BufReader::new(stream);
-        let mut status_line = String::new();
-        reader.read_line(&mut status_line)?;
+
+        // Bounded header reader: line/count caps, deadline checked
+        // before every fill, socket timeout tightened to remaining.
+        struct BoundedReader<'a> {
+            stream: &'a mut crate::tls::ClientStream,
+            buf: Vec<u8>,
+            pos: usize,
+            deadline: Option<Instant>,
+        }
+        impl BoundedReader<'_> {
+            fn fill(&mut self) -> Result<bool> {
+                if self.pos < self.buf.len() {
+                    return Ok(true);
+                }
+                if let Some(d) = self.deadline {
+                    let left = d.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(VaziError::new(
+                            ErrorCode::Io,
+                            "REST request timed out (total deadline exceeded)",
+                        ));
+                    }
+                    self.stream.set_read_timeout(Some(left))?;
+                }
+                let mut chunk = [0u8; 8192];
+                let n = self.stream.read(&mut chunk)?;
+                if n == 0 {
+                    return Ok(false);
+                }
+                self.buf = chunk[..n].to_vec();
+                self.pos = 0;
+                Ok(true)
+            }
+            fn read_line(&mut self, max: usize) -> Result<String> {
+                let mut line = Vec::new();
+                loop {
+                    if !self.fill()? {
+                        break;
+                    }
+                    while self.pos < self.buf.len() {
+                        let b = self.buf[self.pos];
+                        self.pos += 1;
+                        line.push(b);
+                        if line.len() > max {
+                            return Err(VaziError::new(
+                                ErrorCode::ProtocolError,
+                                "HTTP response header line too long",
+                            ));
+                        }
+                        if b == b'\n' {
+                            return Ok(String::from_utf8_lossy(&line).into_owned());
+                        }
+                    }
+                }
+                Ok(String::from_utf8_lossy(&line).into_owned())
+            }
+            fn read_exact_into(&mut self, out: &mut Vec<u8>, mut want: usize) -> Result<()> {
+                while want > 0 {
+                    if !self.fill()? {
+                        return Err(VaziError::new(
+                            ErrorCode::Io,
+                            "HTTP response body truncated",
+                        ));
+                    }
+                    let take = want.min(self.buf.len() - self.pos);
+                    out.extend_from_slice(&self.buf[self.pos..self.pos + take]);
+                    self.pos += take;
+                    want -= take;
+                }
+                Ok(())
+            }
+        }
+        let mut reader = BoundedReader {
+            stream: &mut stream,
+            buf: Vec::new(),
+            pos: 0,
+            deadline,
+        };
+        let status_line = reader.read_line(64 * 1024)?;
         let status: u16 = status_line
             .split_whitespace()
             .nth(1)
@@ -445,10 +619,15 @@ impl RestClient {
         let mut headers = Vec::new();
         let mut content_length = 0usize;
         loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line)?;
-            if n == 0 || line.trim().is_empty() {
+            let line = reader.read_line(64 * 1024)?;
+            if line.trim().is_empty() {
                 break;
+            }
+            if headers.len() >= 256 {
+                return Err(VaziError::new(
+                    ErrorCode::ProtocolError,
+                    "too many HTTP response headers",
+                ));
             }
             if let Some((name, value)) = line.split_once(':') {
                 let name = name.trim().to_ascii_lowercase();
@@ -459,17 +638,19 @@ impl RestClient {
                 headers.push((name, value));
             }
         }
-        // Sanity bound against a hostile/broken peer asking us to
-        // allocate unbounded memory; blob chunks are <= 8 MiB and
-        // JSON media responses are bounded by the server caps.
-        if content_length > 2 * 1024 * 1024 * 1024 {
+        if content_length > self.max_response_bytes {
             return Err(VaziError::new(
                 ErrorCode::PayloadTooLarge,
-                format!("HTTP response body of {content_length} bytes exceeds client bound"),
+                format!(
+                    "HTTP response body of {content_length} bytes exceeds client bound {}",
+                    self.max_response_bytes
+                ),
             ));
         }
-        let mut response_body = vec![0u8; content_length];
-        reader.read_exact(&mut response_body)?;
+        // Grow with bytes actually received; the announced length
+        // must not force a full-size allocation up front.
+        let mut response_body = Vec::with_capacity(content_length.min(64 * 1024));
+        reader.read_exact_into(&mut response_body, content_length)?;
         Ok((status, headers, response_body))
     }
 
@@ -661,5 +842,55 @@ mod next_revision_tests {
         assert_eq!(next_revision_from_schemas(&schemas), 6);
         let empty = parse_json(r#"{"active_revision":null,"revisions":[]}"#).unwrap();
         assert_eq!(next_revision_from_schemas(&empty), 1);
+    }
+}
+
+#[cfg(test)]
+mod rest_limit_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn serve_once(response: Vec<u8>, trickle: bool) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                if trickle {
+                    for byte in response.chunks(1) {
+                        if stream.write_all(byte).is_err() {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                } else {
+                    let _ = stream.write_all(&response);
+                }
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn oversize_body_rejected_at_cap() {
+        let body = vec![b'a'; 100_000];
+        let mut response =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        response.extend_from_slice(&body);
+        let port = serve_once(response, false);
+        let client = RestClient::new("127.0.0.1", port).max_response_bytes(1024);
+        let err = client.health().unwrap_err();
+        assert!(err.message.contains("exceeds client bound"), "{err}");
+    }
+
+    #[test]
+    fn trickling_response_hits_total_deadline() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n".to_vec();
+        let port = serve_once(response, true);
+        let client = RestClient::new("127.0.0.1", port).timeout(Duration::from_millis(300));
+        let started = Instant::now();
+        assert!(client.health().is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

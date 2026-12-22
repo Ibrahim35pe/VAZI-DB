@@ -121,9 +121,12 @@ impl ShardNode for Node {
     }
 
     fn fence(&self, epoch: u64) -> Result<u64> {
-        Node::fence(self, epoch);
-        persist_node_fence(&self.dir, Node::fenced_epoch(self))?;
-        Ok(Node::fenced_epoch(self))
+        // Bounded fence: absurd jumps from a secret holder are
+        // refused instead of bricking the node (see
+        // `Node::try_fence`).
+        let fenced = Node::try_fence(self, epoch)?;
+        persist_node_fence(&self.dir, fenced)?;
+        Ok(fenced)
     }
 
     fn fenced_epoch(&self) -> Result<u64> {
@@ -334,8 +337,25 @@ fn read_frame(stream: &mut TcpStream) -> Result<Vec<u8>> {
     if len > MAX_FRAME_BYTES {
         return Err(protocol("frame exceeds cap"));
     }
-    let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload)?;
+    // Grow with bytes actually received: the announced length is
+    // unauthenticated and must not force a full-size (64 MiB)
+    // allocation up front.
+    let mut payload = Vec::with_capacity(len.min(64 * 1024));
+    let mut chunk = [0u8; 64 * 1024];
+    while payload.len() < len {
+        let want = (len - payload.len()).min(chunk.len());
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) => {
+                return Err(VaziError::new(
+                    ErrorCode::Io,
+                    "shard RPC frame truncated: connection closed",
+                ))
+            }
+            Ok(n) => payload.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
     Ok(payload)
 }
 

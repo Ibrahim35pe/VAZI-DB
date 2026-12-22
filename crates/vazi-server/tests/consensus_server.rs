@@ -995,7 +995,14 @@ fn multi_process_server_leader_kill_and_restart() {
     let role_of = |id: usize| -> Option<String> {
         // Process may not be listening yet.
         TcpStream::connect(http_addr(id)).ok()?;
-        let (status, json) = http(http_addr(id), "GET", "/v1/health", "", None);
+        // Detailed health (consensus role) is admin-only.
+        let (status, json) = http(
+            http_addr(id),
+            "GET",
+            "/v1/health",
+            &basic("admin", ADMIN_PW),
+            None,
+        );
         if status != 200 {
             return None;
         }

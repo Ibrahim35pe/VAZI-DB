@@ -252,17 +252,63 @@ pub fn values_equal(a: &Value, b: &Value) -> bool {
     if a == b {
         return true;
     }
-    // Floats compare numerically against ints/decimals.
-    let fa = as_f64(a);
-    let fb = as_f64(b);
-    if let (Some(x), Some(y)) = (fa, fb) {
-        if matches!(a, Value::Float64(_) | Value::Float32(_))
-            || matches!(b, Value::Float64(_) | Value::Float32(_))
-        {
-            return x == y;
-        }
+    let a_float = matches!(a, Value::Float64(_) | Value::Float32(_));
+    let b_float = matches!(b, Value::Float64(_) | Value::Float32(_));
+    if a_float && b_float {
+        return as_f64(a) == as_f64(b);
+    }
+    if a_float || b_float {
+        // Float vs exact numeric: compare exactly, never through
+        // f64 — Int64(9007199254740993) used to equal
+        // Float64(9007199254740992.0) because both round to the
+        // same f64, producing false duplicates / false PK matches.
+        // The float side converts via its shortest round-trip
+        // decimal (0.1f64 == Decimal 0.1, as before); the other
+        // side is exact. A float too large/small for Decimal
+        // cannot equal any i128-backed numeric.
+        return match (exact_decimal(a), exact_decimal(b)) {
+            (Some(x), Some(y)) => canonical_decimal(x) == canonical_decimal(y),
+            _ => false,
+        };
     }
     canonical_key(a) == canonical_key(b)
+}
+
+/// Exact decimal form of a numeric value, for float comparisons.
+fn exact_decimal(v: &Value) -> Option<Decimal> {
+    Some(match v {
+        Value::Int16(x) => Decimal {
+            scaled: *x as i128,
+            scale: 0,
+        },
+        Value::Int32(x) => Decimal {
+            scaled: *x as i128,
+            scale: 0,
+        },
+        Value::Int64(x) => Decimal {
+            scaled: *x as i128,
+            scale: 0,
+        },
+        Value::UInt64(x) => Decimal {
+            scaled: *x as i128,
+            scale: 0,
+        },
+        Value::Decimal(d) => *d,
+        Value::Money(m) => Decimal {
+            scaled: m.minor,
+            scale: 2,
+        },
+        Value::Percentage(p) => Decimal {
+            scaled: p.0 as i128,
+            scale: 2,
+        },
+        Value::Length(q) | Value::Weight(q) | Value::Temperature(q) | Value::Duration(q) => {
+            q.base_amount()
+        }
+        Value::Float32(x) if x.is_finite() => Decimal::parse(&format!("{x}")).ok()?,
+        Value::Float64(x) if x.is_finite() => Decimal::parse(&format!("{x}")).ok()?,
+        _ => return None,
+    })
 }
 
 pub fn as_f64(v: &Value) -> Option<f64> {
@@ -389,9 +435,15 @@ impl Chain {
 /// capacity 0 disables caching. This is a leaf lock: never held
 /// while acquiring write_gate/inner/db.
 struct VersionCache {
-    map: HashMap<RecordId, Arc<Record>>,
+    map: HashMap<RecordId, (Arc<Record>, usize)>,
     order: VecDeque<RecordId>,
+    /// Record-count capacity (env VAZI_VERSION_CACHE_RECORDS).
     capacity: usize,
+    /// Byte capacity (env VAZI_VERSION_CACHE_BYTES, default
+    /// 64 MiB): a count bound alone lets 16384 cached 256 MiB
+    /// media records claim unbounded RAM.
+    capacity_bytes: usize,
+    total_bytes: usize,
 }
 
 impl VersionCache {
@@ -401,34 +453,58 @@ impl VersionCache {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|n| *n <= 1_000_000)
             .unwrap_or(16384);
+        let capacity_bytes = std::env::var("VAZI_VERSION_CACHE_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| *n <= 4 * 1024 * 1024 * 1024)
+            .unwrap_or(64 * 1024 * 1024);
         Self {
             map: HashMap::new(),
             order: VecDeque::new(),
             capacity,
+            capacity_bytes,
+            total_bytes: 0,
         }
     }
     fn get(&self, id: RecordId) -> Option<Arc<Record>> {
-        self.map.get(&id).cloned()
+        self.map.get(&id).map(|(rec, _)| Arc::clone(rec))
     }
     fn insert(&mut self, id: RecordId, record: Arc<Record>) {
-        if self.capacity == 0 || self.map.contains_key(&id) {
+        if self.capacity == 0 || self.capacity_bytes == 0 || self.map.contains_key(&id) {
             return;
         }
-        while self.map.len() >= self.capacity {
+        let bytes = vazi_types::encoded_record_len(&record);
+        if bytes > self.capacity_bytes {
+            return; // a single record bigger than the budget is never cached
+        }
+        while self.map.len() >= self.capacity || self.total_bytes + bytes > self.capacity_bytes {
             match self.order.pop_front() {
                 Some(old) => {
-                    self.map.remove(&old);
+                    if let Some((_, old_bytes)) = self.map.remove(&old) {
+                        self.total_bytes -= old_bytes;
+                    }
+                    // Stale order entries (purged ids) are skipped.
                 }
                 None => break,
             }
         }
-        self.map.insert(id, record);
+        self.total_bytes += bytes;
+        self.map.insert(id, (record, bytes));
         self.order.push_back(id);
     }
     fn purge(&mut self, ids: &[RecordId]) {
-        for id in ids {
-            self.map.remove(id);
+        if ids.is_empty() {
+            return;
         }
+        let dead: HashSet<RecordId> = ids.iter().copied().collect();
+        for id in ids {
+            if let Some((_, bytes)) = self.map.remove(id) {
+                self.total_bytes -= bytes;
+            }
+        }
+        // The order queue must not leak purged ids: it used to grow
+        // without bound across vacuum cycles.
+        self.order.retain(|id| !dead.contains(id));
     }
     #[cfg(test)]
     fn len(&self) -> usize {
@@ -448,6 +524,9 @@ enum WriteOp {
 /// ROLLBACK TO SAVEPOINT for data statements.
 #[derive(Debug, Clone)]
 pub struct TxnSavepoint {
+    /// Owning transaction: a savepoint may only be rolled back
+    /// within the transaction that created it.
+    txn: TxnId,
     snapshot_seq: u64,
     writes: BTreeMap<(u64, u64), WriteOp>,
     read_rows: HashSet<(u64, u64)>,
@@ -1188,14 +1267,19 @@ impl MvccEngine {
     }
 
     /// Hot backup snapshot (Phase B): checkpoint, then copy
-    /// `data.vazi` + `wal.log` into `dest_dir`. The write gate blocks
-    /// commits and every other durable-state mutation for the whole
-    /// copy, and the `db` lock is held while copying, so no
-    /// buffer-pool writeback (all storage access goes through that
-    /// mutex) can tear the copy. `inner` is released before the
-    /// copy, so readers and write-buffering proceed throughout.
-    /// Returns the base LSN captured in the snapshot. The caller adds
-    /// manifest/checksums/auth files around it.
+    /// `data.vazi` + `wal.log` + the cold tier (`cold/` manifest
+    /// and segments) into `dest_dir`, fsyncing every copied file
+    /// and directory. The write gate blocks commits and every
+    /// other durable-state mutation for the whole copy, and the
+    /// `db` lock is held while copying, so no buffer-pool
+    /// writeback (all storage access goes through that mutex) can
+    /// tear the copy. `inner` is released before the copy, so
+    /// readers and write-buffering proceed throughout. Returns
+    /// the base LSN captured in the snapshot. The caller adds
+    /// manifest/checksums/auth files around it — note callers
+    /// that enumerate snapshot files (backup manifest `files=`,
+    /// checksums, encryption) must include `cold/*` too, or a
+    /// restore-by-list will drop the cold tier again.
     pub fn hot_snapshot(&self, dest_dir: &std::path::Path) -> Result<u64> {
         let _gate = self.write_gate.lock().unwrap();
         self.persist_indexes_releasing_inner();
@@ -1204,12 +1288,42 @@ impl MvccEngine {
         let base_lsn = db.current_lsn();
         let src_dir = db.dir().to_path_buf();
         std::fs::create_dir_all(dest_dir)?;
+        // Copy + fsync one file: a snapshot that only exists in
+        // the page cache is not a backup.
+        fn copy_synced(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
+            std::fs::copy(src, dst)?;
+            std::fs::File::open(dst)?.sync_all()?;
+            Ok(())
+        }
         for name in ["data.vazi", "wal.log"] {
             let src = src_dir.join(name);
             if src.exists() {
-                std::fs::copy(&src, dest_dir.join(name))?;
+                copy_synced(&src, &dest_dir.join(name))?;
             }
         }
+        // Cold tier: records demoted out of the heap exist ONLY in
+        // cold/ segments + manifest; omitting them (the old
+        // behaviour) made every hot backup of a tiered database
+        // silently lose those records on restore.
+        let cold_src = src_dir.join("cold");
+        // The destination cold tier must match the source exactly:
+        // stale segments from an earlier snapshot into the same
+        // dest would otherwise resurrect demoted-away records.
+        let cold_dst = dest_dir.join("cold");
+        if cold_dst.is_dir() {
+            std::fs::remove_dir_all(&cold_dst)?;
+        }
+        if cold_src.is_dir() {
+            std::fs::create_dir_all(&cold_dst)?;
+            for entry in std::fs::read_dir(&cold_src)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    copy_synced(&entry.path(), &cold_dst.join(entry.file_name()))?;
+                }
+            }
+            vazi_storage::sync_dir(&cold_dst)?;
+        }
+        vazi_storage::sync_dir(dest_dir)?;
         // Keep the db lock (and with it, exclusion of writeback)
         // until the copy is complete.
         drop(db);
@@ -1268,42 +1382,47 @@ impl MvccEngine {
     /// (file shrinks, free pages reused) and re-persist indexes.
     pub fn vacuum(&self, keep_tables: Option<&HashSet<u64>>) -> Result<VacuumReport> {
         let _gate = self.write_gate.lock().unwrap();
-        let (heap_ids, rows_removed) = {
-            let mut inner = self.inner.write().unwrap();
+        // Collect dead versions WITHOUT pruning: if the storage
+        // delete fails, in-memory chains must stay untouched so
+        // the vacuum can be retried (the old order pruned chains
+        // first; a failed delete left heap records whose versions
+        // memory had forgotten, resurrecting them on reopen).
+        // Same order vacuum_step already used.
+        let (dead, rows_removed) = {
+            let inner = self.inner.read().unwrap();
             let horizon = inner
                 .txns
                 .values()
                 .map(|t| t.snapshot_seq)
                 .min()
                 .unwrap_or(inner.commit_seq);
-            let mut heap_ids: Vec<RecordId> = Vec::new();
+            let mut dead: Vec<((u64, u64), RecordId)> = Vec::new();
             let mut rows_removed = 0usize;
-            let keys: Vec<(u64, u64)> = inner.chains.keys().copied().collect();
-            for key in keys {
+            for (key, chain) in &inner.chains {
                 let drop_table = keep_tables
                     .map(|keep| !keep.contains(&key.0))
                     .unwrap_or(false);
-                let chain = inner.chains.get_mut(&key).unwrap();
-                let before = chain.len();
-                chain.retain(|v| {
-                    let dead = drop_table || v.xmax_seq.map(|s| s <= horizon).unwrap_or(false);
-                    if dead {
-                        heap_ids.push(v.heap_id);
+                let mut survivors = 0usize;
+                for v in chain.iter() {
+                    let is_dead = drop_table || v.xmax_seq.map(|s| s <= horizon).unwrap_or(false);
+                    if is_dead {
+                        dead.push((*key, v.heap_id));
+                    } else {
+                        survivors += 1;
                     }
-                    !dead
-                });
-                if chain.is_empty() && before > 0 {
+                }
+                if survivors == 0 && !chain.is_empty() {
                     rows_removed += 1;
                 }
             }
-            inner.chains.retain(|_, chain| !chain.is_empty());
-            (heap_ids, rows_removed)
+            (dead, rows_removed)
         };
-        self.cache.lock().unwrap().purge(&heap_ids);
-        // inner released; readers proceed during storage compaction.
-        // The gate still excludes commits, so the pruned versions
-        // (invisible at every active snapshot) cannot reappear.
+        let heap_ids: Vec<RecordId> = dead.iter().map(|(_, id)| *id).collect();
         let versions_removed = heap_ids.len();
+        // Delete heap records durably first. The gate excludes
+        // commits throughout, so the collected set cannot change
+        // under us; readers keep seeing the (invisible-at-their-
+        // snapshot) versions until the prune below.
         let stats = {
             let mut db = self.db.lock().unwrap();
             if !heap_ids.is_empty() {
@@ -1329,6 +1448,21 @@ impl MvccEngine {
             }
             db.vacuum()?
         };
+        // Storage delete + compaction succeeded: now prune memory.
+        {
+            let mut inner = self.inner.write().unwrap();
+            let dead_ids: HashSet<RecordId> = heap_ids.iter().copied().collect();
+            let mut touched: Vec<(u64, u64)> = dead.iter().map(|(key, _)| *key).collect();
+            touched.sort_unstable();
+            touched.dedup();
+            for key in touched {
+                if let Some(chain) = inner.chains.get_mut(&key) {
+                    chain.retain(|v| !dead_ids.contains(&v.heap_id));
+                }
+            }
+            inner.chains.retain(|_, chain| !chain.is_empty());
+        }
+        self.cache.lock().unwrap().purge(&heap_ids);
         self.persist_indexes_releasing_inner();
         self.db.lock().unwrap().checkpoint()?;
         Ok(VacuumReport {
@@ -1452,7 +1586,19 @@ impl MvccEngine {
     /// otherwise build from version chains and persist the pages so the
     /// next open loads from disk. Re-registering an identical index is
     /// a no-op (catalog sync calls this for every index on each DDL).
+    /// Infallible wrapper for catalog-sync callers: a corrupt
+    /// version payload is logged loudly and the index is left
+    /// unregistered (previous state untouched) instead of
+    /// panicking while holding the engine locks — a panic there
+    /// poisoned every mutex and wedged the process. Callers that
+    /// can propagate should use [`Self::try_register_index`].
     pub fn register_index(&self, def: IndexDef) {
+        if let Err(e) = self.try_register_index(def) {
+            eprintln!("vazi: WARNING: index registration failed: {}", e.message);
+        }
+    }
+
+    pub fn try_register_index(&self, def: IndexDef) -> Result<()> {
         let _gate = self.write_gate.lock().unwrap();
         {
             // Catalog sync re-registers every index on each DDL;
@@ -1460,7 +1606,7 @@ impl MvccEngine {
             let inner = self.inner.read().unwrap();
             if let Some(existing) = inner.indexes.get(&def.id) {
                 if existing.def == def {
-                    return;
+                    return Ok(());
                 }
             }
         }
@@ -1468,7 +1614,7 @@ impl MvccEngine {
         let mut db = self.db.lock().unwrap();
         if let Some(existing) = inner.indexes.get(&def.id) {
             if existing.def == def {
-                return;
+                return Ok(());
             }
         }
         let commit_seq = inner.commit_seq;
@@ -1499,7 +1645,7 @@ impl MvccEngine {
                         if let Some(chain) = inner.chains.get(&(def.table_id, *row_id)) {
                             let mut old_keys: Vec<Vec<u8>> = Vec::new();
                             for v in chain.iter() {
-                                let data = fetch_for_index(&mut db, v.heap_id);
+                                let data = fetch_for_index(&mut db, v.heap_id)?;
                                 if let Some(k) = index_key(&data, &def.fields) {
                                     if !old_keys.contains(&k) {
                                         old_keys.push(k);
@@ -1512,7 +1658,7 @@ impl MvccEngine {
                         }
                         if let Some(chain) = inner.chains.get(&(def.table_id, *row_id)) {
                             if let Some(v) = latest_committed(chain) {
-                                let data = fetch_for_index(&mut db, v.heap_id);
+                                let data = fetch_for_index(&mut db, v.heap_id)?;
                                 if let Some(key) = index_key(&data, &def.fields) {
                                     let mut rows = tree.search(&key).cloned().unwrap_or_default();
                                     if !rows.contains(row_id) {
@@ -1527,11 +1673,11 @@ impl MvccEngine {
                 }
             }
             Ok(_) => {
-                build_tree_from_chains(&inner, &def, &mut tree, &mut db);
+                build_tree_from_chains(&inner, &def, &mut tree, &mut db)?;
                 (IndexSource::Rebuilt, commit_seq)
             }
             Err(_) => {
-                build_tree_from_chains(&inner, &def, &mut tree, &mut db);
+                build_tree_from_chains(&inner, &def, &mut tree, &mut db)?;
                 (IndexSource::RebuiltCorrupt, commit_seq)
             }
         };
@@ -1551,6 +1697,7 @@ impl MvccEngine {
             persist_one_index(&mut inner, &mut db, def_id);
             let _ = db.flush();
         }
+        Ok(())
     }
 
     pub fn unregister_index(&self, id: u64) {
@@ -1634,6 +1781,7 @@ impl MvccEngine {
         let read_rows = state.read_rows.lock().unwrap().clone();
         let read_tables = state.read_tables.lock().unwrap().clone();
         Ok(TxnSavepoint {
+            txn,
             snapshot_seq: state.snapshot_seq,
             writes: state.writes.clone(),
             read_rows,
@@ -1654,9 +1802,45 @@ impl MvccEngine {
     }
 
     pub fn rollback_to_savepoint(&self, txn: TxnId, savepoint: &TxnSavepoint) -> Result<()> {
+        // A savepoint belongs to its creating transaction: rolling
+        // another transaction back to it used to transplant its
+        // writes and STEAL its row/key locks (HashMap overwrite).
+        if savepoint.txn != txn {
+            return Err(VaziError::invalid(format!(
+                "savepoint belongs to transaction {}, not {}",
+                savepoint.txn.0, txn.0
+            )));
+        }
         let mut inner = self.inner.write().unwrap();
         if !inner.txns.contains_key(&txn) {
             return Err(txn_not_found(txn));
+        }
+        // Even within the owning transaction, a lock the savepoint
+        // held may have been released by an earlier rollback and
+        // re-acquired by someone else; re-rolling-back must not
+        // steal it. Check before mutating anything.
+        for key in &savepoint.row_locks {
+            if let Some(owner) = inner.row_locks.get(key) {
+                if *owner != txn {
+                    return Err(VaziError::new(
+                        ErrorCode::LockConflict,
+                        format!(
+                            "savepoint row lock {key:?} is now held by transaction {}",
+                            owner.0
+                        ),
+                    ));
+                }
+            }
+        }
+        for key in &savepoint.key_locks {
+            if let Some(owner) = inner.key_locks.get(key) {
+                if *owner != txn {
+                    return Err(VaziError::new(
+                        ErrorCode::LockConflict,
+                        format!("savepoint key lock is now held by transaction {}", owner.0),
+                    ));
+                }
+            }
         }
         release_locks(&mut inner, txn);
         for key in &savepoint.row_locks {
@@ -2511,25 +2695,28 @@ fn check_unique_and_lock(
     lock_unique_keys(inner, txn, table_id, data)
 }
 
-/// Fetch a payload during index registration, where the caller
-/// already holds the db lock and the API is infallible: an
-/// unreadable live version is storage corruption, reported loudly
-/// rather than building a silently incomplete index (which would
-/// break unique enforcement).
-fn fetch_for_index(db: &mut Database, heap_id: RecordId) -> Record {
+/// Fetch a payload during index registration. An unreadable live
+/// version is storage corruption and returns a corrupt error —
+/// never a panic (the caller holds the engine locks; panicking
+/// poisoned them) and never a silently incomplete index (which
+/// would break unique enforcement).
+fn fetch_for_index(db: &mut Database, heap_id: RecordId) -> Result<Record> {
     match db.fetch_record(heap_id) {
         Ok(Some(mut rec)) => {
             strip_system_fields(&mut rec);
-            rec
+            Ok(rec)
         }
-        Ok(None) => panic!(
+        Ok(None) => Err(VaziError::corrupt(format!(
             "index build: version heap record {} missing from storage (corrupt database)",
             heap_id.0
-        ),
-        Err(e) => panic!(
-            "index build: cannot fetch version heap record {}: {}",
-            heap_id.0, e.message
-        ),
+        ))),
+        Err(e) => Err(VaziError::new(
+            e.code,
+            format!(
+                "index build: cannot fetch version heap record {}: {}",
+                heap_id.0, e.message
+            ),
+        )),
     }
 }
 
@@ -2538,10 +2725,10 @@ fn build_tree_from_chains(
     def: &IndexDef,
     tree: &mut BPlusTree<Vec<u8>, Vec<u64>>,
     db: &mut Database,
-) {
+) -> Result<()> {
     for ((_, row_id), chain) in inner.chains.range(table_range(def.table_id)) {
         if let Some(v) = latest_committed(chain) {
-            let data = fetch_for_index(db, v.heap_id);
+            let data = fetch_for_index(db, v.heap_id)?;
             if let Some(key) = index_key(&data, &def.fields) {
                 let mut rows = tree.search(&key).cloned().unwrap_or_default();
                 if !rows.contains(row_id) {
@@ -2551,6 +2738,7 @@ fn build_tree_from_chains(
             }
         }
     }
+    Ok(())
 }
 
 fn remove_row_from_key(tree: &mut BPlusTree<Vec<u8>, Vec<u64>>, key: &[u8], row_id: u64) {
@@ -3651,5 +3839,160 @@ mod tests {
         assert!(engine.try_load_blobs_with_prefix("b").is_err());
         assert!(engine.load_blobs_with_prefix("b").is_empty());
         assert_eq!(engine.load_blobs_with_prefix("g").len(), 1);
+    }
+    #[test]
+    fn values_equal_float_precision_no_false_duplicate() {
+        // 2^53+1 is not representable in f64; it must not equal 2^53.
+        assert!(!values_equal(
+            &Value::Int64(9_007_199_254_740_993),
+            &Value::Float64(9_007_199_254_740_992.0)
+        ));
+        assert!(values_equal(
+            &Value::Int64(9_007_199_254_740_992),
+            &Value::Float64(9_007_199_254_740_992.0)
+        ));
+        assert!(!values_equal(
+            &Value::Decimal(Decimal::parse("9007199254740993").unwrap()),
+            &Value::Float64(9_007_199_254_740_992.0)
+        ));
+        // Ordinary float/decimal equality is preserved.
+        assert!(values_equal(
+            &Value::Float64(0.1),
+            &Value::Decimal(Decimal::parse("0.1").unwrap())
+        ));
+        assert!(values_equal(&Value::Float64(1.5), &Value::Float32(1.5)));
+        assert!(!values_equal(
+            &Value::Float64(f64::NAN),
+            &Value::Float64(f64::NAN)
+        ));
+        assert!(!values_equal(&Value::Float64(1e40), &Value::Int64(1)));
+    }
+
+    #[test]
+    fn version_cache_byte_bound_and_purge_order() {
+        let mut cache = VersionCache {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            capacity: 1000,
+            capacity_bytes: 4096,
+            total_bytes: 0,
+        };
+        let big = || Arc::new(Record::new().set(FieldId(1000), Value::Text("x".repeat(1000))));
+        for i in 1..=20u64 {
+            cache.insert(RecordId(i), big());
+        }
+        assert!(cache.total_bytes <= 4096, "bytes {}", cache.total_bytes);
+        assert!(cache.len() < 20);
+        assert_eq!(cache.order.len(), cache.len());
+        // Purge removes order entries too (no unbounded leak).
+        let ids: Vec<RecordId> = cache.map.keys().copied().collect();
+        cache.purge(&ids);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.order.len(), 0);
+        assert_eq!(cache.total_bytes, 0);
+        // A record larger than the whole budget is never cached.
+        cache.insert(
+            RecordId(99),
+            Arc::new(Record::new().set(FieldId(1000), Value::Text("y".repeat(100_000)))),
+        );
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn savepoint_bound_to_owning_txn_and_cannot_steal_locks() {
+        let engine = MvccEngine::open(&temp_dir("savepoint-bind")).unwrap();
+        let row = seed(&engine, 1);
+        let t1 = engine.begin(Isolation::ReadCommitted);
+        let sp0 = engine.savepoint(t1).unwrap();
+        engine.update(t1, 1, row, rec(2)).unwrap();
+        let sp1 = engine.savepoint(t1).unwrap();
+        // Another transaction cannot roll back to t1's savepoint.
+        let t2 = engine.begin(Isolation::ReadCommitted);
+        assert!(engine.rollback_to_savepoint(t2, &sp1).is_err());
+        // t1 still owns the row lock.
+        assert!(engine.update(t2, 1, row, rec(3)).is_err());
+        // Release via sp0, t2 acquires, then re-rolling t1 to sp1
+        // must not steal t2's lock.
+        engine.rollback_to_savepoint(t1, &sp0).unwrap();
+        engine.rollback(t2).unwrap(); // doomed by the lock conflict
+        let t2 = engine.begin(Isolation::ReadCommitted);
+        engine.update(t2, 1, row, rec(3)).unwrap();
+        assert!(engine.rollback_to_savepoint(t1, &sp1).is_err());
+        engine.rollback(t1).unwrap();
+        engine.commit(t2).unwrap();
+        let t3 = engine.begin(Isolation::ReadCommitted);
+        assert_eq!(val(&engine.get(t3, 1, row).unwrap().unwrap()), 3);
+        engine.commit(t3).unwrap();
+    }
+
+    #[test]
+    fn hot_snapshot_includes_cold_tier() {
+        let dir = temp_dir("hot-cold");
+        let engine = MvccEngine::open(&dir).unwrap();
+        let row = seed(&engine, 42);
+        // Demote the version record to the cold tier.
+        let heap_id = engine
+            .inner
+            .read()
+            .unwrap()
+            .chains
+            .get(&(1, row))
+            .unwrap()
+            .last()
+            .unwrap()
+            .heap_id;
+        engine
+            .db
+            .lock()
+            .unwrap()
+            .demote_records(&[heap_id])
+            .unwrap();
+        assert!(engine.db.lock().unwrap().is_cold(heap_id));
+        let dest = temp_dir("hot-cold-dest");
+        engine.hot_snapshot(&dest).unwrap();
+        assert!(dest.join("cold/manifest").exists(), "cold manifest missing");
+        drop(engine);
+        // The snapshot opens standalone and the cold row reads back.
+        let restored = MvccEngine::open(&dest).unwrap();
+        let t = restored.begin(Isolation::ReadCommitted);
+        assert_eq!(val(&restored.get(t, 1, row).unwrap().unwrap()), 42);
+        restored.commit(t).unwrap();
+    }
+
+    #[test]
+    fn index_build_corruption_is_error_not_panic() {
+        let engine = MvccEngine::open(&temp_dir("index-corrupt")).unwrap();
+        let row = seed(&engine, 7);
+        let heap_id = engine
+            .inner
+            .read()
+            .unwrap()
+            .chains
+            .get(&(1, row))
+            .unwrap()
+            .last()
+            .unwrap()
+            .heap_id;
+        // Delete the version's heap record behind the engine's back.
+        {
+            let mut db = engine.db.lock().unwrap();
+            let stxn = db.begin().unwrap();
+            db.delete(stxn, heap_id).unwrap();
+            db.commit(stxn).unwrap();
+        }
+        let def = IndexDef {
+            id: 99,
+            name: "idx".into(),
+            table_id: 1,
+            fields: vec![FieldId(1000)],
+            unique: false,
+        };
+        let err = engine.try_register_index(def).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PageCorrupt);
+        // Locks are not poisoned: the engine still works.
+        let row2 = seed(&engine, 8);
+        let t = engine.begin(Isolation::ReadCommitted);
+        assert_eq!(val(&engine.get(t, 1, row2).unwrap().unwrap()), 8);
+        engine.commit(t).unwrap();
     }
 }

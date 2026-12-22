@@ -31,12 +31,15 @@ use crate::{hash64, NodeId, RebalancePlan, ShardAssignment, ShardConfig, ShardMa
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use vazi_core::{ErrorCode, Result, VaziError};
 
 /// File name of the persisted shard map inside the coordinator dir.
 pub const SHARD_MAP_FILE: &str = "shard-map.vmap";
 /// File name of the persisted in-flight rebalance intent.
 pub const REBALANCE_PLAN_FILE: &str = "rebalance-plan.vplan";
+/// File name of the coordinator's persisted record-version floor.
+pub const VERSION_FLOOR_FILE: &str = "version-floor.txt";
 
 const MAP_MAGIC: &str = "VAZISHARDMAP1";
 const PLAN_MAGIC: &str = "VAZIREBALANCE1";
@@ -171,6 +174,34 @@ impl ShardMapStore {
 
     pub fn save_pending(&self, pending: &PendingRebalance) -> Result<()> {
         atomic_write(&self.plan_path(), encode_plan(pending).as_bytes())
+    }
+
+    /// Highest record version this coordinator has reserved
+    /// (persisted), or 0 if none. The network coordinator reserves
+    /// version blocks ahead of use so a restart — even with the
+    /// wall clock rolled back — never reissues a version a node
+    /// may already hold.
+    pub fn load_version_floor(&self) -> Result<u64> {
+        match fs::read_to_string(self.dir.join(VERSION_FLOOR_FILE)) {
+            Ok(text) => text
+                .trim()
+                .parse()
+                .map_err(|_| corrupt("version floor", "file does not contain a version")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Raise the persisted version floor (never lowers it).
+    pub fn save_version_floor(&self, floor: u64) -> Result<()> {
+        let _guard = ATOMIC_WRITE_LOCK.lock().unwrap();
+        if self.load_version_floor()? >= floor {
+            return Ok(());
+        }
+        atomic_write_locked(
+            &self.dir.join(VERSION_FLOOR_FILE),
+            format!("{floor}\n").as_bytes(),
+        )
     }
 
     pub fn clear_pending(&self) -> Result<()> {
@@ -478,18 +509,45 @@ pub(crate) fn validate_persistable(members: &[MemberAddr]) -> Result<()> {
     Ok(())
 }
 
+/// Serialises atomic writes (and fence load-check-write) within
+/// this process: concurrent writers must not interleave on a
+/// shared temp file or let a lower fence win the rename race.
+/// Cross-process writers on the same directory remain an operator
+/// error (one coordinator / one node process per directory).
+static ATOMIC_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static ATOMIC_WRITE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    {
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+    let _guard = ATOMIC_WRITE_LOCK.lock().unwrap();
+    atomic_write_locked(path, bytes)
+}
+
+fn atomic_write_locked(path: &Path, bytes: &[u8]) -> Result<()> {
+    // Unique temp name per writer (pid + counter): a fixed `.tmp`
+    // name lets concurrent writes truncate/rename each other's
+    // in-flight file.
+    let unique = ATOMIC_WRITE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "atomic".to_string());
+    let tmp = path.with_file_name(format!(".{file_name}.tmp-{}-{unique}", std::process::id()));
+    let result = (|| -> Result<()> {
+        {
+            let mut file = fs::File::create(&tmp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
+        fs::rename(&tmp, path)?;
+        if let Some(parent) = path.parent() {
+            sync_dir(parent)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    fs::rename(&tmp, path)?;
-    if let Some(parent) = path.parent() {
-        sync_dir(parent)?;
-    }
-    Ok(())
+    result
 }
 
 fn sync_dir(dir: &Path) -> Result<()> {
@@ -508,13 +566,16 @@ fn sync_dir(dir: &Path) -> Result<()> {
 /// file only; the node's database format is untouched.
 pub(crate) fn persist_node_fence(dir: &Path, epoch: u64) -> Result<()> {
     let path = dir.join(NODE_FENCE_FILE);
-    // Never lower the persisted fence.
+    // Load-check-write under one lock: without it two concurrent
+    // fences can interleave so the lower epoch renames last and
+    // the persisted fence goes backwards.
+    let _guard = ATOMIC_WRITE_LOCK.lock().unwrap();
     if let Some(existing) = load_node_fence(dir)? {
         if existing >= epoch {
             return Ok(());
         }
     }
-    atomic_write(&path, format!("{epoch}\n").as_bytes())
+    atomic_write_locked(&path, format!("{epoch}\n").as_bytes())
 }
 
 pub(crate) fn load_node_fence(dir: &Path) -> Result<Option<u64>> {

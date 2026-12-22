@@ -466,8 +466,10 @@ impl ChangeLog {
         Ok(out)
     }
 
-    /// Block until at least one event with `seq > since` exists or the
-    /// timeout elapses; returns whatever is available then.
+    /// Infallible compatibility wrapper over [`Self::try_wait_since`]:
+    /// a corrupt segment is logged loudly and an empty page is
+    /// returned. Client-facing callers must use `try_wait_since`
+    /// so corruption is never mistaken for "no events".
     pub fn wait_since(
         &self,
         since: u64,
@@ -475,19 +477,38 @@ impl ChangeLog {
         limit: usize,
         timeout: Duration,
     ) -> Vec<ChangeEvent> {
+        match self.try_wait_since(since, table, limit, timeout) {
+            Ok(events) => events,
+            Err(e) => {
+                eprintln!("vazi: change log read failed: {}", e.message);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Block until at least one event with `seq > since` exists or the
+    /// timeout elapses; returns whatever is available then. A
+    /// missing/corrupt segment is an error (see [`Self::try_since`]).
+    pub fn try_wait_since(
+        &self,
+        since: u64,
+        table: Option<&str>,
+        limit: usize,
+        timeout: Duration,
+    ) -> Result<Vec<ChangeEvent>> {
         let deadline = std::time::Instant::now() + timeout;
         // Latest seq already checked by since() and found to have no
         // matching event (e.g. table filter): waiting must not
         // busy-spin re-checking it until the deadline.
         let mut checked_latest = since;
         loop {
-            let out = self.since(since, table, limit);
+            let out = self.try_since(since, table, limit)?;
             if !out.is_empty() {
-                return out;
+                return Ok(out);
             }
             let now = std::time::Instant::now();
             if now >= deadline {
-                return Vec::new();
+                return Ok(Vec::new());
             }
             let state = self.state.lock().unwrap();
             // Re-check under the lock so an append between since()
@@ -817,6 +838,62 @@ mod tests {
         let waited = log.wait_since(0, Some("other"), 10, Duration::from_millis(50));
         assert!(waited.is_empty());
     }
+    #[test]
+    fn try_wait_since_surfaces_corruption_not_empty_page() {
+        // Regression: client feeds used the infallible wait, so a
+        // corrupt segment looked exactly like "no events" forever.
+        let store = std::sync::Arc::new(Mutex::new(
+            std::collections::HashMap::<String, String>::new(),
+        ));
+        let loader_store = std::sync::Arc::clone(&store);
+        let log = ChangeLog::from_disk(
+            false,
+            Vec::new(),
+            std::sync::Arc::new(move |key| Ok(loader_store.lock().unwrap().get(key).cloned())),
+        )
+        .unwrap();
+        for batch in 0..2u64 {
+            let store2 = std::sync::Arc::clone(&store);
+            log.append(
+                vec![pending(ChangeOp::Insert, batch + 1, batch as i64)],
+                batch + 1,
+                batch + 1,
+                None,
+                |key, text| {
+                    store2
+                        .lock()
+                        .unwrap()
+                        .insert(key.to_string(), text.to_string());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        // Corrupt the first segment, reopen from keys (last segment
+        // is intact, so open succeeds; reading from seq 0 must fail).
+        let first_key = format!("{CHANGES_BLOB_KEY}#{:020}", 1);
+        store
+            .lock()
+            .unwrap()
+            .insert(first_key, "1\tgarbage".to_string());
+        let keys: Vec<String> = store.lock().unwrap().keys().cloned().collect();
+        let loader_store = std::sync::Arc::clone(&store);
+        let reopened = ChangeLog::from_disk(
+            false,
+            keys,
+            std::sync::Arc::new(move |key| Ok(loader_store.lock().unwrap().get(key).cloned())),
+        )
+        .unwrap();
+        assert!(reopened.try_since(0, None, 10).is_err());
+        assert!(reopened
+            .try_wait_since(0, None, 10, Duration::from_millis(10))
+            .is_err());
+        // Compatibility wrapper still never panics.
+        assert!(reopened
+            .wait_since(0, None, 10, Duration::from_millis(10))
+            .is_empty());
+    }
+
     #[test]
     fn corrupt_segment_is_an_error_not_a_panic() {
         // Segment key exists but its blob is corrupt: open (last
