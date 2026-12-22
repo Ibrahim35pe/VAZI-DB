@@ -201,7 +201,12 @@ fn leader_of(nodes: &[&TestNode]) -> Option<usize> {
 
 fn wait_leader(nodes: &[&TestNode]) -> usize {
     let mut found = None;
-    wait_for("a leader", Duration::from_secs(15), || {
+    // Success-only waits get generous deadlines: under full-package
+    // parallel load a healthy cluster can take far longer than the
+    // unloaded ~1 s to elect/negotiate/commit, and a tight deadline
+    // flakes without indicating any product failure. Widening only
+    // delays failure detection; no assertion changes.
+    wait_for("a leader", Duration::from_secs(30), || {
         found = leader_of(nodes);
         found.is_some()
     });
@@ -209,7 +214,7 @@ fn wait_leader(nodes: &[&TestNode]) -> usize {
 }
 
 fn propose(node: &Node, command: &str) {
-    node.propose(command.as_bytes(), Duration::from_secs(10))
+    node.propose(command.as_bytes(), Duration::from_secs(30))
         .unwrap_or_else(|e| panic!("propose {command:?} failed: {e}"));
 }
 
@@ -217,7 +222,7 @@ fn propose(node: &Node, command: &str) {
 /// so partition behaviour is the fully-upgraded guarantee, not a
 /// negotiation race.
 fn wait_negotiated(nodes: &[&TestNode]) {
-    wait_for("hello negotiation", Duration::from_secs(10), || {
+    wait_for("hello negotiation", Duration::from_secs(20), || {
         nodes.iter().all(|n| {
             nodes
                 .iter()
@@ -632,8 +637,26 @@ fn group_commit_coalesces_concurrent_appends_and_commits_each_once() {
     let transport = InProcessTransport::new();
     let peers = [1, 2, 3];
     // A gathering window makes coalescing deterministic under a
-    // concurrent burst; correctness must not depend on it.
-    let window = |cfg: &mut ClusterConfig| cfg.group_commit_window_ms = 40;
+    // concurrent burst; correctness must not depend on it. 100 ms
+    // (not 40) so barrier-released writers staggered by full-package
+    // parallel load still land in a handful of batches.
+    //
+    // Election timeouts are widened for this scenario only, to
+    // 4-8 s against 150 ms heartbeats: under package load a
+    // heartbeat/AppendEntries round can stall past the harness's
+    // 900-1800 ms, a follower campaigns and deposes the healthy
+    // leader mid-burst, and the concurrent proposes time out even
+    // though nothing is wrong with group-commit. This scenario
+    // exercises no failover, so the wider timeout costs nothing on
+    // the happy path (the first election uses a short initial
+    // deadline). The other scenarios in this file keep 900-1800 ms:
+    // their sleeps/assertions are coupled to it (pre-vote lease,
+    // CheckQuorum step-down bound).
+    let window = |cfg: &mut ClusterConfig| {
+        cfg.group_commit_window_ms = 100;
+        cfg.election_timeout_min_ms = 4000;
+        cfg.election_timeout_max_ms = 8000;
+    };
     let n1 = start_node(&transport, &base, 1, &peers, window);
     let n2 = start_node(&transport, &base, 2, &peers, window);
     let n3 = start_node(&transport, &base, 3, &peers, window);
@@ -653,7 +676,7 @@ fn group_commit_coalesces_concurrent_appends_and_commits_each_once() {
             let barrier = barrier.clone();
             std::thread::spawn(move || {
                 barrier.wait();
-                node.propose(format!("burst-{i}").as_bytes(), Duration::from_secs(15))
+                node.propose(format!("burst-{i}").as_bytes(), Duration::from_secs(30))
             })
         })
         .collect();
@@ -679,7 +702,7 @@ fn group_commit_coalesces_concurrent_appends_and_commits_each_once() {
     // Each write applied exactly once on every node: coalescing
     // changed batching, not semantics.
     for n in &nodes {
-        wait_for("burst applied everywhere", Duration::from_secs(10), || {
+        wait_for("burst applied everywhere", Duration::from_secs(30), || {
             n.applied_len() >= 25
         });
         for i in 0..24 {
@@ -699,7 +722,7 @@ fn group_commit_coalesces_concurrent_appends_and_commits_each_once() {
     propose(&nodes[follower].node, "forwarded-1");
     propose(&nodes[leader].node, "sequential-1");
     for n in &nodes {
-        wait_for("tail writes applied", Duration::from_secs(10), || {
+        wait_for("tail writes applied", Duration::from_secs(30), || {
             n.applied_count("forwarded-1") == 1 && n.applied_count("sequential-1") == 1
         });
         n.node.shutdown();

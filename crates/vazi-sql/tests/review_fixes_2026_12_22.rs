@@ -520,18 +520,46 @@ fn persist_failure_rolls_back_memory() {
         return;
     }
     let exe = std::env::current_exe().unwrap();
-    let status = std::process::Command::new("sh")
+    // Capture the child's output so a failure says which assertion
+    // or setup step broke, instead of a bare exit status. TMPDIR is
+    // pointed under target/ for the same reason the child's DB
+    // lives there (see persist_failure_child): the system temp dir
+    // is a small tmpfs that the parallel workspace suite can fill,
+    // and an ENOSPC during child setup fails this test for a reason
+    // unrelated to the rollback behaviour under test.
+    let output = std::process::Command::new("sh")
         .arg("-c")
         .arg("trap '' XFSZ; ulimit -f 256; exec \"$0\" persist_failure_rolls_back_memory --exact --nocapture")
         .arg(&exe)
         .env("VAZI_PERSIST_FAIL_CHILD", "1")
-        .status()
+        .env("TMPDIR", env!("CARGO_TARGET_TMPDIR"))
+        .output()
         .unwrap();
-    assert!(status.success(), "persist-failure child failed: {status}");
+    assert!(
+        output.status.success(),
+        "persist-failure child failed: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn persist_failure_child() {
-    let (dir, db) = temp_db("persist-fail");
+    // Under target/, not the system temp dir: /tmp is a small tmpfs
+    // (512 MiB on the dev host) that parallel workspace tests fill
+    // with multi-megabyte snapshots; if it is full when this child
+    // creates its database, setup panics before the RLIMIT_FSIZE
+    // behaviour under test is ever reached.
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "vazi-review-persist-fail-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = VaziDb::open(&dir).unwrap();
     {
         let mut s = db.session();
         exec(

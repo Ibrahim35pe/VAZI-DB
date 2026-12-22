@@ -7,8 +7,16 @@
 //! advertise the feature (rolling-upgrade fallback).
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// The two scenarios each run a 3-node cluster moving multi-megabyte
+/// snapshots with fsyncs. Run them one at a time: in parallel they
+/// starve each other's heartbeat rounds on a loaded host (the full
+/// workspace suite already supplies plenty of parallel load), and a
+/// follower whose AppendEntries round is delayed past its election
+/// timeout campaigns and deposes a healthy leader mid-propose.
+static SCENARIO_LOCK: Mutex<()> = Mutex::new(());
 use vazi_consensus::sql::SqlApplier;
 use vazi_consensus::wire::feature;
 use vazi_consensus::{ClusterConfig, InProcessTransport, Node};
@@ -43,10 +51,22 @@ fn start_node(
     let db = vazi_sql::VaziDb::open(&db_dir).unwrap();
     let applier = SqlApplier::new(db).unwrap();
     let mut cfg = ClusterConfig::new(id, peers.to_vec(), raft_dir.clone());
-    cfg.election_timeout_min_ms = 1500;
-    cfg.election_timeout_max_ms = 3000;
+    // Election timeouts well above the product defaults (1.5-3 s):
+    // this scenario's rounds carry 100 KiB entries and multi-MiB
+    // snapshots with fsyncs, and under full-suite parallel load a
+    // single round can stall for seconds. 4-8 s against 200 ms
+    // heartbeats keeps a healthy leader stable without slowing the
+    // happy path (the first election uses a short initial deadline,
+    // and no failover is exercised here).
+    cfg.election_timeout_min_ms = 4000;
+    cfg.election_timeout_max_ms = 8000;
     cfg.heartbeat_ms = 200;
-    cfg.snapshot_threshold = 10;
+    // One snapshot near the tip instead of one every 10 entries:
+    // repeated multi-megabyte snapshot serialisation + fsync on all
+    // three nodes was most of this test's load (and starved the
+    // heartbeat rounds above). The snapshot at >=55 applied entries
+    // still carries ~5 MiB, spanning several 4 MiB stream chunks.
+    cfg.snapshot_threshold = 55;
     cfg.snapshot_retention = 2;
     cfg.advertised_features = advertised_features;
     let node = Node::start(cfg, transport.for_node(id), Box::new(applier)).unwrap();
@@ -70,7 +90,7 @@ fn wait_for<F: FnMut() -> bool>(what: &str, timeout: Duration, mut check: F) {
 }
 
 fn propose(node: &Node, sql: &str) {
-    node.propose(sql.as_bytes(), Duration::from_secs(15))
+    node.propose(sql.as_bytes(), Duration::from_secs(30))
         .unwrap_or_else(|e| panic!("propose failed: {e}"));
 }
 
@@ -90,6 +110,7 @@ fn query(db_dir: &Path, sql: &str) -> Vec<Vec<String>> {
 /// (streamed or legacy depending on `follower_features`) with the
 /// full multi-megabyte payload intact.
 fn wiped_follower_catches_up(name: &str, follower_features: u64, expect_streamed: bool) {
+    let _scenario = SCENARIO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let base = base_dir(name);
     let transport = InProcessTransport::new();
     let peers = [1, 2, 3];
@@ -99,7 +120,7 @@ fn wiped_follower_catches_up(name: &str, follower_features: u64, expect_streamed
     let n3 = start_node(&transport, &base, 3, &peers, all);
     let nodes = [&n1, &n2, &n3];
     let mut leader = None;
-    wait_for("a leader", Duration::from_secs(10), || {
+    wait_for("a leader", Duration::from_secs(20), || {
         leader = nodes.iter().position(|n| n.node.is_leader());
         leader.is_some()
     });
@@ -118,11 +139,11 @@ fn wiped_follower_catches_up(name: &str, follower_features: u64, expect_streamed
         );
     }
     for node in &nodes {
-        wait_for("initial replication", Duration::from_secs(15), || {
+        wait_for("initial replication", Duration::from_secs(30), || {
             node.node.status().last_applied >= 62
         });
     }
-    wait_for("leader auto-snapshot", Duration::from_secs(15), || {
+    wait_for("leader auto-snapshot", Duration::from_secs(30), || {
         nodes[leader].node.status().snapshot_index >= 50
     });
 
@@ -142,13 +163,13 @@ fn wiped_follower_catches_up(name: &str, follower_features: u64, expect_streamed
     }
 
     let rejoined = start_node(&transport, &base, lagging_id, &peers, follower_features);
-    wait_for("snapshot catch-up", Duration::from_secs(30), || {
+    wait_for("snapshot catch-up", Duration::from_secs(60), || {
         let status = rejoined.node.status();
         status.snapshot_index > 0 && status.last_applied >= nodes[leader].node.status().commit_index
     });
     // Negotiation state matches the scenario: streamed only when
     // the follower advertised it.
-    wait_for("hello negotiation", Duration::from_secs(10), || {
+    wait_for("hello negotiation", Duration::from_secs(20), || {
         nodes[leader]
             .node
             .feature_active_with(lagging_id, feature::STREAMED_SNAPSHOT)
