@@ -323,12 +323,12 @@ fn lsn_status_and_lag_tracking_loopback() {
         &primary,
         "CREATE TABLE t (id BIGINT PRIMARY KEY, label TEXT)",
     );
-    register(&primary, "standby1", "async", "s3cret-lag");
+    register(&primary, "standby1", "async", "s3cret-lag-0123456789abcdef");
     let standby = start_standby(
         standby_dir.clone(),
         "standby1",
         primary.replication_addr().unwrap(),
-        "s3cret-lag",
+        "s3cret-lag-0123456789abcdef",
     );
     wait_connected(&primary, "standby1");
     query_ok(&primary, "INSERT INTO t VALUES (1, 'one')");
@@ -392,12 +392,17 @@ fn log_pruning_retention_bound_no_loss_and_restart_loopback() {
         &primary,
         "CREATE TABLE t (id BIGINT PRIMARY KEY, label TEXT)",
     );
-    register(&primary, "standby1", "async", "s3cret-prune");
+    register(
+        &primary,
+        "standby1",
+        "async",
+        "s3cret-prune-0123456789abcdef",
+    );
     let standby = start_standby(
         standby_dir.clone(),
         "standby1",
         primary.replication_addr().unwrap(),
-        "s3cret-prune",
+        "s3cret-prune-0123456789abcdef",
     );
     clear_prune_env();
     wait_connected(&primary, "standby1");
@@ -443,7 +448,7 @@ fn log_pruning_retention_bound_no_loss_and_restart_loopback() {
         standby_dir.clone(),
         "standby1",
         primary.replication_addr().unwrap(),
-        "s3cret-prune",
+        "s3cret-prune-0123456789abcdef",
     );
     clear_prune_env();
     assert_eq!(field(&db_status(&primary), "base_lsn"), 10);
@@ -490,12 +495,17 @@ fn log_pruning_margin_and_registered_standby_bound_loopback() {
         &primary,
         "CREATE TABLE t (id BIGINT PRIMARY KEY, label TEXT)",
     );
-    register(&primary, "standby1", "async", "s3cret-margin");
+    register(
+        &primary,
+        "standby1",
+        "async",
+        "s3cret-margin-0123456789abcdef",
+    );
     let standby = start_standby(
         standby_dir.clone(),
         "standby1",
         primary.replication_addr().unwrap(),
-        "s3cret-margin",
+        "s3cret-margin-0123456789abcdef",
     );
     clear_prune_env();
     wait_connected(&primary, "standby1");
@@ -555,12 +565,17 @@ fn reconnect_resume_from_applied_lsn_loopback() {
         &primary,
         "CREATE TABLE t (id BIGINT PRIMARY KEY, label TEXT)",
     );
-    register(&primary, "standby1", "async", "s3cret-resume");
+    register(
+        &primary,
+        "standby1",
+        "async",
+        "s3cret-resume-0123456789abcdef",
+    );
     let standby = start_standby(
         standby_dir.clone(),
         "standby1",
         primary.replication_addr().unwrap(),
-        "s3cret-resume",
+        "s3cret-resume-0123456789abcdef",
     );
     wait_connected(&primary, "standby1");
     for id in 1..=4 {
@@ -585,7 +600,7 @@ fn reconnect_resume_from_applied_lsn_loopback() {
         standby_dir.clone(),
         "standby1",
         primary.replication_addr().unwrap(),
-        "s3cret-resume",
+        "s3cret-resume-0123456789abcdef",
     );
     wait_connected(&primary, "standby1");
     wait_applied(&standby, 10);
@@ -614,12 +629,17 @@ fn pruned_beyond_standby_forces_explicit_snapshot_resync_loopback() {
         &primary,
         "CREATE TABLE t (id BIGINT PRIMARY KEY, label TEXT)",
     );
-    register(&primary, "standby1", "async", "s3cret-resync");
+    register(
+        &primary,
+        "standby1",
+        "async",
+        "s3cret-resync-0123456789abcdef",
+    );
     let standby = start_standby(
         standby_dir.clone(),
         "standby1",
         primary.replication_addr().unwrap(),
-        "s3cret-resync",
+        "s3cret-resync-0123456789abcdef",
     );
     clear_prune_env();
     wait_connected(&primary, "standby1");
@@ -649,13 +669,18 @@ fn pruned_beyond_standby_forces_explicit_snapshot_resync_loopback() {
     // The standby returns behind the pruned base. It must not be
     // silently merged: the snapshot install is refused until the
     // operator explicitly rejoins with resync=true.
-    register(&primary, "standby1", "async", "s3cret-resync");
+    register(
+        &primary,
+        "standby1",
+        "async",
+        "s3cret-resync-0123456789abcdef",
+    );
     set_prune_env(2, 0);
     let standby = start_standby(
         standby_dir.clone(),
         "standby1",
         primary.replication_addr().unwrap(),
-        "s3cret-resync",
+        "s3cret-resync-0123456789abcdef",
     );
     clear_prune_env();
     wait_until(
@@ -730,7 +755,12 @@ fn snapshot_send_does_not_block_writes_loopback() {
         session.execute("COMMIT", &[]).unwrap();
         session.disconnect();
     }
-    register(&primary, "rawstandby", "async", "s3cret-raw");
+    register(
+        &primary,
+        "rawstandby",
+        "async",
+        "s3cret-raw-0123456789abcdef",
+    );
 
     // Raw standby that stops reading after SNAPSHOT_BEGIN: the
     // primary's snapshot send blocks on socket buffers.
@@ -742,7 +772,7 @@ fn snapshot_send_does_not_block_writes_loopback() {
     }
     let mut payload = vec![1u8]; // HELLO
     text(&mut payload, "rawstandby");
-    text(&mut payload, "s3cret-raw");
+    text(&mut payload, "s3cret-raw-0123456789abcdef");
     payload.push(0);
     payload.extend_from_slice(&1u32.to_be_bytes());
     text(&mut payload, "primary_db");
@@ -798,7 +828,7 @@ fn snapshot_send_does_not_block_writes_loopback() {
         standby_dir.clone(),
         "rawstandby",
         primary.replication_addr().unwrap(),
-        "s3cret-raw",
+        "s3cret-raw-0123456789abcdef",
     );
     wait_rows(
         &standby,
@@ -833,12 +863,17 @@ fn promotion_rejected_when_lagging_then_safe_promotion_loopback() {
         &primary,
         "CREATE TABLE t (id BIGINT PRIMARY KEY, label TEXT)",
     );
-    register(&primary, "standby1", "async", "s3cret-promo");
+    register(
+        &primary,
+        "standby1",
+        "async",
+        "s3cret-promo-0123456789abcdef",
+    );
     let standby = start_standby(
         standby_dir.clone(),
         "standby1",
         primary.replication_addr().unwrap(),
-        "s3cret-promo",
+        "s3cret-promo-0123456789abcdef",
     );
     wait_connected(&primary, "standby1");
     query_ok(&primary, "INSERT INTO t VALUES (1, 'caught-up')");
@@ -936,12 +971,12 @@ fn divergent_promotion_and_rejoin_rejected_until_resync_loopback() {
         &primary,
         "CREATE TABLE t (id BIGINT PRIMARY KEY, label TEXT)",
     );
-    register(&primary, "standby1", "async", "s3cret-div");
+    register(&primary, "standby1", "async", "s3cret-div-0123456789abcdef");
     let standby = start_standby(
         standby_dir.clone(),
         "standby1",
         primary.replication_addr().unwrap(),
-        "s3cret-div",
+        "s3cret-div-0123456789abcdef",
     );
     wait_connected(&primary, "standby1");
     for id in 1..=4 {
@@ -962,7 +997,7 @@ fn divergent_promotion_and_rejoin_rejected_until_resync_loopback() {
         standby_dir.clone(),
         "standby1",
         "127.0.0.1:1".parse().unwrap(),
-        "s3cret-div",
+        "s3cret-div-0123456789abcdef",
     );
     // Point it at a dead address via persisted state is not
     // possible here; the persisted follow_addr (old primary) is
