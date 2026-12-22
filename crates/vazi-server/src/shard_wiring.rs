@@ -66,7 +66,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use vazi_core::{ErrorCode, Result, VaziError};
-use vazi_sql::parser::{Expr, Projection, SelectStmt, Statement};
+use vazi_sql::parser::{AlterAction, Expr, Projection, SelectStmt, Statement};
 use vazi_sql::{parse_all, QueryResult, Session};
 use vazi_types::Value;
 
@@ -464,14 +464,54 @@ impl Shared {
                 .unwrap()
                 .remove(&def.name.to_ascii_lowercase());
         }
-        if let Statement::AlterTable { name, .. } = stmt {
-            // Column types may have changed; forget them rather
-            // than inferring PG parameter types from stale facts.
-            // A later CREATE TABLE (after DROP) relearns them.
-            self.shard_table_columns
-                .lock()
-                .unwrap()
-                .remove(&name.to_ascii_lowercase());
+        if let Statement::AlterTable { name, action } = stmt {
+            // Keep the learned column order/types in step with the
+            // applied ALTER (the router registry does the same for
+            // column-list-less INSERT routing); forgetting them
+            // left PG Describe / parameter inference blind and, in
+            // the registry, stale. Unknown stays unknown.
+            let mut known = self.shard_table_columns.lock().unwrap();
+            match action {
+                AlterAction::RenameTable { new } => {
+                    if let Some(columns) = known.remove(&name.to_ascii_lowercase()) {
+                        known.insert(new.to_ascii_lowercase(), columns);
+                    }
+                }
+                AlterAction::AddColumn(spec) => {
+                    if let Some(columns) = known.get_mut(&name.to_ascii_lowercase()) {
+                        if !columns
+                            .iter()
+                            .any(|(c, _)| c.eq_ignore_ascii_case(&spec.name))
+                        {
+                            columns.push((spec.name.clone(), spec.ty.display()));
+                        }
+                    }
+                }
+                AlterAction::DropColumn { name: column } => {
+                    if let Some(columns) = known.get_mut(&name.to_ascii_lowercase()) {
+                        columns.retain(|(c, _)| !c.eq_ignore_ascii_case(column));
+                    }
+                }
+                AlterAction::RenameColumn { old, new } => {
+                    if let Some(columns) = known.get_mut(&name.to_ascii_lowercase()) {
+                        for (c, _) in columns.iter_mut() {
+                            if c.eq_ignore_ascii_case(old) {
+                                *c = new.clone();
+                            }
+                        }
+                    }
+                }
+                AlterAction::ChangeColumnType { name: column, ty } => {
+                    if let Some(columns) = known.get_mut(&name.to_ascii_lowercase()) {
+                        for (c, t) in columns.iter_mut() {
+                            if c.eq_ignore_ascii_case(column) {
+                                *t = ty.display();
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
         Ok(outcome)
     }

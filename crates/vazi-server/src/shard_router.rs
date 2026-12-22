@@ -143,7 +143,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use vazi_core::{ErrorCode, Result, VaziError};
-use vazi_sql::parser::{parse_all, BinaryOp, Expr, Projection, SelectStmt, Statement, UnaryOp};
+use vazi_sql::parser::{
+    parse_all, AlterAction, BinaryOp, Expr, Projection, SelectStmt, Statement, UnaryOp,
+};
 use vazi_sql::{QueryResult, Session, VaziDb};
 use vazi_types::{
     Date, Decimal, GeoPoint, Interval, Money, Percentage, Quantity, Time, Timestamp, Timestamptz,
@@ -2466,8 +2468,17 @@ fn analyze(inner: &RouterInner, stmt: &Statement, params: &[Value]) -> Result<Pl
                 scatter: None,
             })
         }
-        Statement::AlterTable { name, .. } => {
+        Statement::AlterTable { name, action } => {
             let def = inner.table(name)?.clone();
+            if let AlterAction::DropColumn { name: column } = action {
+                if eq_ci(column, &def.shard_key) {
+                    return Err(unsupported(format!(
+                        "ALTER TABLE {:?} cannot drop its shard key column {:?}: \
+                         routing would have no key; declare a new sharded table instead",
+                        def.name, def.shard_key
+                    )));
+                }
+            }
             Ok(Plan {
                 kind: PlanKind::Ddl,
                 table: def.name,
@@ -2891,8 +2902,65 @@ impl ShardRouter {
                 if matches!(stmt, Statement::DropTable { .. }) && outcome.degraded.is_empty() {
                     self.unregister_table(&plan.table);
                 }
+                if let Statement::AlterTable { action, .. } = stmt {
+                    // At least one member acked (broadcast_ddl errors
+                    // otherwise): keep the registry's column order /
+                    // shard key / table name in step with the applied
+                    // ALTER, or column-list-less INSERT routing keeps
+                    // using the pre-ALTER order. Partial application
+                    // is already reported in `outcome.degraded`; the
+                    // registry follows the acked members so a retry
+                    // after repair converges instead of never updating.
+                    self.apply_alter_to_registry(&plan.table, action);
+                }
                 Ok(outcome)
             }
+        }
+    }
+
+    /// Reflect an applied `ALTER TABLE` in the registry: column
+    /// order (ADD/DROP/RENAME COLUMN), the shard key when it is
+    /// renamed, and the table name on RENAME TABLE. Unknown column
+    /// order (empty, declared in config but never created through
+    /// the router) stays unknown except for a rename, which is
+    /// still tracked. Idempotent: re-applying the same ALTER (a
+    /// retry after partial broadcast) does not duplicate columns.
+    fn apply_alter_to_registry(&self, table: &str, action: &AlterAction) {
+        let mut inner = self.inner.write().unwrap();
+        let key = table.to_ascii_lowercase();
+        match action {
+            AlterAction::RenameTable { new } => {
+                if let Some(mut def) = inner.tables.remove(&key) {
+                    def.name = new.clone();
+                    inner.tables.insert(new.to_ascii_lowercase(), def);
+                }
+            }
+            AlterAction::AddColumn(spec) => {
+                if let Some(def) = inner.tables.get_mut(&key) {
+                    if !def.columns.is_empty() && !def.columns.iter().any(|c| eq_ci(c, &spec.name))
+                    {
+                        def.columns.push(spec.name.clone());
+                    }
+                }
+            }
+            AlterAction::DropColumn { name } => {
+                if let Some(def) = inner.tables.get_mut(&key) {
+                    def.columns.retain(|c| !eq_ci(c, name));
+                }
+            }
+            AlterAction::RenameColumn { old, new } => {
+                if let Some(def) = inner.tables.get_mut(&key) {
+                    for column in &mut def.columns {
+                        if eq_ci(column, old) {
+                            *column = new.clone();
+                        }
+                    }
+                    if eq_ci(&def.shard_key, old) {
+                        def.shard_key = new.clone();
+                    }
+                }
+            }
+            _ => {}
         }
     }
 

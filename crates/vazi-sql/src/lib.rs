@@ -305,6 +305,29 @@ pub(crate) struct DdlTxnState {
     owner: Option<u64>,
     /// Committed catalog+schema snapshot from when it opened.
     committed: Option<(Catalog, vazi_schema::SchemaStore)>,
+    /// Token of the autocommit DDL statement currently executing.
+    /// Claimed atomically with the explicit-owner check and held
+    /// for the whole statement, so an explicit DDL transaction
+    /// cannot open mid-statement and absorb (defer, then commit
+    /// or roll back) the autocommit change.
+    autocommit_owner: Option<u64>,
+    next_autocommit_token: u64,
+}
+
+/// RAII release for an autocommit-DDL claim (see
+/// [`DdlTxnState::autocommit_owner`]).
+pub(crate) struct AutocommitDdlGuard {
+    db: Arc<VaziDb>,
+    token: u64,
+}
+
+impl Drop for AutocommitDdlGuard {
+    fn drop(&mut self) {
+        let mut state = self.db.ddl_txn.lock().unwrap();
+        if state.autocommit_owner == Some(self.token) {
+            state.autocommit_owner = None;
+        }
+    }
 }
 
 pub struct VaziDb {
@@ -538,9 +561,34 @@ impl VaziDb {
         &self.engine
     }
 
-    /// Lease id holding the open DDL transaction, if any.
-    pub(crate) fn ddl_txn_owner(&self) -> Option<u64> {
-        self.ddl_txn.lock().unwrap().owner
+    /// Claim the autocommit-DDL slot for one statement: the
+    /// explicit-owner check and the claim are one atomic step
+    /// under the `ddl_txn` lock, and the returned guard holds the
+    /// slot until the statement finishes. `begin_ddl_txn` refuses
+    /// while the slot is held, so the check-then-execute window
+    /// that let an explicit transaction absorb an autocommit
+    /// change is closed.
+    pub(crate) fn claim_autocommit_ddl(self: &Arc<Self>) -> Result<AutocommitDdlGuard> {
+        let mut state = self.ddl_txn.lock().unwrap();
+        if state.owner.is_some() {
+            return Err(VaziError::new(
+                ErrorCode::SchemaConflict,
+                "another session holds an open DDL transaction; retry after it commits or rolls back",
+            ));
+        }
+        if state.autocommit_owner.is_some() {
+            return Err(VaziError::new(
+                ErrorCode::SchemaConflict,
+                "another autocommit DDL statement is executing; retry after it finishes",
+            ));
+        }
+        state.next_autocommit_token = state.next_autocommit_token.wrapping_add(1).max(1);
+        let token = state.next_autocommit_token;
+        state.autocommit_owner = Some(token);
+        Ok(AutocommitDdlGuard {
+            db: Arc::clone(self),
+            token,
+        })
     }
 
     /// Catalog+schema as committed readers see them, read
@@ -896,6 +944,9 @@ impl VaziDb {
 
     /// Committed change events with `seq > since` (resume token),
     /// optionally filtered by table, oldest first, at most `limit`.
+    /// Infallible compatibility API: on a corrupt segment it logs
+    /// loudly and returns the events collected before it. Prefer
+    /// [`Self::try_changes_since`], which surfaces the error.
     pub fn changes_since(&self, since: u64, table: Option<&str>, limit: usize) -> Vec<ChangeEvent> {
         self.change_log.since(since, table, limit)
     }
@@ -952,7 +1003,9 @@ impl VaziDb {
     }
 
     /// Like `changes_since` but blocks up to `timeout` for new events
-    /// (WebSocket/long-poll subscribers).
+    /// (WebSocket/long-poll subscribers). Same infallible
+    /// compatibility contract; prefer
+    /// [`Self::try_wait_changes_since`].
     pub fn wait_changes_since(
         &self,
         since: u64,
@@ -1177,6 +1230,7 @@ impl VaziDb {
             client_version: options.client_version,
             identity: None,
             ddl_snapshot: None,
+            autocommit_ddl_depth: 0,
             trigger_depth: 0,
             savepoints: Vec::new(),
             prepared: HashMap::new(),
@@ -1482,6 +1536,10 @@ pub struct Session {
         vazi_schema::SchemaStore,
         Option<vazi_core::RevisionId>,
     )>,
+    /// Nesting depth of autocommit DDL on this session (triggers /
+    /// procedures re-entering `execute_statement`); only the
+    /// outermost statement claims the autocommit-DDL slot.
+    autocommit_ddl_depth: usize,
     /// Phase C trigger recursion depth (hard cap, see fire_triggers).
     trigger_depth: usize,
     savepoints: Vec<(String, phase_f::SavepointState)>,
@@ -1777,6 +1835,12 @@ impl Session {
         if self.ddl_snapshot.is_some() {
             return Ok(());
         }
+        if self.autocommit_ddl_depth > 0 {
+            return Err(VaziError::new(
+                ErrorCode::SchemaConflict,
+                "cannot open a DDL transaction inside an autocommit DDL statement",
+            ));
+        }
         let me = self.lease_id.unwrap_or(0);
         // Claim + snapshot + publish atomically under meta -> ddl_txn
         // (global lock order): no reader can observe the slot taken
@@ -1789,6 +1853,12 @@ impl Session {
             return Err(VaziError::new(
                 ErrorCode::SchemaConflict,
                 "another session holds an open DDL transaction; retry after it commits or rolls back",
+            ));
+        }
+        if state.autocommit_owner.is_some() {
+            return Err(VaziError::new(
+                ErrorCode::SchemaConflict,
+                "an autocommit DDL statement is executing; retry after it finishes",
             ));
         }
         state.owner = Some(me);
@@ -2169,22 +2239,39 @@ impl Session {
                     | Statement::CreateProcedure { .. }
                     | Statement::DropProcedure { .. }
             );
+        // Phase C transactional DDL: inside an explicit transaction,
+        // snapshot + defer persistence. Autocommit DDL claims the
+        // autocommit slot atomically (refused while an explicit DDL
+        // transaction or another autocommit DDL statement runs) and
+        // holds it for the whole statement, so no explicit
+        // transaction can open mid-statement and absorb the change
+        // under its deferred persistence / rollback snapshot.
+        let mut autocommit_guard = None;
+        let autocommit_ddl = is_ddl && self.txn.is_none();
         if is_ddl {
-            // Phase C transactional DDL: inside an explicit transaction,
-            // snapshot + defer persistence; autocommit DDL is refused
-            // while another session's DDL transaction is open (it would
-            // mutate the catalog under deferred persistence).
             if self.txn.is_some() {
                 self.begin_ddl_txn()?;
-            } else if let Some(owner) = self.db.ddl_txn_owner() {
-                if Some(owner) != self.lease_id {
-                    return Err(VaziError::new(
-                        ErrorCode::SchemaConflict,
-                        "another session holds an open DDL transaction; retry after it commits or rolls back",
-                    ));
-                }
+            } else if self.autocommit_ddl_depth == 0 {
+                autocommit_guard = Some(self.db.claim_autocommit_ddl()?);
+            }
+            if autocommit_ddl {
+                self.autocommit_ddl_depth += 1;
             }
         }
+        let result = self.execute_statement_checked(stmt, params, is_ddl);
+        if autocommit_ddl {
+            self.autocommit_ddl_depth -= 1;
+        }
+        drop(autocommit_guard);
+        result
+    }
+
+    fn execute_statement_checked(
+        &mut self,
+        stmt: Statement,
+        params: &[Value],
+        is_ddl: bool,
+    ) -> Result<QueryResult> {
         if is_ddl {
             if let Some(reason) = migration::ddl_frozen(&self.db.meta.lock().unwrap().compat) {
                 return Err(VaziError::new(ErrorCode::SchemaConflict, reason));

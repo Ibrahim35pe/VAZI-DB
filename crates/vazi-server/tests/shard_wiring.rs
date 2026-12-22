@@ -278,6 +278,46 @@ fn http_routing_end_to_end() {
     let json = query_ok(addr, &admin, "SELECT name FROM users WHERE id = 7");
     assert_eq!(rows(&json)[0][0].as_str(), Some("back"));
 
+    // Regression: ALTER TABLE must update the router registry's
+    // column order (and the coordinator's learned types), or a
+    // column-list-less INSERT after ADD COLUMN is refused for a
+    // value/column count mismatch against the stale order.
+    query_ok(
+        addr,
+        &admin,
+        "ALTER TABLE users ADD COLUMN age BIGINT DEFAULT 0",
+    );
+    query_ok(addr, &admin, "INSERT INTO users VALUES (108, 'aged', 33)");
+    let json = query_ok(addr, &admin, "SELECT age FROM users WHERE id = 108");
+    assert_eq!(rows(&json)[0][0].as_i64(), Some(33));
+    query_ok(
+        addr,
+        &admin,
+        "ALTER TABLE users RENAME COLUMN name TO label",
+    );
+    query_ok(
+        addr,
+        &admin,
+        "INSERT INTO users VALUES (109, 'renamed', 44)",
+    );
+    let json = query_ok(addr, &admin, "SELECT label FROM users WHERE id = 109");
+    assert_eq!(rows(&json)[0][0].as_str(), Some("renamed"));
+    // Dropping the shard key is refused clearly, before broadcast.
+    let (status, json) = query(addr, &admin, "ALTER TABLE users DROP COLUMN id");
+    assert_ne!(status, 200, "dropping shard key must be refused: {json:?}");
+    assert!(format!("{json:?}").contains("shard key"), "{json:?}");
+    // Restore the original shape for the rest of the test.
+    query_ok(addr, &admin, "DELETE FROM users WHERE id = 108");
+    query_ok(addr, &admin, "DELETE FROM users WHERE id = 109");
+    query_ok(
+        addr,
+        &admin,
+        "ALTER TABLE users RENAME COLUMN label TO name",
+    );
+    query_ok(addr, &admin, "ALTER TABLE users DROP COLUMN age");
+    query_ok(addr, &admin, "INSERT INTO users VALUES (110, 'two-cols')");
+    query_ok(addr, &admin, "DELETE FROM users WHERE id = 110");
+
     // Undeclared tables stay local and keep working.
     query_ok(
         addr,

@@ -746,3 +746,94 @@ fn ddl_lifecycle_races_never_leak_or_wipe_snapshot() {
         20
     );
 }
+
+#[test]
+fn autocommit_ddl_is_never_absorbed_by_explicit_ddl_transaction() {
+    // Regression: autocommit DDL checked "no explicit DDL
+    // transaction open" and then executed unguarded, so an explicit
+    // transaction could open mid-statement, defer the autocommit
+    // change's persistence, and roll it back with its own snapshot.
+    // Now the autocommit statement claims the DDL slot atomically
+    // for its whole execution: whichever side loses the race gets a
+    // clear SchemaConflict and retries, and every autocommit table
+    // survives the other session's rollback.
+    let dir = temp_dir("autocommit-ddl-race");
+    let db = VaziDb::open(&dir).unwrap();
+    let mut s = db.session();
+    s.execute("CREATE TABLE base (id BIGINT PRIMARY KEY)", &[])
+        .unwrap();
+    s.disconnect();
+    const ROUNDS: u64 = 40;
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let auto = {
+        let db = Arc::clone(&db);
+        let barrier = Arc::clone(&barrier);
+        std::thread::spawn(move || {
+            let mut session = db.session();
+            for i in 0..ROUNDS {
+                barrier.wait();
+                for _attempt in 0..500 {
+                    match session.execute(
+                        &format!("CREATE TABLE auto_{i} (id BIGINT PRIMARY KEY)"),
+                        &[],
+                    ) {
+                        Ok(_) => break,
+                        Err(e) => {
+                            assert!(
+                                e.message.contains("DDL"),
+                                "autocommit DDL refused for a non-DDL reason: {}",
+                                e.message
+                            );
+                            // A refused statement may leave the pin
+                            // stale; reconnect and retry.
+                            session.disconnect();
+                            session = db.session();
+                            std::thread::yield_now();
+                        }
+                    }
+                }
+            }
+            session.disconnect();
+        })
+    };
+    let explicit = {
+        let db = Arc::clone(&db);
+        let barrier = Arc::clone(&barrier);
+        std::thread::spawn(move || {
+            let mut session = db.session();
+            for i in 0..ROUNDS {
+                barrier.wait();
+                for _attempt in 0..500 {
+                    session.execute("BEGIN", &[]).unwrap();
+                    match session.execute(
+                        &format!("CREATE TABLE exp_{i} (id BIGINT PRIMARY KEY)"),
+                        &[],
+                    ) {
+                        Ok(_) => break,
+                        Err(_) => {
+                            let _ = session.execute("ROLLBACK", &[]);
+                            session.disconnect();
+                            session = db.session();
+                            std::thread::yield_now();
+                        }
+                    }
+                }
+                session.execute("ROLLBACK", &[]).unwrap();
+            }
+            session.disconnect();
+        })
+    };
+    auto.join().unwrap();
+    explicit.join().unwrap();
+    let catalog = db.catalog_snapshot();
+    for i in 0..ROUNDS {
+        assert!(
+            catalog.table(&format!("auto_{i}")).is_some(),
+            "autocommit table auto_{i} was absorbed/rolled back"
+        );
+        assert!(
+            catalog.table(&format!("exp_{i}")).is_none(),
+            "rolled-back table exp_{i} leaked"
+        );
+    }
+}
