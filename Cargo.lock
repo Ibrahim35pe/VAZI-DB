@@ -455,6 +455,8 @@ dependencies = [
 name = "vazi-cluster"
 version = "0.1.0"
 dependencies = [
+ "rcgen",
+ "rustls",
  "vazi-core",
  "vazi-sql",
  "vazi-types",

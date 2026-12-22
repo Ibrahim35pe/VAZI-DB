@@ -315,7 +315,13 @@ fn sync_replication_snapshot_ack_and_read_replica() {
         "CREATE TABLE items (id BIGINT PRIMARY KEY, label TEXT)",
     );
     query_ok(&primary, "INSERT INTO items VALUES (1, 'before-standby')");
-    let (code, json) = register(&primary, "standby1", &["primary_db"], "sync", "s3cret-sync-0123456789");
+    let (code, json) = register(
+        &primary,
+        "standby1",
+        &["primary_db"],
+        "sync",
+        "s3cret-sync-0123456789",
+    );
     assert_eq!(code, 201, "{}", json.to_string_compact());
     let standby = start_standby(
         standby_dir.clone(),
@@ -423,7 +429,13 @@ fn sync_standby_paused_never_acks_early_and_down_rejects_before_execute() {
         &primary,
         "CREATE TABLE t (id BIGINT PRIMARY KEY, label TEXT)",
     );
-    register(&primary, "standby1", &["primary_db"], "sync", "s3cret-down-0123456789");
+    register(
+        &primary,
+        "standby1",
+        &["primary_db"],
+        "sync",
+        "s3cret-down-0123456789",
+    );
     let standby = start_standby(
         standby_dir.clone(),
         "standby1",
@@ -501,7 +513,13 @@ fn async_lag_measured_exposed_and_audited() {
     let standby_dir = temp_dir("lag-standby");
     let primary = start_primary(primary_dir.clone(), "primary1");
     query_ok(&primary, "CREATE TABLE t (id BIGINT PRIMARY KEY)");
-    register(&primary, "standby1", &["primary_db"], "async", "s3cret-lag-0123456789");
+    register(
+        &primary,
+        "standby1",
+        &["primary_db"],
+        "async",
+        "s3cret-lag-0123456789",
+    );
     let standby = start_standby(
         standby_dir.clone(),
         "standby1",
@@ -661,7 +679,13 @@ fn per_database_isolation_and_extra_database_replication() {
     );
 
     // Standby registered for primary_db only.
-    register(&primary, "standby1", &["primary_db"], "async", "s3cret-iso-0123456789");
+    register(
+        &primary,
+        "standby1",
+        &["primary_db"],
+        "async",
+        "s3cret-iso-0123456789",
+    );
     // Raw HELLO asking for shop with a valid credential: rejected.
     let frame = raw_hello(
         primary.replication_addr().unwrap(),
@@ -710,7 +734,13 @@ fn per_database_isolation_and_extra_database_replication() {
 
     // A second standby registered for shop replicates the extra
     // database (snapshot + streaming).
-    register(&primary, "shop-standby", &["shop"], "async", "s3cret-shop-0123456789");
+    register(
+        &primary,
+        "shop-standby",
+        &["shop"],
+        "async",
+        "s3cret-shop-0123456789",
+    );
     let shop_standby = start_standby(
         shop_dir.clone(),
         "shop-standby",
@@ -895,7 +925,10 @@ fn audit_events_and_admin_only_surface() {
     for action in ["register", "connect", "sync_ack"] {
         assert!(text.contains(action), "audit missing {action}: {text}");
     }
-    assert!(!text.contains("s3cret-audit-0123456789"), "secret in audit response");
+    assert!(
+        !text.contains("s3cret-audit-0123456789"),
+        "secret in audit response"
+    );
 
     // Admin-only: unauthenticated and readonly-token requests fail.
     let (code, _) = http(
