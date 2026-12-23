@@ -495,7 +495,7 @@ fn check_backup_compat(manifest: &HashMap<String, String>) -> Result<(), String>
     let current = parse(env!("CARGO_PKG_VERSION")).expect("own version parses");
     if version > current {
         return Err(format!(
-            "backup was created by newer VAZI {version_text} but this binary is {}; upgrade VAZI before restoring it",
+            "refusing to restore: backup was created by newer VAZI {version_text} but this binary is {}; upgrade VAZI before restoring it",
             env!("CARGO_PKG_VERSION")
         ));
     }
