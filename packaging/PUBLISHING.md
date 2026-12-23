@@ -9,9 +9,8 @@ gated (manual dispatch on a `v*` tag + `publish_registries=true` +
 protected `release` environment + secrets) and fail closed.
 
 Before ANY publish:
-- [ ] Trademark/name check for "VAZI" (see
-      `docs/TRADEMARK_PRELIMINARY.md` — preliminary only, not legal
-      clearance) and per-registry name availability below.
+- [ ] Trademark/name check for "VAZI" (preliminary checks only, not
+      legal clearance) and per-registry name availability below.
 - [ ] CI green on Ibrahim's repo, including the seven SDKs, JDBC,
       ODBC compile, and the Docker job (all first-run there).
 - [ ] `python3 scripts/check-versions.py --expect <version>` passes;

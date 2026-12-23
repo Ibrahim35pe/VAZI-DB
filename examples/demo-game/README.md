@@ -108,7 +108,6 @@ HTTP API of the game server: `GET /`, `GET /api/health`,
 
 ## Friction found building this
 
-Full report: [`docs/DEVELOPER_FRICTION.md`](../../docs/DEVELOPER_FRICTION.md).
 Headlines: stale quickstart facts and a quoting trap in the migration
 docs (fixed), rows-as-arrays + `bigint` JSON crash (fixed with
 `rowsAsObjects`), no `CASE`/`ON CONFLICT`/auto-increment, migration
