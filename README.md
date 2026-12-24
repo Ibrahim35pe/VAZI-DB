@@ -26,6 +26,11 @@ ChaCha20-Poly1305, rustls).
   <img alt="Version: v3.0.0" src="https://img.shields.io/badge/version-v3.0.0-green">
   <img alt="crates.io: 17 crates" src="https://img.shields.io/badge/crates.io-17%20crates-green">
   <img alt="npm: @vazi/database" src="https://img.shields.io/badge/npm-%40vazi%2Fdatabase-green">
+  <img alt="PyPI: vazi-python" src="https://img.shields.io/badge/PyPI-vazi--python-green">
+  <img alt="Maven Central: io.github.ibrahim35pe" src="https://img.shields.io/badge/Maven%20Central-io.github.ibrahim35pe-green">
+  <img alt="pub.dev: vazi" src="https://img.shields.io/badge/pub.dev-vazi-green">
+  <img alt="Packagist: vazi/vazi-php" src="https://img.shields.io/badge/Packagist-vazi%2Fvazi--php-green">
+  <img alt="Docker Hub: ibra8y3/vazi" src="https://img.shields.io/badge/Docker%20Hub-ibra8y3%2Fvazi-green">
 </p>
 
 **[Quickstart](#quickstart)** ·
@@ -352,13 +357,48 @@ see [docs/UNIFIED_MULTIMODEL.md](docs/UNIFIED_MULTIMODEL.md):
   <a href="docs/assets/vazi-4-demo-ar.mp4"><img src="docs/assets/vazi-4-demo-ar-poster.jpg" alt="جرّب قاعدة فازي بنفسك (بالعربية، 0:30)" width="49%"></a>
 </p>
 
-All 17 Rust crates are published on **crates.io** (v0.1.0), and the
-TypeScript package is published on **npm** as
-[`@vazi/database`](https://www.npmjs.com/package/@vazi/database).
+**Vazi v3.0.0 is published** — install the server or the SDK for your
+language straight from its registry:
+
+| Channel | Package | Install |
+|---|---|---|
+| Docker Hub (server) | [`ibra8y3/vazi`](https://hub.docker.com/r/ibra8y3/vazi) | `docker pull ibra8y3/vazi:3.0.0` |
+| crates.io (Rust, 17 crates) | [`vazi-rs`](https://crates.io/crates/vazi-rs) | `cargo add vazi-rs@3.0.0` |
+| npm (TypeScript / Node.js) | [`@vazi/database`](https://www.npmjs.com/package/@vazi/database) | `npm install @vazi/database@3.0.0` |
+| PyPI (Python) | [`vazi-python`](https://pypi.org/project/vazi-python/) | `pip install vazi-python==3.0.0` |
+| Maven Central (Java) | `io.github.ibrahim35pe:vazi-java:3.0.0` | see below |
+| Maven Central (Kotlin) | `io.github.ibrahim35pe:vazi-kotlin:3.0.0` | see below |
+| Maven Central (JDBC driver) | `io.github.ibrahim35pe:vazi-jdbc:3.0.0` | see below |
+| pub.dev (Dart / Flutter) | [`vazi`](https://pub.dev/packages/vazi) | `dart pub add vazi` |
+| Packagist (PHP) | [`vazi/vazi-php`](https://packagist.org/packages/vazi/vazi-php) | `composer require vazi/vazi-php:^3.0` |
+
+Run the server with Docker (VZP on :7654, HTTP/WebSocket, Studio and
+Portal on :7655):
 
 ```bash
-cargo add vazi-rs        # Rust SDK
-npm install @vazi/database
+docker run -d --name vazi \
+  -e VAZI_ADMIN_PASSWORD='<choose-one>' \
+  -p 127.0.0.1:7654:7654 -p 127.0.0.1:7655:7655 \
+  -v vazi-data:/data \
+  ibra8y3/vazi:3.0.0
+```
+
+Java, Kotlin and JDBC come from Maven Central — Gradle:
+
+```kotlin
+implementation("io.github.ibrahim35pe:vazi-java:3.0.0")    // Java SDK
+implementation("io.github.ibrahim35pe:vazi-kotlin:3.0.0")  // Kotlin SDK
+implementation("io.github.ibrahim35pe:vazi-jdbc:3.0.0")    // JDBC driver
+```
+
+or Maven:
+
+```xml
+<dependency>
+  <groupId>io.github.ibrahim35pe</groupId>
+  <artifactId>vazi-java</artifactId>
+  <version>3.0.0</version>
+</dependency>
 ```
 
 Or build from source with a Rust toolchain:
@@ -548,17 +588,17 @@ in CI (16 jobs: Rust, every SDK, integrations, JDBC, ODBC and Docker).
 
 | Language / driver | Location | Highlights |
 |---|---|---|
-| Rust | `sdk/rust` (`vazi-rs` on crates.io) | Native client, streaming blobs, connection pooling |
-| TypeScript / Node.js | `sdk/typescript` (`@vazi/database` on npm) | Query builder, WebSocket change feed, streaming |
-| Python | `sdk/python` | DB-API 2.0, query builder, change feed |
+| Rust | [`vazi-rs` on crates.io](https://crates.io/crates/vazi-rs) (`sdk/rust`) | Native client, streaming blobs, connection pooling |
+| TypeScript / Node.js | [`@vazi/database` on npm](https://www.npmjs.com/package/@vazi/database) (`sdk/typescript`) | Query builder, WebSocket change feed, streaming |
+| Python | [`vazi-python` on PyPI](https://pypi.org/project/vazi-python/) (`sdk/python`) | DB-API 2.0, query builder, change feed |
 | Go | `sdk/go` | TLS with CA pinning |
-| Java | `sdk/java` | TLS with CA pinning |
-| Kotlin | `sdk/kotlin` | TLS with CA pinning |
-| PHP | `sdk/php` | TLS with CA pinning |
+| Java | `io.github.ibrahim35pe:vazi-java` on Maven Central (`sdk/java`) | TLS with CA pinning |
+| Kotlin | `io.github.ibrahim35pe:vazi-kotlin` on Maven Central (`sdk/kotlin`) | TLS with CA pinning |
+| PHP | [`vazi/vazi-php` on Packagist](https://packagist.org/packages/vazi/vazi-php) (`sdk/php`) | TLS with CA pinning |
 | Swift | `sdk/swift` | TLS with CA pinning |
-| Dart | `sdk/dart` | TLS with CA pinning |
+| Dart | [`vazi` on pub.dev](https://pub.dev/packages/vazi) (`sdk/dart`) | TLS with CA pinning |
 | .NET | `sdk/dotnet` | ADO.NET provider included |
-| JDBC driver | `drivers/jdbc` | Standard JDBC access |
+| JDBC driver | `io.github.ibrahim35pe:vazi-jdbc` on Maven Central (`drivers/jdbc`) | Standard JDBC access |
 | ODBC driver | `drivers/odbc` | Native C driver over VZP/1 |
 
 **Framework integrations**, tested against a real server: Express,
