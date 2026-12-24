@@ -1,0 +1,78 @@
+# Publish vazi/vazi-php to Packagist via a subtree split.
+# Packagist.org only reads composer.json at a repository root, and
+# ours lives in sdk/php, so this workflow splits sdk/php into the
+# dedicated mirror repo Ibrahim35pe/vazi-php (composer.json at its
+# root), pushes main + the version tag, and Packagist indexes it
+# from there (submit that repo on Packagist once + enable its
+# GitHub auto-update hook).
+# Runs automatically when this workflow file is uploaded to main,
+# and can also be started manually (workflow_dispatch).
+# Requires repository secret SPLIT_REPO_TOKEN: a fine-grained PAT
+# with Contents read/write on Ibrahim35pe/vazi-php only.
+# Idempotent: re-running force-pushes the same split; the tag is
+# only created if absent.
+
+name: Publish Packagist (split)
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-packagist*.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-packagist
+  cancel-in-progress: false
+
+env:
+  VAZI_PASSWORD: ci-only-throwaway-password
+
+jobs:
+  publish:
+    name: Split sdk/php to vazi-php
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Read version
+        id: check
+        run: |
+          VERSION=$(python3 -c "import json;print(json.load(open('sdk/php/composer.json'))['version'])")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Publishing vazi/vazi-php $VERSION via split repo."
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          tools: composer
+      - uses: ./.github/actions/start-vazi
+      - name: Composer install + PHPUnit (incl. live conformance)
+        working-directory: sdk/php
+        run: |
+          composer install --no-interaction --prefer-dist
+          vendor/bin/phpunit
+      - name: Split and push to Ibrahim35pe/vazi-php
+        env:
+          SPLIT_REPO_TOKEN: ${{ secrets.SPLIT_REPO_TOKEN }}
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          if [ -z "$SPLIT_REPO_TOKEN" ]; then
+            echo "::error::SPLIT_REPO_TOKEN secret is empty or missing."
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          SPLIT_SHA=$(git subtree split --prefix=sdk/php HEAD)
+          REMOTE="https://x-access-token:${SPLIT_REPO_TOKEN}@github.com/Ibrahim35pe/vazi-php.git"
+          git push --force "$REMOTE" "$SPLIT_SHA:refs/heads/main"
+          if git ls-remote --tags "$REMOTE" "refs/tags/v$VERSION" | grep -q .; then
+            echo "Tag v$VERSION already on split repo; leaving it."
+          else
+            git tag "v$VERSION" "$SPLIT_SHA"
+            git push "$REMOTE" "refs/tags/v$VERSION"
+          fi
