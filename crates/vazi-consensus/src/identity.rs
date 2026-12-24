@@ -769,10 +769,10 @@ impl IdentityRegistry {
                     let node_id: NodeId = parts[1]
                         .parse()
                         .map_err(|_| err(format!("invalid node id {:?}", parts[1])))?;
-                    let fingerprint = Fingerprint::from_hex(parts[2]).map_err(&err)?;
+                    let fingerprint = Fingerprint::from_hex(parts[2]).map_err(err)?;
                     registry
                         .register_node(node_id, fingerprint, parts.get(3).copied().unwrap_or(""))
-                        .map_err(&err)?;
+                        .map_err(err)?;
                 }
                 "client" => {
                     if !seen_version {
@@ -783,7 +783,7 @@ impl IdentityRegistry {
                             "expected: client <name> <sha256-hex> write|readonly".into()
                         ));
                     }
-                    let fingerprint = Fingerprint::from_hex(parts[2]).map_err(&err)?;
+                    let fingerprint = Fingerprint::from_hex(parts[2]).map_err(err)?;
                     let can_write = match parts[3] {
                         "write" => true,
                         "readonly" => false,
@@ -795,7 +795,7 @@ impl IdentityRegistry {
                     };
                     registry
                         .register_client(parts[1], fingerprint, can_write)
-                        .map_err(&err)?;
+                        .map_err(err)?;
                 }
                 other => {
                     return Err(err(format!("unknown directive {other:?}")));
