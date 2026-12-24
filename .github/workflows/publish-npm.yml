@@ -1,0 +1,58 @@
+# Publish @vazi/database to npm.
+# Runs automatically when this workflow file is uploaded to main,
+# and can also be started manually (workflow_dispatch).
+# Requires repository secret NPM_TOKEN. Idempotent: if the version
+# in sdk/typescript/package.json is already on npm, it is skipped.
+
+name: Publish npm
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-npm*.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-npm
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish @vazi/database
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Check whether this version is already published
+        id: check
+        working-directory: sdk/typescript
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if npm view "@vazi/database@$VERSION" version >/dev/null 2>&1; then
+            echo "already=true" >> "$GITHUB_OUTPUT"
+            echo "@vazi/database@$VERSION already on npm; skipping."
+          else
+            echo "already=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Test
+        if: steps.check.outputs.already == 'false'
+        working-directory: sdk/typescript
+        run: npm test
+      - name: Publish
+        if: steps.check.outputs.already == 'false'
+        working-directory: sdk/typescript
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "::error::NPM_TOKEN secret is empty or missing."
+            exit 1
+          fi
+          npm publish --access public
