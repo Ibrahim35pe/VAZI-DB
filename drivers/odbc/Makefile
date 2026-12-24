@@ -62,8 +62,12 @@ tests/odbc_test: tests/odbc_test.c vazi_odbc.c vazi_odbc.h
 		-o $@ tests/odbc_test.c vazi_odbc.c $(TLS_LIBS)
 
 # Build the harness and run it against a throwaway vazi-server.
+# Invoke via bash explicitly: run_tests.sh is stored mode 100644 in
+# git (connector pushes do not preserve the executable bit), so a
+# fresh CI checkout cannot exec it directly ("Permission denied",
+# make exit 2 — CI #91/#92/#93).
 test: tests/odbc_test
-	./run_tests.sh
+	bash ./run_tests.sh
 
 clean:
 	rm -f libvazi_odbc.so tests/odbc_test
