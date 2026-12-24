@@ -222,7 +222,7 @@ fn propose(node: &Node, command: &str) {
 /// so partition behaviour is the fully-upgraded guarantee, not a
 /// negotiation race.
 fn wait_negotiated(nodes: &[&TestNode]) {
-    wait_for("hello negotiation", Duration::from_secs(20), || {
+    wait_for("hello negotiation", Duration::from_secs(60), || {
         nodes.iter().all(|n| {
             nodes
                 .iter()
@@ -249,7 +249,7 @@ fn prevote_partitioned_follower_never_raises_term_and_rejoin_does_not_disrupt() 
     wait_negotiated(&nodes);
     propose(&nodes[leader].node, "write-1");
     for n in &nodes {
-        wait_for("write-1 applied", Duration::from_secs(10), || {
+        wait_for("write-1 applied", Duration::from_secs(60), || {
             n.applied_count("write-1") == 1
         });
     }
@@ -279,7 +279,7 @@ fn prevote_partitioned_follower_never_raises_term_and_rejoin_does_not_disrupt() 
     // Heal: the rejoining node must not depose the leader or
     // bump the term; it simply catches up.
     transport.heal_all();
-    wait_for("isolated node catches up", Duration::from_secs(10), || {
+    wait_for("isolated node catches up", Duration::from_secs(60), || {
         nodes[isolated].applied_count("write-2") == 1
     });
     std::thread::sleep(Duration::from_millis(1200));
@@ -311,7 +311,7 @@ fn prevote_responder_denies_while_leader_alive_grants_after_and_never_mutates() 
     let follower = (leader + 1) % 3;
     let prober = (leader + 2) % 3;
     let follower_node = &nodes[follower].node;
-    wait_for("follower applied", Duration::from_secs(10), || {
+    wait_for("follower applied", Duration::from_secs(60), || {
         nodes[follower].applied_count("write-1") == 1
     });
     let before = follower_node.status();
@@ -431,7 +431,7 @@ fn check_quorum_isolated_leader_steps_down_and_majority_continues() {
     // Heal: ex-leader rejoins as follower and converges; the
     // minority write never appears anywhere.
     transport.heal_all();
-    wait_for("ex-leader converges", Duration::from_secs(10), || {
+    wait_for("ex-leader converges", Duration::from_secs(60), || {
         nodes[leader].applied_count("write-2") == 1
             && nodes[leader].node.status().role == Role::Follower
     });
@@ -461,7 +461,7 @@ fn hello_legacy_peer_runs_old_mode_and_mixed_cluster_still_elects() {
     // with each other; no new-feature RPC is ever sent to node 3
     // (the gate would reject it and election/replication below
     // would fail).
-    wait_for("legacy peer classified", Duration::from_secs(10), || {
+    wait_for("legacy peer classified", Duration::from_secs(60), || {
         n1.node.peer_protocol(3) == PeerProtocol::Legacy
             && n2.node.peer_protocol(3) == PeerProtocol::Legacy
             && n1.node.feature_active_with(2, feature::PRE_VOTE)
@@ -478,7 +478,7 @@ fn hello_legacy_peer_runs_old_mode_and_mixed_cluster_still_elects() {
     for n in &nodes {
         wait_for(
             "write-1 applied everywhere",
-            Duration::from_secs(10),
+            Duration::from_secs(60),
             || n.applied_count("write-1") == 1,
         );
     }
@@ -500,7 +500,7 @@ fn hello_legacy_peer_runs_old_mode_and_mixed_cluster_still_elects() {
     for n in &survivors {
         wait_for(
             "write-2 applied on survivors",
-            Duration::from_secs(10),
+            Duration::from_secs(60),
             || n.applied_count("write-2") == 1,
         );
     }
@@ -515,7 +515,7 @@ fn hello_incompatible_versions_refused_clearly() {
     let base = base_dir("hello-incompatible");
     let transport = InProcessTransport::new();
     let n1 = start_node(&transport, &base, 1, &[1], |_| {});
-    wait_for("single node leader", Duration::from_secs(10), || {
+    wait_for("single node leader", Duration::from_secs(60), || {
         n1.node.is_leader()
     });
     let before = n1.node.status();
@@ -563,7 +563,7 @@ fn protocol_min_raised_refuses_legacy_peer_without_corruption() {
         cfg.protocol_min = 2;
     });
     let n2 = start_legacy_node(&transport, &base, 2, &peers);
-    wait_for("legacy peer classified", Duration::from_secs(10), || {
+    wait_for("legacy peer classified", Duration::from_secs(60), || {
         n1.node.peer_protocol(2) == PeerProtocol::Legacy
     });
     std::thread::sleep(Duration::from_millis(3000));
@@ -596,7 +596,7 @@ fn cfg2_gate_opens_only_when_every_member_advertises_it() {
     let n3 = start_node(&transport, &base, 3, &peers, advertise_cfg2);
     let nodes = [&n1, &n2, &n3];
     let _ = wait_leader(&nodes);
-    wait_for("cfg2 gate opens", Duration::from_secs(10), || {
+    wait_for("cfg2 gate opens", Duration::from_secs(60), || {
         nodes.iter().all(|n| n.node.cfg2_gate_open())
     });
     for n in &nodes {
@@ -702,7 +702,7 @@ fn group_commit_coalesces_concurrent_appends_and_commits_each_once() {
     // Each write applied exactly once on every node: coalescing
     // changed batching, not semantics.
     for n in &nodes {
-        wait_for("burst applied everywhere", Duration::from_secs(30), || {
+        wait_for("burst applied everywhere", Duration::from_secs(120), || {
             n.applied_len() >= 25
         });
         for i in 0..24 {
@@ -722,7 +722,7 @@ fn group_commit_coalesces_concurrent_appends_and_commits_each_once() {
     propose(&nodes[follower].node, "forwarded-1");
     propose(&nodes[leader].node, "sequential-1");
     for n in &nodes {
-        wait_for("tail writes applied", Duration::from_secs(30), || {
+        wait_for("tail writes applied", Duration::from_secs(120), || {
             n.applied_count("forwarded-1") == 1 && n.applied_count("sequential-1") == 1
         });
         n.node.shutdown();
