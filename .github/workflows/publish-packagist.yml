@@ -38,6 +38,11 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+          # Do not leave the job token in .git/config: it is what git
+          # actually authenticates with, and it silently overrides the
+          # x-access-token URL below (the push then fails as
+          # github-actions[bot] with 403 on the mirror repo).
+          persist-credentials: false
       - name: Read version
         id: check
         run: |
