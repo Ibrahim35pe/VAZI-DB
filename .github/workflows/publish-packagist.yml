@@ -78,6 +78,9 @@ jobs:
           if git ls-remote --tags "$REMOTE" "refs/tags/v$VERSION" | grep -q .; then
             echo "Tag v$VERSION already on split repo; leaving it."
           else
-            git tag "v$VERSION" "$SPLIT_SHA"
+            # -f: checkout fetches origin's tags, so v$VERSION may already
+            # exist locally (pointing at the main-repo commit) and a plain
+            # `git tag` aborts the job with "tag already exists".
+            git tag -f "v$VERSION" "$SPLIT_SHA"
             git push "$REMOTE" "refs/tags/v$VERSION"
           fi
