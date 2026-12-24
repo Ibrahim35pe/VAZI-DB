@@ -1035,7 +1035,58 @@ int main(void) {
         check(rc == SQL_ERROR &&
                   diag_state_is(SQL_HANDLE_DBC, dbc2, "08003", 0),
               "double SQLDisconnect -> 08003");
+        /* ODBC 2.x SQLError must terminate: first call returns the
+         * record, the next returns SQL_NO_DATA (a driver manager
+         * draining SQLError otherwise loops forever). */
+        {
+            SQLCHAR state[6];
+            SQLCHAR message[512];
+            SQLINTEGER native = 0;
+            SQLSMALLINT len = 0;
+            rc = SQLError(env, dbc2, NULL, state, &native, message,
+                          (SQLSMALLINT)sizeof(message), &len);
+            check(rc == SQL_SUCCESS &&
+                      strcmp((const char *)state, "08003") == 0,
+                  "SQLError returns the diagnostic record");
+            rc = SQLError(env, dbc2, NULL, state, &native, message,
+                          (SQLSMALLINT)sizeof(message), &len);
+            check(rc == SQL_NO_DATA,
+                  "SQLError then returns SQL_NO_DATA");
+        }
         SQLFreeHandle(SQL_HANDLE_DBC, dbc2);
+    }
+
+    /* SQLConnect with a real DSN: attributes come from odbc.ini
+     * ($ODBCINI), as a driver manager passes only the DSN name. */
+    {
+        SQLHDBC dbc5 = NULL;
+        char ini_path[] = "/tmp/vazi-odbc-test-ini-XXXXXX";
+        int fd = mkstemp(ini_path);
+        FILE *ini = fd >= 0 ? fdopen(fd, "w") : NULL;
+        check(ini != NULL, "create temp odbc.ini for DSN test");
+        if (ini != NULL) {
+            fprintf(ini,
+                    "[vazi-test-dsn]\n"
+                    "Driver=VAZI\n"
+                    "Server=%s\n"
+                    "Port=%s\n"
+                    "UID=%s\n"
+                    "PWD=%s\n",
+                    host, port, user, password);
+            fclose(ini);
+            setenv("ODBCINI", ini_path, 1);
+            SQLAllocHandle(SQL_HANDLE_DBC, env, &dbc5);
+            rc = SQLConnect(dbc5, (SQLCHAR *)"vazi-test-dsn", SQL_NTS,
+                            NULL, 0, NULL, 0);
+            if (rc != SQL_SUCCESS)
+                print_diag(SQL_HANDLE_DBC, dbc5, "SQLConnect(DSN)");
+            check(rc == SQL_SUCCESS,
+                  "SQLConnect(DSN from odbc.ini)");
+            if (rc == SQL_SUCCESS) SQLDisconnect(dbc5);
+            SQLFreeHandle(SQL_HANDLE_DBC, dbc5);
+            unsetenv("ODBCINI");
+            remove(ini_path);
+        }
     }
 
     /* Wrong password and unreachable server diagnostics. */

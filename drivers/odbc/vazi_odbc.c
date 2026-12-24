@@ -80,12 +80,18 @@ typedef struct VzDiag {
     char state[6];
     char message[512];
     SQLINTEGER native; /* VAZI error code when the server sent one */
+    /* ODBC 2.x SQLError cursor: SQLError returns successive
+     * records and must end with SQL_NO_DATA, or a driver manager
+     * in ODBC 2 mode (unixODBC/isql) loops on it forever. Reset
+     * whenever a new diagnostic is set or cleared. */
+    int sqleerror_returned;
 } VzDiag;
 
 static void diag_clear(VzDiag *d) {
     memcpy(d->state, "00000", 6);
     d->message[0] = '\0';
     d->native = 0;
+    d->sqleerror_returned = 0;
 }
 
 static void diag_set(VzDiag *d, const char *state, SQLINTEGER native,
@@ -93,6 +99,7 @@ static void diag_set(VzDiag *d, const char *state, SQLINTEGER native,
     va_list ap;
     memcpy(d->state, state, 6);
     d->native = native;
+    d->sqleerror_returned = 0;
     va_start(ap, fmt);
     vsnprintf(d->message, sizeof(d->message), fmt, ap);
     va_end(ap);
@@ -5709,6 +5716,100 @@ SQLRETURN SQL_API SQLDriverConnect(SQLHDBC connection_handle,
     return rc;
 }
 
+/* DSN lookup for SQLConnect: a driver manager passes only the DSN
+ * name, so the driver must read the DSN's attributes (Server, Port,
+ * Database, UID, PWD, SSLMODE, ...) from odbc.ini itself — the
+ * unixODBC convention is $ODBCINI, then $ODBCSYSINI/odbc.ini, then
+ * ~/.odbc.ini, then /etc/odbc.ini. Returns 1 and fills params when
+ * a matching section with attributes beyond Driver= was found. */
+static int dsn_lookup_in_file(const char *path, const char *dsn,
+                              VzConnParams *params) {
+    FILE *f;
+    char line[1024];
+    int in_section = 0;
+    int found = 0;
+    VzBuf cs;
+    if (path == NULL || path[0] == '\0') return 0;
+    f = fopen(path, "r");
+    if (f == NULL) return 0;
+    buf_init(&cs);
+    while (fgets(line, sizeof(line), f) != NULL) {
+        char *p = line;
+        char *end;
+        while (*p == ' ' || *p == '\t') p++;
+        end = p + strlen(p);
+        while (end > p &&
+               (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ' ||
+                end[-1] == '\t'))
+            *--end = '\0';
+        if (*p == '\0' || *p == ';' || *p == '#') continue;
+        if (*p == '[') {
+            char *close = strchr(p, ']');
+            in_section = 0;
+            if (close != NULL) {
+                *close = '\0';
+                in_section = vz_strcasecmp(p + 1, dsn) == 0;
+                if (in_section) found = 1;
+            }
+            continue;
+        }
+        if (!in_section) continue;
+        {
+            char *eq = strchr(p, '=');
+            char *key_end;
+            const char *value;
+            if (eq == NULL) continue;
+            key_end = eq;
+            while (key_end > p &&
+                   (key_end[-1] == ' ' || key_end[-1] == '\t'))
+                key_end--;
+            value = eq + 1;
+            while (*value == ' ' || *value == '\t') value++;
+            /* Driver= names this driver; not a connection attribute. */
+            if ((size_t)(key_end - p) == 6 &&
+                vz_strncasecmp(p, "Driver", 6) == 0)
+                continue;
+            buf_put(&cs, p, (size_t)(key_end - p));
+            buf_put(&cs, "={", 2);
+            for (; *value != '\0'; value++) {
+                if (*value == '}') buf_u8(&cs, '}');
+                buf_u8(&cs, (unsigned char)*value);
+            }
+            buf_put(&cs, "};", 2);
+        }
+    }
+    fclose(f);
+    if (!found || cs.len == 0 || cs.oom) {
+        buf_free(&cs);
+        return 0;
+    }
+    buf_u8(&cs, 0);
+    if (!parse_connection_string((const char *)cs.data, params)) {
+        buf_free(&cs);
+        return 0;
+    }
+    buf_free(&cs);
+    if (params->dsn == NULL) params->dsn = vz_strdup(dsn);
+    return 1;
+}
+
+static int dsn_lookup(const char *dsn, VzConnParams *params) {
+    const char *odbcini = getenv("ODBCINI");
+    const char *sysini = getenv("ODBCSYSINI");
+    const char *home = getenv("HOME");
+    char path[1024];
+    if (dsn_lookup_in_file(odbcini, dsn, params)) return 1;
+    if (sysini != NULL && sysini[0] != '\0') {
+        snprintf(path, sizeof(path), "%s/odbc.ini", sysini);
+        if (dsn_lookup_in_file(path, dsn, params)) return 1;
+    }
+    if (home != NULL && home[0] != '\0') {
+        snprintf(path, sizeof(path), "%s/.odbc.ini", home);
+        if (dsn_lookup_in_file(path, dsn, params)) return 1;
+    }
+    return dsn_lookup_in_file("/etc/odbc.ini", dsn, params);
+}
+
 SQLRETURN SQL_API SQLConnect(SQLHDBC connection_handle,
                              SQLCHAR *server_name, SQLSMALLINT name_length1,
                              SQLCHAR *user_name, SQLSMALLINT name_length2,
@@ -5734,10 +5835,14 @@ SQLRETURN SQL_API SQLConnect(SQLHDBC connection_handle,
             diag_set(&dbc->diag, "HY001", 0, "out of memory");
             return SQL_ERROR;
         }
+    } else if (server != NULL && server[0] != '\0' &&
+               dsn_lookup(server, &params)) {
+        /* Real DSN: attributes read from odbc.ini (a driver manager
+         * passes only the DSN name to SQLConnect). Explicit
+         * user/password arguments below still override the DSN. */
     } else if (server != NULL && server[0] != '\0') {
-        /* Treat the DSN argument as a host name, optionally host:port.
-         * (When a driver manager resolves a real DSN it passes the
-         * DSN's attributes to SQLDriverConnect instead.) */
+        /* No such DSN: treat the argument as a host name,
+         * optionally host:port. */
         const char *colon = strrchr(server, ':');
         params.dsn = vz_strdup(server);
         if (colon != NULL && colon != server) {
@@ -8336,19 +8441,36 @@ SQLRETURN SQL_API SQLError(SQLHENV environment_handle,
                            SQLINTEGER *native_error_ptr,
                            SQLCHAR *message_text, SQLSMALLINT buffer_length,
                            SQLSMALLINT *text_length_ptr) {
-    if (statement_handle != NULL)
-        return SQLGetDiagRec(SQL_HANDLE_STMT, statement_handle, 1,
-                             sqlstate, native_error_ptr, message_text,
+    /* Single diagnostic record per handle: first call returns it,
+     * subsequent calls return SQL_NO_DATA until a new diagnostic
+     * is set. Returning the record forever hangs driver managers
+     * that drain SQLError in a loop (unixODBC/isql, CI #91). */
+    {
+        SQLSMALLINT type;
+        SQLHANDLE handle;
+        VzDiag *diag;
+        if (statement_handle != NULL) {
+            type = SQL_HANDLE_STMT;
+            handle = statement_handle;
+        } else if (connection_handle != NULL) {
+            type = SQL_HANDLE_DBC;
+            handle = connection_handle;
+        } else if (environment_handle != NULL) {
+            type = SQL_HANDLE_ENV;
+            handle = environment_handle;
+        } else {
+            return SQL_INVALID_HANDLE;
+        }
+        diag = diag_for_handle(type, handle);
+        if (diag == NULL) return SQL_INVALID_HANDLE;
+        if (diag->sqleerror_returned ||
+            strcmp(diag->state, "00000") == 0)
+            return SQL_NO_DATA;
+        diag->sqleerror_returned = 1;
+        return SQLGetDiagRec(type, handle, 1, sqlstate,
+                             native_error_ptr, message_text,
                              buffer_length, text_length_ptr);
-    if (connection_handle != NULL)
-        return SQLGetDiagRec(SQL_HANDLE_DBC, connection_handle, 1,
-                             sqlstate, native_error_ptr, message_text,
-                             buffer_length, text_length_ptr);
-    if (environment_handle != NULL)
-        return SQLGetDiagRec(SQL_HANDLE_ENV, environment_handle, 1,
-                             sqlstate, native_error_ptr, message_text,
-                             buffer_length, text_length_ptr);
-    return SQL_INVALID_HANDLE;
+    }
 }
 
 /* ------------------------------------------------------------------ */

@@ -41,9 +41,21 @@ endif
 all: libvazi_odbc.so
 	@echo "built with $(ODBC_NOTE); $(TLS_NOTE)"
 
+# -Bsymbolic (Linux/GNU ld): bind the driver's internal calls to
+# its own SQL* entry points. Without it, when a driver manager
+# (unixODBC/isql) dlopens the driver into a process that already
+# has libodbc loaded, internal calls such as SQLAllocConnect ->
+# SQLAllocHandle interpose to the driver manager's symbols and
+# fail with IM005 (seen in CI #91's isql smoke test).
+ifeq ($(shell uname -s),Linux)
+SYMBOLIC := -Wl,-Bsymbolic
+else
+SYMBOLIC :=
+endif
+
 libvazi_odbc.so: vazi_odbc.c vazi_odbc.h
 	$(CC) $(STD) $(CFLAGS) $(WARN) -fPIC -shared $(ODBC_INCLUDE) \
-		$(TLS_CFLAGS) -o $@ vazi_odbc.c $(TLS_LIBS)
+		$(TLS_CFLAGS) $(SYMBOLIC) -o $@ vazi_odbc.c $(TLS_LIBS)
 
 tests/odbc_test: tests/odbc_test.c vazi_odbc.c vazi_odbc.h
 	$(CC) $(STD) $(CFLAGS) $(WARN) $(ODBC_INCLUDE) $(TLS_CFLAGS) \

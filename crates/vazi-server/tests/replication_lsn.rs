@@ -264,9 +264,13 @@ fn wait_connected(primary: &ServerHandle, standby_id: &str) {
 }
 
 fn wait_rows(handle: &ServerHandle, sql: &str, needle: &str) {
+    wait_rows_timeout(handle, sql, needle, Duration::from_secs(30));
+}
+
+fn wait_rows_timeout(handle: &ServerHandle, sql: &str, needle: &str, timeout: Duration) {
     wait_until(
         &format!("rows containing {needle:?} for {sql:?}"),
-        Duration::from_secs(30),
+        timeout,
         || {
             let (code, json) = query(handle, sql);
             code == 200 && rows_text(&json).contains(needle)
@@ -813,7 +817,7 @@ fn snapshot_send_does_not_block_writes_loopback() {
 
     // A real standby now snapshot-syncs and sees the row written
     // during the earlier snapshot transmission.
-    wait_until("raw standby disconnected", Duration::from_secs(10), || {
+    wait_until("raw standby disconnected", Duration::from_secs(30), || {
         status(&primary)
             .get("standbys")
             .and_then(|s| s.as_array())
@@ -830,10 +834,14 @@ fn snapshot_send_does_not_block_writes_loopback() {
         primary.replication_addr().unwrap(),
         "s3cret-raw-0123456789abcdef",
     );
-    wait_rows(
+    // Snapshot install of the ~32 MiB dump takes tens of seconds
+    // on a loaded runner (measured ~41s locally); the 30s default
+    // wait_rows deadline flakes here (CI #91). Assertions unchanged.
+    wait_rows_timeout(
         &standby,
         "SELECT payload FROM big WHERE id = 999999",
         "during-snapshot",
+        Duration::from_secs(120),
     );
     // And streaming continues after the snapshot LSN.
     query_ok(
