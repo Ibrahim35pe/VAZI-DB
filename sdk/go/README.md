@@ -1,3 +1,7 @@
+> **Version 3 module path:** the v3 line is published from `sdk/go/v3`
+> (`github.com/Ibrahim35pe/VAZI-DB/sdk/go/v3`); this directory is the pre-v3
+> module and is kept unchanged.
+
 # Vazi DB Go SDK — UNTESTED-NO-TOOLCHAIN
 
 > **Status: UNTESTED-NO-TOOLCHAIN.** This is source-complete VZP/1
