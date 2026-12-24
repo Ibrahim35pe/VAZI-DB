@@ -9,3 +9,8 @@ SERVER = 127.0.0.1
 PORT = 7654
 # DATABASE = vazi
 # UID = admin
+# TLS (optional; certificate + hostname verification, no
+# skip-verify): pin the server CA / self-signed cert.pem.
+# SSLMODE = require
+# SSLCA = /path/to/ca.pem
+# SSLSERVERNAME = db.example.com

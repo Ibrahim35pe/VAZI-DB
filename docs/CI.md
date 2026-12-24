@@ -24,7 +24,7 @@ the Docker image.
 | `sdk-swift` | `swift test` including live-server conformance, with OpenSSL headers for TLS on Linux |
 | `sdk-dart` | `dart analyze` and `dart test`, including live-server conformance |
 | `jdbc` | Driver compile, registration and live tests via Maven |
-| `odbc` | Compile against real unixODBC headers and verify the exported symbols |
+| `odbc` | Build against real unixODBC + OpenSSL headers, run the full live test harness (plaintext + TLS-required servers), and smoke-test through the unixODBC driver manager (`isql`) |
 | `docker` | Image build, container start, `/v1/health` readiness, authenticated REST create/insert/select smoke test, Compose validation, Studio and demo-game image builds |
 
 ### Live-server conformance

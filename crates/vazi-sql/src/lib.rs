@@ -3215,6 +3215,177 @@ impl Session {
                     message: String::new(),
                 })
             }
+            Statement::ShowIndexes(table) => {
+                // Index metadata straight from the catalog (one row
+                // per key column; expression indexes report a NULL
+                // column with the expression text). row_count comes
+                // from ANALYZE statistics and is NULL until ANALYZE
+                // has run — never invented. Added for ODBC
+                // SQLStatistics; equally usable from any client.
+                let catalog = self.session_catalog();
+                let filter_id = match &table {
+                    Some(name) => Some(
+                        catalog
+                            .table(name)
+                            .ok_or_else(|| {
+                                VaziError::new(
+                                    ErrorCode::UndefinedTable,
+                                    format!("table {name} does not exist"),
+                                )
+                            })?
+                            .id,
+                    ),
+                    None => None,
+                };
+                let mut rows: Vec<Vec<Value>> = Vec::new();
+                let mut indexes: Vec<&vazi_catalog::IndexDef> = catalog
+                    .indexes
+                    .iter()
+                    .filter(|ix| filter_id.map(|id| ix.table_id == id).unwrap_or(true))
+                    .collect();
+                indexes.sort_by(|a, b| {
+                    let ta = catalog
+                        .table_by_id(a.table_id)
+                        .map(|t| t.name.as_str())
+                        .unwrap_or("");
+                    let tb = catalog
+                        .table_by_id(b.table_id)
+                        .map(|t| t.name.as_str())
+                        .unwrap_or("");
+                    ta.cmp(tb).then_with(|| a.name.cmp(&b.name))
+                });
+                for ix in indexes {
+                    let table_def = catalog.table_by_id(ix.table_id);
+                    let table_name = table_def.map(|t| t.name.clone()).unwrap_or_default();
+                    let row_count = catalog
+                        .table_stats
+                        .iter()
+                        .find(|st| st.table_id == ix.table_id)
+                        .map(|st| Value::Int64(st.row_count as i64))
+                        .unwrap_or(Value::Null);
+                    if ix.expression_sql.is_some() {
+                        rows.push(vec![
+                            Value::Text(table_name),
+                            Value::Text(ix.name.clone()),
+                            Value::Bool(ix.unique),
+                            Value::Null,
+                            Value::Int64(1),
+                            Value::Text(ix.expression_sql.clone().unwrap_or_default()),
+                            ix.predicate_sql
+                                .clone()
+                                .map(Value::Text)
+                                .unwrap_or(Value::Null),
+                            row_count,
+                        ]);
+                        continue;
+                    }
+                    for (i, field_id) in ix.field_ids.iter().enumerate() {
+                        let column_name = table_def
+                            .and_then(|t| t.column_by_field(*field_id))
+                            .map(|c| c.name.clone());
+                        rows.push(vec![
+                            Value::Text(table_name.clone()),
+                            Value::Text(ix.name.clone()),
+                            Value::Bool(ix.unique),
+                            column_name.map(Value::Text).unwrap_or(Value::Null),
+                            Value::Int64(i as i64 + 1),
+                            Value::Null,
+                            ix.predicate_sql
+                                .clone()
+                                .map(Value::Text)
+                                .unwrap_or(Value::Null),
+                            row_count.clone(),
+                        ]);
+                    }
+                }
+                Ok(QueryResult {
+                    columns: [
+                        "table",
+                        "index",
+                        "unique",
+                        "column",
+                        "seq",
+                        "expression",
+                        "predicate",
+                        "row_count",
+                    ]
+                    .iter()
+                    .map(|c| c.to_string())
+                    .collect(),
+                    rows_affected: rows.len() as u64,
+                    rows,
+                    message: String::new(),
+                })
+            }
+            Statement::ShowForeignKeys(table) => {
+                // Foreign-key metadata straight from the catalog (one
+                // row per key column pair). Added for ODBC
+                // SQLForeignKeys; equally usable from any client.
+                let catalog = self.session_catalog();
+                let filter_id = match &table {
+                    Some(name) => Some(
+                        catalog
+                            .table(name)
+                            .ok_or_else(|| {
+                                VaziError::new(
+                                    ErrorCode::UndefinedTable,
+                                    format!("table {name} does not exist"),
+                                )
+                            })?
+                            .id,
+                    ),
+                    None => None,
+                };
+                let mut rows: Vec<Vec<Value>> = Vec::new();
+                let mut tables: Vec<&vazi_catalog::TableDef> = catalog
+                    .tables
+                    .iter()
+                    .filter(|t| filter_id.map(|id| t.id == id).unwrap_or(true))
+                    .collect();
+                tables.sort_by(|a, b| a.name.cmp(&b.name));
+                for t in tables {
+                    for fk in &t.foreign_keys {
+                        let ref_table = catalog.table_by_id(fk.ref_table_id);
+                        let ref_name = ref_table.map(|rt| rt.name.clone()).unwrap_or_default();
+                        for (i, (col_id, ref_id)) in
+                            fk.columns.iter().zip(fk.ref_columns.iter()).enumerate()
+                        {
+                            let column_name = t.column_by_field(*col_id).map(|c| c.name.clone());
+                            let ref_column = ref_table
+                                .and_then(|rt| rt.column_by_field(*ref_id))
+                                .map(|c| c.name.clone());
+                            rows.push(vec![
+                                Value::Text(t.name.clone()),
+                                Value::Text(fk.name.clone()),
+                                column_name.map(Value::Text).unwrap_or(Value::Null),
+                                Value::Int64(i as i64 + 1),
+                                Value::Text(ref_name.clone()),
+                                ref_column.map(Value::Text).unwrap_or(Value::Null),
+                                Value::Text(fk.on_delete.as_str().to_string()),
+                                Value::Text(fk.on_update.as_str().to_string()),
+                            ]);
+                        }
+                    }
+                }
+                Ok(QueryResult {
+                    columns: [
+                        "table",
+                        "constraint",
+                        "column",
+                        "seq",
+                        "ref_table",
+                        "ref_column",
+                        "on_delete",
+                        "on_update",
+                    ]
+                    .iter()
+                    .map(|c| c.to_string())
+                    .collect(),
+                    rows_affected: rows.len() as u64,
+                    rows,
+                    message: String::new(),
+                })
+            }
             Statement::Describe(name) => {
                 let catalog = self.session_catalog();
                 if catalog.table(&name).is_none() {

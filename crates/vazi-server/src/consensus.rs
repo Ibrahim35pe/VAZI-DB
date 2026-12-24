@@ -651,6 +651,8 @@ pub(crate) fn classify(stmt: &Statement, router: &RouterState) -> Class {
         | Statement::ShowSchemas
         | Statement::ShowPolicies(_)
         | Statement::ShowFunctions
+        | Statement::ShowIndexes(_)
+        | Statement::ShowForeignKeys(_)
         | Statement::Describe(_) => Class::Local { barrier: true },
         // A procedure body can write: CALL is a replicated write
         // (refused on a replication standby), never local-only.

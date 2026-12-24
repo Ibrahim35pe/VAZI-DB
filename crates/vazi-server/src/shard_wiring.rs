@@ -1304,7 +1304,10 @@ fn classify(stmt: &Statement, router: &ShardRouter) -> Target {
                 Target::Local
             }
         }
-        Statement::Analyze(Some(table)) | Statement::ShowStats(Some(table)) => {
+        Statement::Analyze(Some(table))
+        | Statement::ShowStats(Some(table))
+        | Statement::ShowIndexes(Some(table))
+        | Statement::ShowForeignKeys(Some(table)) => {
             if declared(table) {
                 reject_ref(table, "ANALYZE/SHOW STATS")
             } else {

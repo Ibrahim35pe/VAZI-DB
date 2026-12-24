@@ -5,6 +5,14 @@
 # include/ so the driver and its direct-API test harness can still be
 # built and tested. Production builds should install unixODBC dev
 # headers (Debian/Ubuntu: unixodbc-dev) and a driver manager.
+#
+# TLS: when the OpenSSL headers are present (/usr/include/openssl/
+# ssl.h, Debian/Ubuntu: libssl-dev) the driver is built with TLS
+# support (SSLMODE/SSLCA connection keys, certificate + hostname
+# verification, no skip-verify) and linked against libssl/libcrypto.
+# Force with VAZI_ODBC_TLS=1 or disable with VAZI_ODBC_TLS=0. A build
+# without TLS refuses TLS connection strings instead of falling back
+# to plaintext.
 
 CC ?= cc
 CFLAGS ?= -O2 -g
@@ -19,16 +27,27 @@ ODBC_INCLUDE :=
 ODBC_NOTE := system ODBC headers
 endif
 
+VAZI_ODBC_TLS ?= $(if $(wildcard /usr/include/openssl/ssl.h),1,0)
+ifeq ($(VAZI_ODBC_TLS),1)
+TLS_CFLAGS := -DVAZI_ODBC_HAVE_OPENSSL
+TLS_LIBS := -lssl -lcrypto
+TLS_NOTE := TLS via OpenSSL
+else
+TLS_CFLAGS :=
+TLS_LIBS :=
+TLS_NOTE := no TLS (OpenSSL headers not found or VAZI_ODBC_TLS=0)
+endif
+
 all: libvazi_odbc.so
-	@echo "built with $(ODBC_NOTE)"
+	@echo "built with $(ODBC_NOTE); $(TLS_NOTE)"
 
 libvazi_odbc.so: vazi_odbc.c vazi_odbc.h
 	$(CC) $(STD) $(CFLAGS) $(WARN) -fPIC -shared $(ODBC_INCLUDE) \
-		-o $@ vazi_odbc.c
+		$(TLS_CFLAGS) -o $@ vazi_odbc.c $(TLS_LIBS)
 
 tests/odbc_test: tests/odbc_test.c vazi_odbc.c vazi_odbc.h
-	$(CC) $(STD) $(CFLAGS) $(WARN) $(ODBC_INCLUDE) \
-		-o $@ tests/odbc_test.c vazi_odbc.c
+	$(CC) $(STD) $(CFLAGS) $(WARN) $(ODBC_INCLUDE) $(TLS_CFLAGS) \
+		-o $@ tests/odbc_test.c vazi_odbc.c $(TLS_LIBS)
 
 # Build the harness and run it against a throwaway vazi-server.
 test: tests/odbc_test

@@ -128,6 +128,97 @@ extern "C" {
 #define SQL_CONVERT_LONGVARBINARY 71
 #define SQL_CONVERT_GUID 173
 
+/* Catalog-function constants (standard ODBC values). */
+#define SQL_INDEX_UNIQUE 0
+#define SQL_INDEX_ALL 1
+#define SQL_TABLE_STAT 0
+#define SQL_INDEX_CLUSTERED 1
+#define SQL_INDEX_HASHED 2
+#define SQL_INDEX_OTHER 3
+#define SQL_BEST_ROWID 1
+#define SQL_ROWVER 2
+#define SQL_SCOPE_CURROW 0
+#define SQL_SCOPE_TRANSACTION 1
+#define SQL_SCOPE_SESSION 2
+#define SQL_PC_UNKNOWN 0
+#define SQL_PC_NOT_PSEUDO 1
+#define SQL_PC_PSEUDO 2
+#define SQL_CASCADE 0
+#define SQL_RESTRICT 1
+#define SQL_SET_NULL 2
+#define SQL_NO_ACTION 3
+#define SQL_SET_DEFAULT 4
+#define SQL_PT_UNKNOWN 0
+#define SQL_PT_PROCEDURE 1
+#define SQL_PT_FUNCTION 2
+#define SQL_IS_GRANTABLE 1
+#define SQL_NOSCAN_OFF 0
+#define SQL_NOSCAN_ON 1
+#define SQL_IS_NOT_GRANTABLE 0
+
+/* SQLGetInfo function-capability bits (standard ODBC values). */
+#define SQL_FN_STR_CONCAT 0x00000001L
+#define SQL_FN_STR_INSERT 0x00000002L
+#define SQL_FN_STR_LEFT 0x00000004L
+#define SQL_FN_STR_LTRIM 0x00000008L
+#define SQL_FN_STR_LENGTH 0x00000010L
+#define SQL_FN_STR_LOCATE 0x00000020L
+#define SQL_FN_STR_LCASE 0x00000040L
+#define SQL_FN_STR_REPEAT 0x00000080L
+#define SQL_FN_STR_REPLACE 0x00000100L
+#define SQL_FN_STR_RIGHT 0x00000200L
+#define SQL_FN_STR_RTRIM 0x00000400L
+#define SQL_FN_STR_SUBSTRING 0x00000800L
+#define SQL_FN_STR_UCASE 0x00001000L
+#define SQL_FN_STR_SPACE 0x00040000L
+#define SQL_FN_NUM_ABS 0x00000001L
+#define SQL_FN_NUM_CEILING 0x00000020L
+#define SQL_FN_NUM_EXP 0x00000100L
+#define SQL_FN_NUM_FLOOR 0x00000200L
+#define SQL_FN_NUM_LOG 0x00000400L
+#define SQL_FN_NUM_LOG10 0x00000800L
+#define SQL_FN_NUM_MOD 0x00001000L
+#define SQL_FN_NUM_PI 0x00020000L
+#define SQL_FN_NUM_POWER 0x00200000L
+#define SQL_FN_NUM_ROUND 0x00400000L
+#define SQL_FN_NUM_SIGN 0x00002000L
+#define SQL_FN_NUM_SQRT 0x00008000L
+#define SQL_FN_NUM_TRUNCATE 0x00800000L
+#define SQL_FN_TD_CURDATE 0x00000001L
+#define SQL_FN_TD_CURTIME 0x00000002L
+#define SQL_FN_TD_DAYOFMONTH 0x00000008L
+#define SQL_FN_TD_DAYOFWEEK 0x00000010L
+#define SQL_FN_TD_DAYOFYEAR 0x00000020L
+#define SQL_FN_TD_HOUR 0x00000040L
+#define SQL_FN_TD_MINUTE 0x00000080L
+#define SQL_FN_TD_MONTH 0x00000100L
+#define SQL_FN_TD_NOW 0x00000400L
+#define SQL_FN_TD_QUARTER 0x00000800L
+#define SQL_FN_TD_SECOND 0x00001000L
+#define SQL_FN_TD_TIMESTAMPADD 0x00002000L
+#define SQL_FN_TD_TIMESTAMPDIFF 0x00004000L
+#define SQL_FN_TD_WEEK 0x00008000L
+#define SQL_FN_TD_YEAR 0x00010000L
+#define SQL_FN_SYS_DBNAME 0x00000002L
+#define SQL_FN_SYS_IFNULL 0x00000004L
+#define SQL_FN_SYS_USERNAME 0x00000001L
+#define SQL_FN_CVT_CONVERT 0x00000001L
+#define SQL_FN_TSI_SECOND 0x00000002L
+#define SQL_FN_TSI_MINUTE 0x00000004L
+#define SQL_FN_TSI_HOUR 0x00000008L
+#define SQL_FN_TSI_DAY 0x00000010L
+#define SQL_FN_TSI_WEEK 0x00000020L
+#define SQL_FN_TSI_MONTH 0x00000040L
+#define SQL_FN_TSI_QUARTER 0x00000080L
+#define SQL_FN_TSI_YEAR 0x00000100L
+#define SQL_OJ_LEFT 0x00000001L
+#define SQL_OJ_RIGHT 0x00000002L
+#define SQL_OJ_FULL 0x00000004L
+#define SQL_OJ_NESTED 0x00000008L
+#define SQL_OJ_NOT_ORDERED 0x00000010L
+#define SQL_OJ_INNER 0x00000020L
+#define SQL_OJ_ALL_COMPARISON_OPS 0x00000040L
+
 /* SQLGetInfo values */
 #define SQL_CB_DELETE 0
 #define SQL_CB_CLOSE 1
@@ -484,6 +575,69 @@ SQLRETURN SQL_API SQLPrimaryKeysW(SQLHSTMT statement_handle,
                                   SQLSMALLINT name_length2,
                                   SQLWCHAR *table_name,
                                   SQLSMALLINT name_length3);
+SQLRETURN SQL_API SQLStatisticsW(SQLHSTMT statement_handle,
+                                 SQLWCHAR *catalog_name,
+                                 SQLSMALLINT name_length1,
+                                 SQLWCHAR *schema_name,
+                                 SQLSMALLINT name_length2,
+                                 SQLWCHAR *table_name,
+                                 SQLSMALLINT name_length3,
+                                 SQLUSMALLINT unique, SQLUSMALLINT reserved);
+SQLRETURN SQL_API SQLSpecialColumnsW(SQLHSTMT statement_handle,
+                                     SQLUSMALLINT identifier_type,
+                                     SQLWCHAR *catalog_name,
+                                     SQLSMALLINT name_length1,
+                                     SQLWCHAR *schema_name,
+                                     SQLSMALLINT name_length2,
+                                     SQLWCHAR *table_name,
+                                     SQLSMALLINT name_length3,
+                                     SQLUSMALLINT scope,
+                                     SQLUSMALLINT nullable);
+SQLRETURN SQL_API SQLForeignKeysW(SQLHSTMT statement_handle,
+                                  SQLWCHAR *pk_catalog_name,
+                                  SQLSMALLINT name_length1,
+                                  SQLWCHAR *pk_schema_name,
+                                  SQLSMALLINT name_length2,
+                                  SQLWCHAR *pk_table_name,
+                                  SQLSMALLINT name_length3,
+                                  SQLWCHAR *fk_catalog_name,
+                                  SQLSMALLINT name_length4,
+                                  SQLWCHAR *fk_schema_name,
+                                  SQLSMALLINT name_length5,
+                                  SQLWCHAR *fk_table_name,
+                                  SQLSMALLINT name_length6);
+SQLRETURN SQL_API SQLProceduresW(SQLHSTMT statement_handle,
+                                 SQLWCHAR *catalog_name,
+                                 SQLSMALLINT name_length1,
+                                 SQLWCHAR *schema_name,
+                                 SQLSMALLINT name_length2,
+                                 SQLWCHAR *proc_name,
+                                 SQLSMALLINT name_length3);
+SQLRETURN SQL_API SQLProcedureColumnsW(SQLHSTMT statement_handle,
+                                       SQLWCHAR *catalog_name,
+                                       SQLSMALLINT name_length1,
+                                       SQLWCHAR *schema_name,
+                                       SQLSMALLINT name_length2,
+                                       SQLWCHAR *proc_name,
+                                       SQLSMALLINT name_length3,
+                                       SQLWCHAR *column_name,
+                                       SQLSMALLINT name_length4);
+SQLRETURN SQL_API SQLTablePrivilegesW(SQLHSTMT statement_handle,
+                                      SQLWCHAR *catalog_name,
+                                      SQLSMALLINT name_length1,
+                                      SQLWCHAR *schema_name,
+                                      SQLSMALLINT name_length2,
+                                      SQLWCHAR *table_name,
+                                      SQLSMALLINT name_length3);
+SQLRETURN SQL_API SQLColumnPrivilegesW(SQLHSTMT statement_handle,
+                                       SQLWCHAR *catalog_name,
+                                       SQLSMALLINT name_length1,
+                                       SQLWCHAR *schema_name,
+                                       SQLSMALLINT name_length2,
+                                       SQLWCHAR *table_name,
+                                       SQLSMALLINT name_length3,
+                                       SQLWCHAR *column_name,
+                                       SQLSMALLINT name_length4);
 
 #ifdef __cplusplus
 }

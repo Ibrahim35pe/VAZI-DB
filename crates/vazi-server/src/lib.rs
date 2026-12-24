@@ -3198,6 +3198,8 @@ fn required_role(stmt: &Statement) -> Role {
         | Statement::ShowSchemas
         | Statement::ShowPolicies(_)
         | Statement::ShowFunctions
+        | Statement::ShowIndexes(_)
+        | Statement::ShowForeignKeys(_)
         | Statement::ShowStats(_) => Role::ReadOnly,
     }
 }

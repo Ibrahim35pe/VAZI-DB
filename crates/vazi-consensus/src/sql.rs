@@ -148,6 +148,8 @@ pub fn validate_write(sql: &str) -> Result<(), String> {
         | Statement::ShowTriggers
         | Statement::ShowGrants(_)
         | Statement::ShowConfig(_)
+        | Statement::ShowIndexes(_)
+        | Statement::ShowForeignKeys(_)
         | Statement::Describe(_)
         | Statement::SetConfig { .. }
         | Statement::SetIsolation(_)
@@ -181,6 +183,8 @@ pub fn validate_read(sql: &str) -> Result<(), String> {
         Statement::Select(_)
         | Statement::ShowTables
         | Statement::ShowTriggers
+        | Statement::ShowIndexes(_)
+        | Statement::ShowForeignKeys(_)
         | Statement::Describe(_) => Ok(()),
         _ => Err("only SELECT reads are supported on the consensus read path".to_string()),
     }

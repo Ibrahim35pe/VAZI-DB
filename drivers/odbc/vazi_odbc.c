@@ -1,9 +1,15 @@
 /* VAZI ODBC driver — ODBC 3.x C API over the VZP/1 wire protocol.
  *
  * Implementation notes (see README.md for the support matrix):
- * - Plain TCP (POSIX sockets; Winsock guards for Windows builds).
- *   No TLS: run on loopback or a trusted network only, exactly like
- *   the other VZP/1 clients without a CA bundle configured.
+ * - TCP (POSIX sockets; Winsock guards for Windows builds), with
+ *   optional TLS via OpenSSL when built with VAZI_ODBC_HAVE_OPENSSL
+ *   (the Makefile enables it when the OpenSSL headers are present).
+ *   TLS is implicit (handshake right after TCP connect, like the
+ *   other VZP/1 SDKs), always verifies the certificate chain and —
+ *   except in explicit SSLMODE=verify-ca — the host name, and has
+ *   no skip-verify mode. Requesting TLS in a build without OpenSSL
+ *   fails the connect; it never falls back to plaintext. Without
+ *   TLS, run on loopback or a trusted network only.
  * - One connection handle = one VZP/1 session. Statements on the same
  *   connection share the socket; a per-connection mutex serialises
  *   wire access so different statement handles may be used from
@@ -56,6 +62,14 @@ typedef SOCKET vz_socket;
 typedef int vz_socket;
 #define VZ_INVALID_SOCKET (-1)
 #define vz_close_socket close
+#endif
+
+#if defined(VAZI_ODBC_HAVE_OPENSSL) && !defined(_WIN32)
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#define VZ_HAVE_TLS 1
+#else
+#define VZ_HAVE_TLS 0
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -137,6 +151,17 @@ static int vz_strcasecmp(const char *a, const char *b) {
         a++;
         b++;
     }
+}
+
+static int vz_strncasecmp(const char *a, const char *b, size_t n) {
+    size_t i;
+    for (i = 0; i < n; i++) {
+        int ca = tolower((unsigned char)a[i]);
+        int cb = tolower((unsigned char)b[i]);
+        if (ca != cb) return ca - cb;
+        if (ca == 0) return 0;
+    }
+    return 0;
 }
 
 /* Growable byte buffer. */
@@ -1380,6 +1405,12 @@ typedef struct VzDbc {
     char *database_name; /* effective database from HELLO_OK */
     char *user_name;
     char *dsn;           /* DSN attribute from connection string, if any */
+    int tls_active;      /* TLS handshake completed on this socket */
+    int last_io_timed_out; /* last transport failure was a timeout */
+#if VZ_HAVE_TLS
+    SSL *ssl;
+    SSL_CTX *ssl_ctx;
+#endif
 #if !defined(_WIN32)
     pthread_mutex_t lock;
 #endif
@@ -1539,47 +1570,144 @@ enum VzMsg {
 
 #define VZ_MAX_FRAME (160u * 1024u * 1024u + 16u * 1024u * 1024u)
 
-static int sock_send_all(vz_socket sock, const unsigned char *data,
+/* Transport I/O: plain socket, or TLS when the connection completed
+ * a TLS handshake. A receive/send timeout (SO_RCVTIMEO/SO_SNDTIMEO)
+ * is recorded in dbc->last_io_timed_out so callers can report
+ * HYT00 instead of a generic connection loss. */
+static int io_timed_out(void) {
+#if defined(_WIN32)
+    return WSAGetLastError() == WSAETIMEDOUT;
+#else
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT;
+#endif
+}
+
+static int sock_send_all(VzDbc *dbc, const unsigned char *data,
                          size_t len) {
     size_t sent = 0;
     while (sent < len) {
-#if defined(_WIN32)
-        int n = send(sock, (const char *)data + sent,
-                     (int)(len - sent > 0x40000000u ? 0x40000000u
-                                                    : len - sent), 0);
-        if (n == SOCKET_ERROR) return 0;
-#else
-        ssize_t n = send(sock, data + sent, len - sent, MSG_NOSIGNAL);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return 0;
+#if VZ_HAVE_TLS
+        if (dbc->ssl != NULL) {
+            int chunk = (int)((len - sent) > 0x40000000u
+                                  ? 0x40000000u : (len - sent));
+            int n = SSL_write(dbc->ssl, data + sent, chunk);
+            if (n <= 0) {
+                int e = SSL_get_error(dbc->ssl, n);
+                if (e == SSL_ERROR_WANT_READ ||
+                    e == SSL_ERROR_WANT_WRITE) {
+                    if (io_timed_out()) {
+                        dbc->last_io_timed_out = 1;
+                        return 0;
+                    }
+                    continue;
+                }
+                if (io_timed_out()) dbc->last_io_timed_out = 1;
+                return 0;
+            }
+            sent += (size_t)n;
+            continue;
         }
 #endif
-        if (n == 0) return 0;
-        sent += (size_t)n;
+#if defined(_WIN32)
+        {
+            int n = send(dbc->sock, (const char *)data + sent,
+                         (int)(len - sent > 0x40000000u ? 0x40000000u
+                                                        : len - sent), 0);
+            if (n == SOCKET_ERROR) {
+                if (io_timed_out()) dbc->last_io_timed_out = 1;
+                return 0;
+            }
+            if (n == 0) return 0;
+            sent += (size_t)n;
+        }
+#else
+        {
+            ssize_t n = send(dbc->sock, data + sent, len - sent,
+                             MSG_NOSIGNAL);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                if (io_timed_out()) dbc->last_io_timed_out = 1;
+                return 0;
+            }
+            if (n == 0) return 0;
+            sent += (size_t)n;
+        }
+#endif
     }
     return 1;
 }
 
-static int sock_recv_all(vz_socket sock, unsigned char *data, size_t len) {
+static int sock_recv_all(VzDbc *dbc, unsigned char *data, size_t len) {
     size_t got = 0;
     while (got < len) {
-#if defined(_WIN32)
-        int n = recv(sock, (char *)data + got,
-                     (int)(len - got > 0x40000000u ? 0x40000000u
-                                                   : len - got), 0);
-        if (n == SOCKET_ERROR || n == 0) return 0;
-#else
-        ssize_t n = recv(sock, data + got, len - got, 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return 0;
+#if VZ_HAVE_TLS
+        if (dbc->ssl != NULL) {
+            int chunk = (int)((len - got) > 0x40000000u
+                                  ? 0x40000000u : (len - got));
+            int n = SSL_read(dbc->ssl, data + got, chunk);
+            if (n <= 0) {
+                int e = SSL_get_error(dbc->ssl, n);
+                if (e == SSL_ERROR_WANT_READ ||
+                    e == SSL_ERROR_WANT_WRITE) {
+                    if (io_timed_out()) {
+                        dbc->last_io_timed_out = 1;
+                        return 0;
+                    }
+                    continue;
+                }
+                if (io_timed_out()) dbc->last_io_timed_out = 1;
+                return 0;
+            }
+            got += (size_t)n;
+            continue;
         }
-        if (n == 0) return 0;
 #endif
-        got += (size_t)n;
+#if defined(_WIN32)
+        {
+            int n = recv(dbc->sock, (char *)data + got,
+                         (int)(len - got > 0x40000000u ? 0x40000000u
+                                                       : len - got), 0);
+            if (n == SOCKET_ERROR || n == 0) {
+                if (n == SOCKET_ERROR && io_timed_out())
+                    dbc->last_io_timed_out = 1;
+                return 0;
+            }
+            got += (size_t)n;
+        }
+#else
+        {
+            ssize_t n = recv(dbc->sock, data + got, len - got, 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                if (io_timed_out()) dbc->last_io_timed_out = 1;
+                return 0;
+            }
+            if (n == 0) return 0;
+            got += (size_t)n;
+        }
+#endif
     }
     return 1;
+}
+
+/* Free TLS state (optionally with a graceful close_notify first).
+ * The socket itself is closed by the caller. */
+static void dbc_tls_teardown(VzDbc *dbc, int graceful) {
+#if VZ_HAVE_TLS
+    if (dbc->ssl != NULL) {
+        if (graceful) (void)SSL_shutdown(dbc->ssl);
+        SSL_free(dbc->ssl);
+        dbc->ssl = NULL;
+    }
+    if (dbc->ssl_ctx != NULL) {
+        SSL_CTX_free(dbc->ssl_ctx);
+        dbc->ssl_ctx = NULL;
+    }
+#else
+    (void)dbc;
+    (void)graceful;
+#endif
+    dbc->tls_active = 0;
 }
 
 static int vz_send_frame(VzDbc *dbc, unsigned type, const VzBuf *payload) {
@@ -1604,11 +1732,11 @@ static int vz_send_frame(VzDbc *dbc, unsigned type, const VzBuf *payload) {
     crc_bytes[1] = (unsigned char)(crc >> 16);
     crc_bytes[2] = (unsigned char)(crc >> 8);
     crc_bytes[3] = (unsigned char)crc;
-    if (!sock_send_all(dbc->sock, header, 12)) return 0;
-    if (payload->len && !sock_send_all(dbc->sock, payload->data,
+    if (!sock_send_all(dbc, header, 12)) return 0;
+    if (payload->len && !sock_send_all(dbc, payload->data,
                                        payload->len))
         return 0;
-    return sock_send_all(dbc->sock, crc_bytes, 4);
+    return sock_send_all(dbc, crc_bytes, 4);
 }
 
 /* Receive one frame. On success *payload_out is malloc'd (may be NULL
@@ -1622,7 +1750,7 @@ static int vz_recv_frame(VzDbc *dbc, unsigned *type_out,
     unsigned char *payload = NULL;
     *payload_out = NULL;
     *len_out = 0;
-    if (!sock_recv_all(dbc->sock, header, 12)) return 0;
+    if (!sock_recv_all(dbc, header, 12)) return 0;
     if (memcmp(header, "EVP1", 4) != 0 || header[4] != 1 ||
         header[7] != 0)
         return 0;
@@ -1632,12 +1760,12 @@ static int vz_recv_frame(VzDbc *dbc, unsigned *type_out,
     if (payload_len > 0) {
         payload = (unsigned char *)malloc(payload_len);
         if (payload == NULL) return 0;
-        if (!sock_recv_all(dbc->sock, payload, payload_len)) {
+        if (!sock_recv_all(dbc, payload, payload_len)) {
             free(payload);
             return 0;
         }
     }
-    if (!sock_recv_all(dbc->sock, crc_bytes, 4)) {
+    if (!sock_recv_all(dbc, crc_bytes, 4)) {
         free(payload);
         return 0;
     }
@@ -1687,6 +1815,7 @@ static int parse_error_frame(const unsigned char *payload, size_t len,
 /* Mark the connection dead after a transport failure. Caller holds
  * the connection lock. */
 static void dbc_mark_dead(VzDbc *dbc) {
+    dbc_tls_teardown(dbc, 0);
     if (dbc->sock != VZ_INVALID_SOCKET) {
         vz_close_socket(dbc->sock);
         dbc->sock = VZ_INVALID_SOCKET;
@@ -1708,8 +1837,14 @@ static int vz_request(VzDbc *dbc, unsigned type, const VzBuf *payload,
     err->code = 0;
     err->message = NULL;
     err->fatal = 0;
-    if (!vz_send_frame(dbc, type, payload)) return -1;
-    if (!vz_recv_frame(dbc, &rtype, payload_out, len_out)) return -1;
+    if (!vz_send_frame(dbc, type, payload)) {
+        dbc_mark_dead(dbc);
+        return -1;
+    }
+    if (!vz_recv_frame(dbc, &rtype, payload_out, len_out)) {
+        dbc_mark_dead(dbc);
+        return -1;
+    }
     if (rtype == MSG_ERROR) {
         parse_error_frame(*payload_out, *len_out, err);
         free(*payload_out);
@@ -1738,11 +1873,15 @@ static int vz_run_query(VzDbc *dbc, unsigned type, const VzBuf *payload,
     err->message = NULL;
     err->fatal = 0;
     result_clear(result);
-    if (!vz_send_frame(dbc, type, payload)) return -1;
+    if (!vz_send_frame(dbc, type, payload)) {
+        dbc_mark_dead(dbc);
+        return -1;
+    }
     for (;;) {
         VzReader r;
         if (!vz_recv_frame(dbc, &rtype, &frame, &frame_len)) {
             result_clear(result);
+            dbc_mark_dead(dbc);
             return -1;
         }
         r.data = frame;
@@ -2195,6 +2334,11 @@ typedef struct VzConnParams {
     char *password;
     char *dsn;
     char *driver;
+    char *sslmode;       /* disable|require|verify-ca|verify-full */
+    char *sslca;         /* CA bundle PEM path (implies TLS) */
+    char *sslcert;       /* client certificate PEM path (mTLS) */
+    char *sslkey;        /* client key PEM path (mTLS) */
+    char *sslservername; /* TLS server name / hostname to verify */
 } VzConnParams;
 
 static void conn_params_clear(VzConnParams *p) {
@@ -2204,6 +2348,11 @@ static void conn_params_clear(VzConnParams *p) {
     free(p->password);
     free(p->dsn);
     free(p->driver);
+    free(p->sslmode);
+    free(p->sslca);
+    free(p->sslcert);
+    free(p->sslkey);
+    free(p->sslservername);
     memset(p, 0, sizeof(*p));
 }
 
@@ -2213,9 +2362,12 @@ static void conn_param_set(char **slot, const char *value, size_t len) {
 }
 
 /* Parse "KEY=value;KEY={va;lue};..." connection strings. Recognised
- * keys: SERVER/HOST/ADDRESS, PORT, DATABASE/DB, UID/USER/USERNAME,
- * PWD/PASSWORD, DSN, DRIVER. Unknown keys are ignored (the driver
- * manager may add its own). Returns 0 only on allocation failure. */
+ * keys: SERVER/HOST/ADDRESS/HOSTNAME, PORT, DATABASE/DB,
+ * UID/USER/USERNAME, PWD/PASSWORD, DSN, DRIVER, and the TLS keys
+ * SSLMODE, SSLCA/SSLROOTCERT/TLS_CA, SSLCERT/TLS_CERT,
+ * SSLKEY/TLS_KEY, SSLSERVERNAME/TLS_SERVER_NAME. Unknown keys are
+ * ignored (the driver manager may add its own). Returns 0 only on
+ * allocation failure. */
 static int parse_connection_string(const char *cs, VzConnParams *out) {
     const char *p = cs;
     memset(out, 0, sizeof(*out));
@@ -2309,6 +2461,24 @@ static int parse_connection_string(const char *cs, VzConnParams *out) {
                 conn_param_set(&out->dsn, v, vlen);
             } else if (vz_strcasecmp(key, "DRIVER") == 0) {
                 conn_param_set(&out->driver, v, vlen);
+            } else if (vz_strcasecmp(key, "SSLMODE") == 0 ||
+                       vz_strcasecmp(key, "TLS_MODE") == 0) {
+                conn_param_set(&out->sslmode, v, vlen);
+            } else if (vz_strcasecmp(key, "SSLCA") == 0 ||
+                       vz_strcasecmp(key, "SSLROOTCERT") == 0 ||
+                       vz_strcasecmp(key, "TLS_CA") == 0 ||
+                       vz_strcasecmp(key, "CA") == 0) {
+                conn_param_set(&out->sslca, v, vlen);
+            } else if (vz_strcasecmp(key, "SSLCERT") == 0 ||
+                       vz_strcasecmp(key, "TLS_CERT") == 0) {
+                conn_param_set(&out->sslcert, v, vlen);
+            } else if (vz_strcasecmp(key, "SSLKEY") == 0 ||
+                       vz_strcasecmp(key, "TLS_KEY") == 0) {
+                conn_param_set(&out->sslkey, v, vlen);
+            } else if (vz_strcasecmp(key, "SSLSERVERNAME") == 0 ||
+                       vz_strcasecmp(key, "TLS_SERVER_NAME") == 0 ||
+                       vz_strcasecmp(key, "SSLSERVER") == 0) {
+                conn_param_set(&out->sslservername, v, vlen);
             }
             /* Unknown keys: ignored on purpose. */
         }
@@ -2319,7 +2489,7 @@ static int parse_connection_string(const char *cs, VzConnParams *out) {
 }
 
 static void set_socket_timeouts(vz_socket sock, int seconds) {
-    if (seconds <= 0) return;
+    if (seconds < 0) seconds = 0; /* 0 clears any previous timeout */
 #if defined(_WIN32)
     DWORD ms = (DWORD)seconds * 1000;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&ms,
@@ -2376,6 +2546,165 @@ static vz_socket tcp_connect(const char *host, int port, int timeout_secs,
     }
     freeaddrinfo(res);
     return sock;
+}
+
+
+/* Decide whether TLS is wanted and validate the SSLMODE value.
+ * Returns 1 = TLS wanted (verify_hostname set), 0 = plaintext,
+ * -1 = invalid/conflicting options (diag set). There is no
+ * skip-verify mode: "require"/"verify-full" verify chain + host
+ * name, "verify-ca" verifies the chain only. Setting SSLCA (or a
+ * client cert/key) implies TLS, like tls_ca in the other SDKs. */
+static int tls_wanted(VzDbc *dbc, const VzConnParams *params,
+                      int *verify_hostname) {
+    const char *mode = params->sslmode;
+    int implied = (params->sslca && params->sslca[0]) ||
+                  (params->sslcert && params->sslcert[0]) ||
+                  (params->sslkey && params->sslkey[0]);
+    *verify_hostname = 1;
+    if (mode == NULL || mode[0] == '\0')
+        return implied ? 1 : 0;
+    if (vz_strcasecmp(mode, "disable") == 0 ||
+        vz_strcasecmp(mode, "false") == 0 ||
+        vz_strcasecmp(mode, "0") == 0 ||
+        vz_strcasecmp(mode, "off") == 0) {
+        if (implied) {
+            diag_set(&dbc->diag, "08001", 0,
+                     "SSLMODE=disable conflicts with SSLCA/SSLCERT/"
+                     "SSLKEY; refusing to silently use plaintext");
+            return -1;
+        }
+        return 0;
+    }
+    if (vz_strcasecmp(mode, "require") == 0 ||
+        vz_strcasecmp(mode, "verify-full") == 0 ||
+        vz_strcasecmp(mode, "verify_full") == 0 ||
+        vz_strcasecmp(mode, "true") == 0 ||
+        vz_strcasecmp(mode, "1") == 0 ||
+        vz_strcasecmp(mode, "on") == 0)
+        return 1;
+    if (vz_strcasecmp(mode, "verify-ca") == 0 ||
+        vz_strcasecmp(mode, "verify_ca") == 0) {
+        *verify_hostname = 0;
+        return 1;
+    }
+    diag_set(&dbc->diag, "08001", 0,
+             "invalid SSLMODE '%s' (expected disable, require, "
+             "verify-ca or verify-full; there is no skip-verify mode)",
+             mode);
+    return -1;
+}
+
+/* Implicit TLS handshake on the already-connected socket, before
+ * HELLO — the same contract as the other VZP/1 SDKs (tls_ca). The
+ * certificate chain is always verified (against SSLCA when given,
+ * else the system trust store) and the host name is verified
+ * against SSLSERVERNAME or the connect host, except in explicit
+ * SSLMODE=verify-ca. Returns SQL_SUCCESS or SQL_ERROR (diag set);
+ * on failure the caller closes the socket. */
+static SQLRETURN dbc_tls_handshake(VzDbc *dbc,
+                                   const VzConnParams *params,
+                                   int verify_hostname) {
+#if VZ_HAVE_TLS
+    const char *server_name = (params->sslservername &&
+                               params->sslservername[0])
+                                  ? params->sslservername
+                                  : params->host;
+    char errbuf[256];
+    long verify_result;
+    dbc->ssl_ctx = SSL_CTX_new(TLS_client_method());
+    if (dbc->ssl_ctx == NULL) {
+        diag_set(&dbc->diag, "08001", 0, "TLS: cannot create context");
+        return SQL_ERROR;
+    }
+    SSL_CTX_set_min_proto_version(dbc->ssl_ctx, TLS1_2_VERSION);
+    SSL_CTX_set_verify(dbc->ssl_ctx, SSL_VERIFY_PEER, NULL);
+    if (params->sslca && params->sslca[0]) {
+        if (SSL_CTX_load_verify_locations(dbc->ssl_ctx, params->sslca,
+                                          NULL) != 1) {
+            ERR_error_string_n(ERR_get_error(), errbuf, sizeof(errbuf));
+            diag_set(&dbc->diag, "08001", 0,
+                     "TLS: cannot load CA bundle '%s': %s",
+                     params->sslca, errbuf);
+            return SQL_ERROR;
+        }
+    } else if (SSL_CTX_set_default_verify_paths(dbc->ssl_ctx) != 1) {
+        diag_set(&dbc->diag, "08001", 0,
+                 "TLS: cannot load the system trust store; "
+                 "set SSLCA to a CA bundle path");
+        return SQL_ERROR;
+    }
+    if ((params->sslcert && params->sslcert[0]) ||
+        (params->sslkey && params->sslkey[0])) {
+        if (!params->sslcert || !params->sslcert[0] ||
+            !params->sslkey || !params->sslkey[0]) {
+            diag_set(&dbc->diag, "08001", 0,
+                     "TLS: SSLCERT and SSLKEY must be given together");
+            return SQL_ERROR;
+        }
+        if (SSL_CTX_use_certificate_chain_file(dbc->ssl_ctx,
+                                               params->sslcert) != 1 ||
+            SSL_CTX_use_PrivateKey_file(dbc->ssl_ctx, params->sslkey,
+                                        SSL_FILETYPE_PEM) != 1 ||
+            SSL_CTX_check_private_key(dbc->ssl_ctx) != 1) {
+            ERR_error_string_n(ERR_get_error(), errbuf, sizeof(errbuf));
+            diag_set(&dbc->diag, "08001", 0,
+                     "TLS: cannot load client certificate/key: %s",
+                     errbuf);
+            return SQL_ERROR;
+        }
+    }
+    dbc->ssl = SSL_new(dbc->ssl_ctx);
+    if (dbc->ssl == NULL) {
+        diag_set(&dbc->diag, "08001", 0, "TLS: cannot create session");
+        return SQL_ERROR;
+    }
+    if (server_name && server_name[0])
+        SSL_set_tlsext_host_name(dbc->ssl, server_name);
+    if (verify_hostname && server_name && server_name[0]) {
+        SSL_set_hostflags(dbc->ssl, 0);
+        if (SSL_set1_host(dbc->ssl, server_name) != 1) {
+            diag_set(&dbc->diag, "08001", 0,
+                     "TLS: cannot set host name to verify");
+            return SQL_ERROR;
+        }
+    }
+    if (SSL_set_fd(dbc->ssl, dbc->sock) != 1) {
+        diag_set(&dbc->diag, "08001", 0, "TLS: cannot bind socket");
+        return SQL_ERROR;
+    }
+    if (SSL_connect(dbc->ssl) != 1) {
+        unsigned long e = ERR_get_error();
+        if (e != 0)
+            ERR_error_string_n(e, errbuf, sizeof(errbuf));
+        else
+            snprintf(errbuf, sizeof(errbuf),
+                     "handshake failed (is the server speaking TLS "
+                     "on this port?)");
+        diag_set(&dbc->diag, "08001", 0, "TLS handshake with %s:%d "
+                 "failed: %s", dbc->host, dbc->port, errbuf);
+        return SQL_ERROR;
+    }
+    verify_result = SSL_get_verify_result(dbc->ssl);
+    if (verify_result != X509_V_OK) {
+        diag_set(&dbc->diag, "08001", 0,
+                 "TLS certificate verification failed for %s:%d: %s",
+                 dbc->host, dbc->port,
+                 X509_verify_cert_error_string(verify_result));
+        return SQL_ERROR;
+    }
+    dbc->tls_active = 1;
+    return SQL_SUCCESS;
+#else
+    (void)params;
+    (void)verify_hostname;
+    diag_set(&dbc->diag, "0A000", 0,
+             "TLS was requested (SSLMODE/SSLCA) but this build of "
+             "the VAZI ODBC driver has no OpenSSL support; rebuild "
+             "with the OpenSSL headers installed. Refusing to fall "
+             "back to plaintext");
+    return SQL_ERROR;
+#endif
 }
 
 /* HELLO (+ AUTH when the server requires it). Caller holds no lock;
@@ -2519,9 +2848,33 @@ static SQLRETURN dbc_connect(VzDbc *dbc, VzConnParams *params) {
         diag_set(&dbc->diag, "08001", 0, "%s", errbuf);
         return SQL_ERROR;
     }
-    set_socket_timeouts(dbc->sock, dbc->connection_timeout);
+    set_socket_timeouts(dbc->sock,
+                        dbc->login_timeout > 0 ? dbc->login_timeout
+                                               : dbc->connection_timeout);
+    {
+        int verify_hostname = 1;
+        int want_tls = tls_wanted(dbc, params, &verify_hostname);
+        if (want_tls < 0) {
+            vz_close_socket(dbc->sock);
+            dbc->sock = VZ_INVALID_SOCKET;
+            dbc->connected = 0;
+            return SQL_ERROR;
+        }
+        if (want_tls > 0) {
+            rc = dbc_tls_handshake(dbc, params, verify_hostname);
+            if (rc != SQL_SUCCESS) {
+                dbc_tls_teardown(dbc, 0);
+                vz_close_socket(dbc->sock);
+                dbc->sock = VZ_INVALID_SOCKET;
+                dbc->connected = 0;
+                return rc;
+            }
+        }
+    }
     rc = vz_handshake(dbc, params);
+    set_socket_timeouts(dbc->sock, dbc->connection_timeout);
     if (rc != SQL_SUCCESS) {
+        dbc_tls_teardown(dbc, 0);
         vz_close_socket(dbc->sock);
         dbc->sock = VZ_INVALID_SOCKET;
         dbc->connected = 0;
@@ -2548,6 +2901,7 @@ static void dbc_close_socket(VzDbc *dbc, int send_bye) {
             free(reply);
             free(err.message);
         }
+        dbc_tls_teardown(dbc, 1);
         vz_close_socket(dbc->sock);
         dbc->sock = VZ_INVALID_SOCKET;
     }
@@ -3113,6 +3467,44 @@ static SQLRETURN param_to_value(VzStmt *stmt, const VzParam *param,
 static int count_placeholders(const char *sql) {
     const char *p = sql;
     int count = 0, max_dollar = 0, in_string = 0;
+    /* $n inside a CREATE PROCEDURE/FUNCTION/TRIGGER body refers to
+     * the routine's own arguments, not to statement parameters. */
+    {
+        const char *q = sql;
+        static const char *const routines[] = {
+            "procedure", "function", "trigger"
+        };
+        size_t ri;
+        while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r')
+            q++;
+        if (vz_strncasecmp(q, "create", 6) == 0 &&
+            !isalnum((unsigned char)q[6]) && q[6] != '_') {
+            q += 6;
+            for (;;) {
+                while (*q == ' ' || *q == '\t' || *q == '\n' ||
+                       *q == '\r')
+                    q++;
+                if (vz_strncasecmp(q, "or", 2) == 0 &&
+                    !isalnum((unsigned char)q[2])) {
+                    q += 2;
+                    continue;
+                }
+                if (vz_strncasecmp(q, "replace", 7) == 0 &&
+                    !isalnum((unsigned char)q[7])) {
+                    q += 7;
+                    continue;
+                }
+                break;
+            }
+            for (ri = 0; ri < sizeof(routines) / sizeof(routines[0]);
+                 ri++) {
+                size_t len = strlen(routines[ri]);
+                if (vz_strncasecmp(q, routines[ri], len) == 0 &&
+                    !isalnum((unsigned char)q[len]) && q[len] != '_')
+                    return 0;
+            }
+        }
+    }
     while (*p) {
         if (in_string) {
             if (*p == '\'') {
@@ -3136,6 +3528,657 @@ static int count_placeholders(const char *sql) {
         p++;
     }
     return count > max_dollar ? count : max_dollar;
+}
+
+/* ------------------------------------------------------------------ */
+/* ODBC escape-sequence translation                                    */
+/* ------------------------------------------------------------------ */
+
+/* Translate ODBC escape sequences to VAZI SQL, unless
+ * SQL_ATTR_NOSCAN is set:
+ *   {d '...'} {t '...'} {ts '...'}  -> DATE/TIME/TIMESTAMP '...'
+ *   {guid '...'}                     -> CAST('...' AS UUID)
+ *   {fn NAME(args)}                  -> mapped server function (below)
+ *   {call proc(args)}                -> CALL proc(args)
+ *   {oj ...}                         -> inner join text (OUTER dropped)
+ *   {escape '\'}                     -> dropped (server default)
+ * Unknown {fn} functions and malformed escapes are an honest error
+ * (0A000/HY000), never passed through to fail as a server syntax
+ * error. Braces inside string literals, quoted identifiers and
+ * comments are left alone, as are unknown {keyword ...} groups
+ * (they are not ODBC escapes). Returns malloc'd SQL or NULL with
+ * diag set. */
+
+static int escape_keyword_is(const char *kw, size_t len, const char *want) {
+    size_t i;
+    if (strlen(want) != len) return 0;
+    for (i = 0; i < len; i++)
+        if (tolower((unsigned char)kw[i]) != want[i]) return 0;
+    return 1;
+}
+
+/* Find the '}' matching the '{' at sql[0], honouring string
+ * literals, quoted identifiers and nested braces. Returns the
+ * index of the matching '}' or (size_t)-1. */
+static size_t escape_find_close(const char *sql) {
+    size_t i = 1;
+    int depth = 1;
+    while (sql[i]) {
+        char c = sql[i];
+        if (c == '\'' || c == '"') {
+            char quote = c;
+            i++;
+            while (sql[i]) {
+                if (sql[i] == quote) {
+                    if (sql[i + 1] == quote) { i += 2; continue; }
+                    i++;
+                    break;
+                }
+                i++;
+            }
+            continue;
+        }
+        if (c == '{') depth++;
+        else if (c == '}') {
+            depth--;
+            if (depth == 0) return i;
+        }
+        i++;
+    }
+    return (size_t)-1;
+}
+
+static char *translate_escapes(VzDiag *diag, const char *sql,
+                               const char *database_name);
+
+/* Split a function argument list on top-level commas (parens,
+ * strings and braces nest). Returns a malloc'd array of malloc'd
+ * trimmed strings; *count_out receives the count (0 for empty). */
+static char **split_fn_args(const char *args, size_t *count_out) {
+    char **out = NULL;
+    size_t count = 0, cap = 0, i = 0, start = 0;
+    int depth = 0;
+    *count_out = 0;
+    /* Empty argument list. */
+    {
+        const char *p = args;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0') return NULL;
+    }
+    for (;;) {
+        char c = args[i];
+        if (c == '\'' || c == '"') {
+            char quote = c;
+            i++;
+            while (args[i]) {
+                if (args[i] == quote) {
+                    if (args[i + 1] == quote) { i += 2; continue; }
+                    i++;
+                    break;
+                }
+                i++;
+            }
+            continue;
+        }
+        if (c == '(' || c == '{') depth++;
+        else if (c == ')' || c == '}') depth--;
+        if ((c == ',' && depth == 0) || c == '\0') {
+            size_t a = start, b = i;
+            char *piece;
+            while (a < b && (args[a] == ' ' || args[a] == '\t')) a++;
+            while (b > a && (args[b - 1] == ' ' || args[b - 1] == '\t'))
+                b--;
+            piece = vz_strndup(args + a, b - a);
+            if (piece == NULL) goto oom;
+            if (count == cap) {
+                size_t ncap = cap ? cap * 2 : 4;
+                char **p = (char **)realloc(out, ncap * sizeof(char *));
+                if (p == NULL) { free(piece); goto oom; }
+                out = p;
+                cap = ncap;
+            }
+            out[count++] = piece;
+            if (c == '\0') break;
+            start = i + 1;
+        }
+        i++;
+    }
+    *count_out = count;
+    return out;
+oom:
+    while (count > 0) free(out[--count]);
+    free(out);
+    return NULL;
+}
+
+static void free_fn_args(char **args, size_t count) {
+    size_t i;
+    for (i = 0; i < count; i++) free(args[i]);
+    free(args);
+}
+
+static int arg_is_integer_literal(const char *s, long *out) {
+    char *end = NULL;
+    long v;
+    while (*s == ' ') s++;
+    v = strtol(s, &end, 10);
+    if (end == s) return 0;
+    while (*end == ' ') end++;
+    if (*end != '\0') return 0;
+    *out = v;
+    return 1;
+}
+
+/* Map one {fn NAME(args)} (args already escape-translated) to VAZI
+ * SQL appended to out. Returns 1 on success, 0 with diag set. */
+static int translate_fn(VzDiag *diag, VzBuf *out, const char *name,
+                        char **args, size_t nargs,
+                        const char *database_name) {
+    static const struct { const char *odbc; const char *vazi; } rename[] = {
+        {"ucase", "upper"}, {"lcase", "lower"}, {"length", "length"},
+        {"char_length", "length"}, {"character_length", "length"},
+        {"concat", "concat"}, {"substring", "substring"},
+        {"abs", "abs"}, {"left", "left"}, {"right", "right"},
+        {"replace", "replace"}, {"repeat", "repeat"},
+        {"ltrim", "ltrim"}, {"rtrim", "rtrim"}, {"round", "round"},
+        {"floor", "floor"}, {"ceiling", "ceiling"}, {"sqrt", "sqrt"},
+        {"exp", "exp"}, {"log10", "log10"}, {"power", "power"},
+        {"sign", "sign"}, {"coalesce", "coalesce"},
+        {"ifnull", "coalesce"}, {"reverse", "reverse"},
+        {"initcap", "initcap"}, {"split_part", "split_part"},
+    };
+    static const struct { const char *odbc; const char *field; } extract[] = {
+        {"year", "year"}, {"month", "month"}, {"dayofmonth", "day"},
+        {"hour", "hour"}, {"minute", "minute"}, {"second", "second"},
+        {"quarter", "quarter"}, {"week", "week"},
+        {"dayofyear", "doy"},
+    };
+    size_t i;
+    char lname[48];
+    size_t nlen = strlen(name);
+    if (nlen >= sizeof(lname)) goto unsupported;
+    for (i = 0; i < nlen; i++)
+        lname[i] = (char)tolower((unsigned char)name[i]);
+    lname[nlen] = '\0';
+
+    for (i = 0; i < sizeof(rename) / sizeof(rename[0]); i++) {
+        if (strcmp(lname, rename[i].odbc) == 0) {
+            buf_printf(out, "%s(", rename[i].vazi);
+            for (i = 0; i < nargs; i++)
+                buf_printf(out, "%s%s", i ? ", " : "", args[i]);
+            buf_u8(out, ')');
+            return 1;
+        }
+    }
+    for (i = 0; i < sizeof(extract) / sizeof(extract[0]); i++) {
+        if (strcmp(lname, extract[i].odbc) == 0 && nargs == 1) {
+            buf_printf(out, "extract(%s from (%s))", extract[i].field,
+                       args[0]);
+            return 1;
+        }
+    }
+    if (strcmp(lname, "dayofweek") == 0 && nargs == 1) {
+        /* ODBC: 1 = Sunday .. 7 = Saturday; extract(dow): 0..6. */
+        buf_printf(out, "(extract(dow from (%s)) + 1)", args[0]);
+        return 1;
+    }
+    if (strcmp(lname, "curdate") == 0 && nargs == 0) {
+        buf_printf(out, "current_date()");
+        return 1;
+    }
+    if (strcmp(lname, "curtime") == 0 && nargs == 0) {
+        buf_printf(out, "current_time()");
+        return 1;
+    }
+    if (strcmp(lname, "now") == 0 && nargs == 0) {
+        buf_printf(out, "now()");
+        return 1;
+    }
+    if (strcmp(lname, "user") == 0 && nargs == 0) {
+        buf_printf(out, "current_user()");
+        return 1;
+    }
+    if (strcmp(lname, "database") == 0 && nargs == 0) {
+        const char *p;
+        buf_u8(out, '\'');
+        for (p = database_name ? database_name : ""; *p; p++) {
+            if (*p == '\'') buf_u8(out, '\'');
+            buf_u8(out, (unsigned char)*p);
+        }
+        buf_u8(out, '\'');
+        return 1;
+    }
+    if (strcmp(lname, "log") == 0 && nargs == 1) {
+        /* ODBC LOG is the natural logarithm; the server's log() is
+         * base 10, ln() is natural. */
+        buf_printf(out, "ln(%s)", args[0]);
+        return 1;
+    }
+    if (strcmp(lname, "pi") == 0 && nargs == 0) {
+        buf_printf(out, "3.141592653589793");
+        return 1;
+    }
+    if (strcmp(lname, "mod") == 0 && nargs == 2) {
+        buf_printf(out, "((%s) %% (%s))", args[0], args[1]);
+        return 1;
+    }
+    if (strcmp(lname, "space") == 0 && nargs == 1) {
+        buf_printf(out, "repeat(' ', %s)", args[0]);
+        return 1;
+    }
+    if (strcmp(lname, "locate") == 0 && (nargs == 2 || nargs == 3)) {
+        if (nargs == 2) {
+            buf_printf(out, "position((%s) in (%s))", args[0], args[1]);
+        } else {
+            buf_printf(out,
+                       "(case when position((%s) in substring((%s) "
+                       "from (%s))) = 0 then 0 else position((%s) in "
+                       "substring((%s) from (%s))) + (%s) - 1 end)",
+                       args[0], args[1], args[2], args[0], args[1],
+                       args[2], args[2]);
+        }
+        return 1;
+    }
+    if (strcmp(lname, "insert") == 0 && nargs == 4) {
+        buf_printf(out,
+                   "concat(left((%s), (%s) - 1), (%s), "
+                   "substring((%s) from (%s) + (%s)))",
+                   args[0], args[1], args[3], args[0], args[1], args[2]);
+        return 1;
+    }
+    if (strcmp(lname, "truncate") == 0 && nargs == 2) {
+        long places;
+        if (arg_is_integer_literal(args[1], &places) && places == 0) {
+            buf_printf(out, "trunc(%s)", args[0]);
+            return 1;
+        }
+        if (arg_is_integer_literal(args[1], &places) && places > 0 &&
+            places <= 15) {
+            buf_printf(out,
+                       "(trunc((%s) * power(10, %ld)) / power(10, %ld))",
+                       args[0], places, places);
+            return 1;
+        }
+        diag_set(diag, "0A000", 0,
+                 "{fn TRUNCATE(x, n)} is only supported with a "
+                 "literal n in 0..15");
+        return 0;
+    }
+    if (strcmp(lname, "convert") == 0 && nargs == 2) {
+        static const struct { const char *odbc; const char *vazi; }
+            types[] = {
+                {"sql_char", "TEXT"}, {"sql_varchar", "TEXT"},
+                {"sql_longvarchar", "TEXT"}, {"sql_integer", "INT"},
+                {"sql_bigint", "BIGINT"}, {"sql_smallint", "SMALLINT"},
+                {"sql_tinyint", "SMALLINT"}, {"sql_double", "DOUBLE"},
+                {"sql_float", "DOUBLE"}, {"sql_real", "REAL"},
+                {"sql_decimal", "DECIMAL(38,10)"},
+                {"sql_numeric", "DECIMAL(38,10)"},
+                {"sql_bit", "BOOLEAN"}, {"sql_date", "DATE"},
+                {"sql_time", "TIME"}, {"sql_timestamp", "TIMESTAMP"},
+                {"sql_binary", "BINARY"}, {"sql_varbinary", "BINARY"},
+                {"sql_longvarbinary", "BINARY"}, {"sql_guid", "UUID"},
+            };
+        char tname[48];
+        size_t tlen = strlen(args[1]);
+        if (tlen < sizeof(tname)) {
+            for (i = 0; i < tlen; i++)
+                tname[i] = (char)tolower((unsigned char)args[1][i]);
+            tname[tlen] = '\0';
+            for (i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+                if (strcmp(tname, types[i].odbc) == 0) {
+                    buf_printf(out, "cast((%s) as %s)", args[0],
+                               types[i].vazi);
+                    return 1;
+                }
+            }
+        }
+        diag_set(diag, "0A000", 0,
+                 "{fn CONVERT(x, %s)}: unsupported target type",
+                 args[1]);
+        return 0;
+    }
+    if ((strcmp(lname, "timestampadd") == 0 ||
+         strcmp(lname, "timestampdiff") == 0) && nargs == 3) {
+        static const struct { const char *unit; const char *interval;
+                              long seconds; } units[] = {
+            {"sql_tsi_second", "second", 1},
+            {"sql_tsi_minute", "minute", 60},
+            {"sql_tsi_hour", "hour", 3600},
+            {"sql_tsi_day", "day", 86400},
+            {"sql_tsi_week", "week", 604800},
+            {"sql_tsi_month", "month", 0},
+            {"sql_tsi_quarter", "quarter", 0},
+            {"sql_tsi_year", "year", 0},
+        };
+        char uname[48];
+        size_t ulen = strlen(args[0]);
+        if (ulen >= sizeof(uname)) goto unsupported;
+        for (i = 0; i < ulen; i++)
+            uname[i] = (char)tolower((unsigned char)args[0][i]);
+        uname[ulen] = '\0';
+        for (i = 0; i < sizeof(units) / sizeof(units[0]); i++) {
+            if (strcmp(uname, units[i].unit) != 0) continue;
+            if (strcmp(lname, "timestampadd") == 0) {
+                long count;
+                if (arg_is_integer_literal(args[1], &count)) {
+                    buf_printf(out, "((%s) + interval '%ld %s')",
+                               args[2], count, units[i].interval);
+                    return 1;
+                }
+                /* The server has no interval multiplication, so a
+                 * non-literal count cannot be expressed honestly. */
+                diag_set(diag, "0A000", 0,
+                         "{fn TIMESTAMPADD(unit, n, ts)} is only "
+                         "supported with a literal integer n");
+                return 0;
+            }
+            /* TIMESTAMPDIFF(unit, start, end): whole units between
+             * the two timestamps (boundary counting for calendar
+             * units, elapsed whole units for clock units). */
+            if (units[i].seconds > 0) {
+                buf_printf(out,
+                           "cast((extract(epoch from (%s)) - "
+                           "extract(epoch from (%s))) / %ld as bigint)",
+                           args[2], args[1], units[i].seconds);
+                return 1;
+            }
+            if (strcmp(units[i].interval, "month") == 0) {
+                buf_printf(out,
+                           "((extract(year from (%s)) - "
+                           "extract(year from (%s))) * 12 + "
+                           "extract(month from (%s)) - "
+                           "extract(month from (%s)))",
+                           args[2], args[1], args[2], args[1]);
+                return 1;
+            }
+            if (strcmp(units[i].interval, "quarter") == 0) {
+                buf_printf(out,
+                           "((extract(year from (%s)) - "
+                           "extract(year from (%s))) * 4 + "
+                           "extract(quarter from (%s)) - "
+                           "extract(quarter from (%s)))",
+                           args[2], args[1], args[2], args[1]);
+                return 1;
+            }
+            buf_printf(out,
+                       "(extract(year from (%s)) - "
+                       "extract(year from (%s)))",
+                       args[2], args[1]);
+            return 1;
+        }
+        diag_set(diag, "0A000", 0,
+                 "{fn %s(%s, ...)}: unsupported interval unit",
+                 name, args[0]);
+        return 0;
+    }
+unsupported:
+    diag_set(diag, "0A000", 0,
+             "ODBC escape {fn %s(...)} is not supported by the VAZI "
+             "ODBC driver", name);
+    return 0;
+}
+
+/* Translate the inside of one {fn ...} group (already recursively
+ * escape-translated). Appends to out; returns 1 on success. */
+static int translate_fn_group(VzDiag *diag, VzBuf *out,
+                              const char *inner,
+                              const char *database_name) {
+    const char *p = inner;
+    const char *name_start;
+    size_t name_len;
+    char *name, *arg_text;
+    char **args;
+    size_t nargs = 0;
+    int ok;
+    while (*p == ' ' || *p == '\t') p++;
+    name_start = p;
+    while (isalnum((unsigned char)*p) || *p == '_') p++;
+    name_len = (size_t)(p - name_start);
+    if (name_len == 0) {
+        diag_set(diag, "HY000", 0, "malformed {fn ...} escape");
+        return 0;
+    }
+    name = vz_strndup(name_start, name_len);
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '(') {
+        /* Bare {fn CURDATE} style is not standard ODBC; treat a
+         * parenthesis-free known nullary function as a call. */
+        arg_text = vz_strdup("");
+    } else {
+        const char *close = strrchr(p, ')');
+        if (close == NULL) {
+            diag_set(diag, "HY000", 0,
+                     "malformed {fn %s(...)} escape", name);
+            free(name);
+            return 0;
+        }
+        arg_text = vz_strndup(p + 1, (size_t)(close - (p + 1)));
+    }
+    if (name == NULL || arg_text == NULL) {
+        free(name);
+        free(arg_text);
+        diag_set(diag, "HY001", 0, "out of memory");
+        return 0;
+    }
+    args = split_fn_args(arg_text, &nargs);
+    free(arg_text);
+    if (args == NULL && nargs != 0) {
+        free(name);
+        diag_set(diag, "HY001", 0, "out of memory");
+        return 0;
+    }
+    ok = translate_fn(diag, out, name, args, nargs, database_name);
+    free_fn_args(args, nargs);
+    free(name);
+    return ok;
+}
+
+static char *translate_escapes(VzDiag *diag, const char *sql,
+                               const char *database_name) {
+    VzBuf out;
+    size_t i = 0;
+    buf_init(&out);
+    while (sql[i]) {
+        char c = sql[i];
+        if (c == '\'' || c == '"') {
+            char quote = c;
+            buf_u8(&out, (unsigned char)c);
+            i++;
+            while (sql[i]) {
+                buf_u8(&out, (unsigned char)sql[i]);
+                if (sql[i] == quote) {
+                    if (sql[i + 1] == quote) {
+                        buf_u8(&out, (unsigned char)quote);
+                        i += 2;
+                        continue;
+                    }
+                    i++;
+                    break;
+                }
+                i++;
+            }
+            continue;
+        }
+        if (c == '-' && sql[i + 1] == '-') {
+            while (sql[i] && sql[i] != '\n')
+                buf_u8(&out, (unsigned char)sql[i++]);
+            continue;
+        }
+        if (c == '/' && sql[i + 1] == '*') {
+            buf_u8(&out, '/');
+            buf_u8(&out, '*');
+            i += 2;
+            while (sql[i] && !(sql[i] == '*' && sql[i + 1] == '/'))
+                buf_u8(&out, (unsigned char)sql[i++]);
+            if (sql[i]) {
+                buf_u8(&out, '*');
+                buf_u8(&out, '/');
+                i += 2;
+            }
+            continue;
+        }
+        if (c != '{') {
+            buf_u8(&out, (unsigned char)c);
+            i++;
+            continue;
+        }
+        /* Possible escape: { keyword ... } */
+        {
+            size_t j = i + 1, kw_start, kw_len, close;
+            const char *kw;
+            int known;
+            while (sql[j] == ' ' || sql[j] == '\t') j++;
+            kw_start = j;
+            while (isalpha((unsigned char)sql[j])) j++;
+            kw = sql + kw_start;
+            kw_len = j - kw_start;
+            known = escape_keyword_is(kw, kw_len, "d") ||
+                    escape_keyword_is(kw, kw_len, "t") ||
+                    escape_keyword_is(kw, kw_len, "ts") ||
+                    escape_keyword_is(kw, kw_len, "fn") ||
+                    escape_keyword_is(kw, kw_len, "call") ||
+                    escape_keyword_is(kw, kw_len, "oj") ||
+                    escape_keyword_is(kw, kw_len, "escape") ||
+                    escape_keyword_is(kw, kw_len, "guid");
+            if (!known) {
+                /* Not an ODBC escape (e.g. a literal brace): copy
+                 * it and let the server judge the SQL. Also covers
+                 * "{?=call ...}" only when '?' follows — handled
+                 * below before this point is not possible, so check
+                 * that form explicitly. */
+                if (sql[i + 1] == '?') {
+                    diag_set(diag, "0A000", 0,
+                             "{?=call ...} return-value escapes are "
+                             "not supported (no output parameters)");
+                    buf_free(&out);
+                    return NULL;
+                }
+                buf_u8(&out, '{');
+                i++;
+                continue;
+            }
+            close = escape_find_close(sql + i);
+            if (close == (size_t)-1) {
+                diag_set(diag, "HY000", 0,
+                         "unterminated ODBC escape sequence");
+                buf_free(&out);
+                return NULL;
+            }
+            {
+                char *inner_raw = vz_strndup(sql + j, close - (j - i));
+                char *inner;
+                if (inner_raw == NULL) {
+                    diag_set(diag, "HY001", 0, "out of memory");
+                    buf_free(&out);
+                    return NULL;
+                }
+                inner = translate_escapes(diag, inner_raw,
+                                          database_name);
+                free(inner_raw);
+                if (inner == NULL) {
+                    buf_free(&out);
+                    return NULL;
+                }
+                if (escape_keyword_is(kw, kw_len, "d") ||
+                    escape_keyword_is(kw, kw_len, "t") ||
+                    escape_keyword_is(kw, kw_len, "ts") ||
+                    escape_keyword_is(kw, kw_len, "guid")) {
+                    const char *type =
+                        escape_keyword_is(kw, kw_len, "d") ? "date"
+                        : escape_keyword_is(kw, kw_len, "t") ? "time"
+                        : escape_keyword_is(kw, kw_len, "ts")
+                            ? "timestamp" : NULL;
+                    const char *p = inner;
+                    while (*p == ' ' || *p == '\t') p++;
+                    if (*p != '\'') {
+                        diag_set(diag, "HY000", 0,
+                                 "malformed ODBC literal escape "
+                                 "(expected a quoted literal)");
+                        free(inner);
+                        buf_free(&out);
+                        return NULL;
+                    }
+                    if (type != NULL &&
+                        escape_keyword_is(kw, kw_len, "t"))
+                        /* The server has DATE/TIMESTAMP literals
+                         * but no TIME literal; CAST is equivalent. */
+                        buf_printf(&out, "cast(%s as time)", p);
+                    else if (type != NULL)
+                        buf_printf(&out, "%s %s", type, p);
+                    else
+                        buf_printf(&out, "cast(%s as uuid)", p);
+                } else if (escape_keyword_is(kw, kw_len, "fn")) {
+                    if (!translate_fn_group(diag, &out, inner,
+                                            database_name)) {
+                        free(inner);
+                        buf_free(&out);
+                        return NULL;
+                    }
+                } else if (escape_keyword_is(kw, kw_len, "call")) {
+                    buf_printf(&out, "call %s", inner);
+                } else if (escape_keyword_is(kw, kw_len, "oj")) {
+                    /* Outer-join escape: emit the join text with
+                     * the OUTER keyword dropped (the server speaks
+                     * LEFT/RIGHT/FULL JOIN). Word-boundary,
+                     * case-insensitive removal outside literals is
+                     * approximated by the recursive translation
+                     * above plus this scan. */
+                    size_t k = 0;
+                    while (inner[k]) {
+                        if ((k == 0 || inner[k - 1] == ' ') &&
+                            (inner[k] == 'O' || inner[k] == 'o') &&
+                            vz_strcasecmp(
+                                (char[]){inner[k], inner[k + 1],
+                                         inner[k + 2], inner[k + 3],
+                                         inner[k + 4], '\0'},
+                                "outer") == 0 &&
+                            (inner[k + 5] == ' ' ||
+                             inner[k + 5] == '\t')) {
+                            k += 5;
+                            continue;
+                        }
+                        buf_u8(&out, (unsigned char)inner[k++]);
+                    }
+                } else { /* escape */
+                    const char *p = inner;
+                    while (*p == ' ' || *p == '\t') p++;
+                    if (strcmp(p, "'\\\\'") == 0) {
+                        /* Backslash is the server's LIKE escape
+                         * already; nothing to emit. */
+                    } else {
+                        diag_set(diag, "0A000", 0,
+                                 "{escape %s}: only the backslash "
+                                 "LIKE escape is supported", p);
+                        free(inner);
+                        buf_free(&out);
+                        return NULL;
+                    }
+                }
+                free(inner);
+            }
+            i += close + 1;
+        }
+    }
+    buf_u8(&out, 0);
+    if (out.oom) {
+        buf_free(&out);
+        diag_set(diag, "HY001", 0, "out of memory");
+        return NULL;
+    }
+    return (char *)out.data;
+}
+
+/* Translate unless SQL_ATTR_NOSCAN is set on the statement. Takes
+ * ownership of sql; returns the (possibly new) SQL or NULL with the
+ * statement diag set. */
+static char *stmt_translate_sql(VzStmt *stmt, char *sql) {
+    char *translated;
+    if (stmt->noscan) return sql;
+    translated = translate_escapes(&stmt->diag, sql,
+                                   stmt->dbc->database_name);
+    free(sql);
+    return translated;
 }
 
 /* Build the parameter values to send. expected_count is the number
@@ -3189,6 +4232,57 @@ static void free_param_values(VzValue *values, size_t count) {
     free(values);
 }
 
+
+/* SQL_ATTR_MAX_ROWS: drop materialised rows beyond the limit
+ * (0 = no limit). The server has already streamed the full result;
+ * this bounds what the application can fetch, per the attribute's
+ * contract. DML rows-affected is not affected. */
+static void result_apply_max_rows(VzStmt *stmt, VzResult *result) {
+    size_t i, j;
+    if (stmt->max_rows == 0) return;
+    if (result->n_rows <= (size_t)stmt->max_rows) return;
+    for (i = (size_t)stmt->max_rows; i < result->n_rows; i++) {
+        for (j = 0; j < result->n_cols; j++)
+            value_clear(&result->rows[i][j]);
+        free(result->rows[i]);
+        result->rows[i] = NULL;
+    }
+    result->n_rows = (size_t)stmt->max_rows;
+}
+
+/* SQL_ATTR_QUERY_TIMEOUT (seconds, 0 = no timeout): applied as the
+ * socket send/receive timeout for the duration of one wire
+ * operation. Caller holds the connection lock. A timeout leaves the
+ * stream desynchronised, so the connection is closed (the usual
+ * ODBC outcome) and the diag is HYT00. */
+static void stmt_timeout_begin(VzStmt *stmt) {
+    stmt->dbc->last_io_timed_out = 0;
+    if (stmt->query_timeout > 0)
+        set_socket_timeouts(stmt->dbc->sock,
+                            stmt->query_timeout > 0x7fffffffUL
+                                ? 0x7fffffff
+                                : (int)stmt->query_timeout);
+}
+
+static void stmt_timeout_end(VzStmt *stmt) {
+    if (stmt->query_timeout > 0 && stmt->dbc->sock != VZ_INVALID_SOCKET)
+        set_socket_timeouts(stmt->dbc->sock,
+                            stmt->dbc->connection_timeout);
+}
+
+static SQLRETURN stmt_transport_error(VzStmt *stmt, const char *what) {
+    if (stmt->dbc->last_io_timed_out) {
+        diag_set(&stmt->diag, "HYT00", 0,
+                 "query timeout expired (%lu seconds) during %s; "
+                 "the connection was closed",
+                 (unsigned long)stmt->query_timeout, what);
+    } else {
+        diag_set(&stmt->diag, "08S01", 0,
+                 "connection to the server was lost during %s", what);
+    }
+    return SQL_ERROR;
+}
+
 /* Execute SQL text (QUERY) or a prepared id (EXECUTE) on a statement,
  * materialising the result. Caller does NOT hold the lock. */
 static SQLRETURN stmt_execute_wire(VzStmt *stmt, const char *sql,
@@ -3227,8 +4321,10 @@ static SQLRETURN stmt_execute_wire(VzStmt *stmt, const char *sql,
     }
 
     dbc_lock(dbc);
+    stmt_timeout_begin(stmt);
     ret = dbc_ensure_transaction(dbc, &stmt->diag);
     if (ret != SQL_SUCCESS) {
+        stmt_timeout_end(stmt);
         dbc_unlock(dbc);
         buf_free(&payload);
         return ret;
@@ -3240,9 +4336,11 @@ static SQLRETURN stmt_execute_wire(VzStmt *stmt, const char *sql,
     rc = vz_run_query(dbc, use_prepared ? MSG_EXECUTE : MSG_QUERY,
                       &payload, &stmt->result, &err);
     buf_free(&payload);
+    stmt_timeout_end(stmt);
     dbc_unlock(dbc);
 
     if (rc == 1) {
+        result_apply_max_rows(stmt, &stmt->result);
         infer_column_types(&stmt->result);
         stmt->has_result = 1;
         stmt->cursor_open = stmt->result.n_cols > 0;
@@ -3261,9 +4359,7 @@ static SQLRETURN stmt_execute_wire(VzStmt *stmt, const char *sql,
                  "connection closed");
         return SQL_ERROR;
     }
-    diag_set(&stmt->diag, "08S01", 0,
-             "connection to the server was lost during execution");
-    return SQL_ERROR;
+    return stmt_transport_error(stmt, "execution");
 }
 
 /* Run an internal query (catalog functions) into a fresh result.
@@ -3288,14 +4384,17 @@ static SQLRETURN run_internal_query(VzStmt *stmt, const char *sql,
         return SQL_ERROR;
     }
     dbc_lock(dbc);
+    stmt_timeout_begin(stmt);
     ret = dbc_ensure_transaction(dbc, &stmt->diag);
     if (ret != SQL_SUCCESS) {
+        stmt_timeout_end(stmt);
         dbc_unlock(dbc);
         buf_free(&payload);
         return ret;
     }
     rc = vz_run_query(dbc, MSG_QUERY, &payload, result, &err);
     buf_free(&payload);
+    stmt_timeout_end(stmt);
     dbc_unlock(dbc);
     if (rc == 1) return SQL_SUCCESS;
     if (rc == 0) {
@@ -3304,10 +4403,12 @@ static SQLRETURN run_internal_query(VzStmt *stmt, const char *sql,
         free(err.message);
         return SQL_ERROR;
     }
-    diag_set(&stmt->diag, rc == -2 ? "HY001" : "08S01", 0,
-             rc == -2 ? "out of memory while receiving the result set"
-                      : "connection to the server was lost");
-    return SQL_ERROR;
+    if (rc == -2) {
+        diag_set(&stmt->diag, "HY001", 0,
+                 "out of memory while receiving the result set");
+        return SQL_ERROR;
+    }
+    return stmt_transport_error(stmt, "catalog query");
 }
 
 /* ------------------------------------------------------------------ */
@@ -3446,6 +4547,12 @@ static SQLRETURN convert_value(VzStmt *stmt, const VzValue *v,
                 diag_set(&stmt->diag, "HY001", 0, "out of memory");
                 return SQL_ERROR;
             }
+            /* SQL_ATTR_MAX_LENGTH caps the total character/binary
+             * data returned for the column (0 = no cap). The cap is
+             * not an error and is not signalled with 01004; buffer
+             * truncation within the capped length still is. */
+            if (stmt->max_length > 0 && text.len > (size_t)stmt->max_length)
+                text.len = (size_t)stmt->max_length;
             if (offset > text.len) offset = text.len;
             if (c_type == SQL_C_CHAR) {
                 size_t remaining = text.len - offset;
@@ -3532,6 +4639,9 @@ static SQLRETURN convert_value(VzStmt *stmt, const VzValue *v,
                          "value cannot be converted to SQL_C_BINARY");
                 return SQL_ERROR;
             }
+            if (stmt->max_length > 0 &&
+                src_len > (size_t)stmt->max_length)
+                src_len = (size_t)stmt->max_length;
             if (offset > src_len) offset = src_len;
             {
                 size_t remaining = src_len - offset;
@@ -4275,30 +5385,12 @@ SQLRETURN SQL_API SQLSetStmtAttr(SQLHSTMT statement_handle,
     switch (attribute) {
         case SQL_ATTR_QUERY_TIMEOUT:
             stmt->query_timeout = (SQLULEN)(uintptr_t)value;
-            if (stmt->query_timeout != 0) {
-                diag_set(&stmt->diag, "01S02", 0,
-                         "option value changed: query timeouts are "
-                         "not enforced by this driver");
-                return SQL_SUCCESS_WITH_INFO;
-            }
             return SQL_SUCCESS;
         case SQL_ATTR_MAX_ROWS:
             stmt->max_rows = (SQLULEN)(uintptr_t)value;
-            if (stmt->max_rows != 0) {
-                diag_set(&stmt->diag, "01S02", 0,
-                         "option value changed: SQL_ATTR_MAX_ROWS is "
-                         "accepted but not applied");
-                return SQL_SUCCESS_WITH_INFO;
-            }
             return SQL_SUCCESS;
         case SQL_ATTR_MAX_LENGTH:
             stmt->max_length = (SQLULEN)(uintptr_t)value;
-            if (stmt->max_length != 0) {
-                diag_set(&stmt->diag, "01S02", 0,
-                         "option value changed: SQL_ATTR_MAX_LENGTH "
-                         "is accepted but not applied");
-                return SQL_SUCCESS_WITH_INFO;
-            }
             return SQL_SUCCESS;
         case SQL_ATTR_NOSCAN:
             stmt->noscan = (int)(intptr_t)value;
@@ -4592,6 +5684,16 @@ SQLRETURN SQL_API SQLDriverConnect(SQLHDBC connection_handle,
             buf_printf(&out, "DATABASE=%s;", dbc->database_name);
         if (dbc->user_name && dbc->user_name[0])
             buf_printf(&out, "UID=%s;", dbc->user_name);
+        if (dbc->tls_active) {
+            buf_printf(&out, "SSLMODE=%s;",
+                       params.sslmode && params.sslmode[0]
+                           ? params.sslmode : "require");
+            if (params.sslca && params.sslca[0])
+                buf_printf(&out, "SSLCA=%s;", params.sslca);
+            if (params.sslservername && params.sslservername[0])
+                buf_printf(&out, "SSLSERVERNAME=%s;",
+                           params.sslservername);
+        }
         buf_u8(&out, 0);
         if (!out.oom) {
             SQLRETURN crc = copy_out_string(&dbc->diag,
@@ -4792,6 +5894,8 @@ SQLRETURN SQL_API SQLPrepare(SQLHSTMT statement_handle,
         diag_set(&stmt->diag, "08003", 0, "connection is not open");
         return SQL_ERROR;
     }
+    sql = stmt_translate_sql(stmt, sql);
+    if (sql == NULL) return SQL_ERROR;
     stmt_close_prepared(stmt);
     free(stmt->sql);
     stmt->sql = sql;
@@ -4809,8 +5913,10 @@ SQLRETURN SQL_API SQLPrepare(SQLHSTMT statement_handle,
         return SQL_ERROR;
     }
     dbc_lock(dbc);
+    stmt_timeout_begin(stmt);
     ret = dbc_ensure_transaction(dbc, &stmt->diag);
     if (ret != SQL_SUCCESS) {
+        stmt_timeout_end(stmt);
         dbc_unlock(dbc);
         buf_free(&payload);
         return ret;
@@ -4818,6 +5924,7 @@ SQLRETURN SQL_API SQLPrepare(SQLHSTMT statement_handle,
     rc = vz_request(dbc, MSG_PREPARE, &payload, MSG_PREPARED,
                     &reply, &reply_len, &err);
     buf_free(&payload);
+    stmt_timeout_end(stmt);
     dbc_unlock(dbc);
     if (rc == 1) {
         VzReader r;
@@ -4842,9 +5949,7 @@ SQLRETURN SQL_API SQLPrepare(SQLHSTMT statement_handle,
         free(err.message);
         return SQL_ERROR;
     }
-    diag_set(&stmt->diag, "08S01", 0,
-             "connection to the server was lost during SQLPrepare");
-    return SQL_ERROR;
+    return stmt_transport_error(stmt, "SQLPrepare");
 }
 
 SQLRETURN SQL_API SQLExecute(SQLHSTMT statement_handle) {
@@ -4877,6 +5982,8 @@ SQLRETURN SQL_API SQLExecDirect(SQLHSTMT statement_handle,
     /* Direct execution supersedes any prepared statement. Bound
      * parameters are honoured (many applications bind then
      * ExecDirect); the parameter count is taken from the bindings. */
+    sql = stmt_translate_sql(stmt, sql);
+    if (sql == NULL) return SQL_ERROR;
     stmt_close_prepared(stmt);
     free(stmt->sql);
     stmt->sql = sql;
@@ -5595,8 +6702,15 @@ SQLRETURN SQL_API SQLNativeSql(SQLHDBC connection_handle,
         diag_set(&dbc->diag, "HY009", 0, "NULL statement text");
         return SQL_ERROR;
     }
-    /* VAZI SQL is passed through unchanged (no ODBC escape-sequence
-     * translation: {fn ...}, {d ...} etc. are NOT rewritten). */
+    /* Show exactly what would be sent to the server: ODBC escape
+     * sequences translated, everything else unchanged. */
+    {
+        char *translated = translate_escapes(&dbc->diag, sql,
+                                             dbc->database_name);
+        free(sql);
+        if (translated == NULL) return SQL_ERROR;
+        sql = translated;
+    }
     rc = copy_out_string(&dbc->diag, sql, out_statement_text,
                          (SQLSMALLINT)buffer_length, &len);
     if (text_length2_ptr) *text_length2_ptr = len;
@@ -5609,6 +6723,7 @@ SQLRETURN SQL_API SQLNativeSql(SQLHDBC connection_handle,
 /* ------------------------------------------------------------------ */
 
 static SQLRETURN stmt_adopt_result(VzStmt *stmt, VzResult *result) {
+    result_apply_max_rows(stmt, result);
     result_clear(&stmt->result);
     stmt->result = *result;
     result_init(result);
@@ -5744,7 +6859,8 @@ static SQLRETURN describe_table(VzStmt *stmt, const char *table,
         return SQL_ERROR;
     }
     for (p = table; *p; p++) {
-        if (!isalnum((unsigned char)*p) && *p != '_' && *p != '$') {
+        if (!isalnum((unsigned char)*p) && *p != '_' && *p != '$' &&
+            *p != '.') {
             diag_set(&stmt->diag, "HY009", 0,
                      "table name '%s' is not a plain identifier; "
                      "catalog lookup by pattern is supported by "
@@ -5989,11 +7105,31 @@ done:
     return rc;
 }
 
-static SQLRETURN catalog_not_supported(VzStmt *stmt, const char *what) {
-    if (stmt == NULL) return SQL_INVALID_HANDLE;
-    diag_set(&stmt->diag, "0A000", 0,
-             "%s is not supported by the VAZI ODBC driver", what);
-    return SQL_ERROR;
+/* ------------------------------------------------------------------ */
+/* Catalog functions backed by SHOW INDEXES / SHOW FOREIGN KEYS /    */
+/* SHOW FUNCTIONS / SHOW GRANTS / DESCRIBE. Where the server has no  */
+/* such object (no procedures, no rowversion column, no grants) the  */
+/* result is an empty set with the correct column shape — never an  */
+/* invented row and never 0A000 for a question that has an answer.   */
+/* ------------------------------------------------------------------ */
+
+static const char *value_text_or_null(const VzValue *v) {
+    return (v->tag == VZ_TEXT && v->text != NULL) ? v->text : NULL;
+}
+
+/* Catalog/schema patterns: VAZI has one database per connection and
+ * reports catalog/schema as NULL (see SQLTables), so only a NULL,
+ * empty or "%" pattern can match. */
+static int catalog_pattern_matches(const char *pat) {
+    return pat == NULL || pat[0] == '\0' || strcmp(pat, "%") == 0;
+}
+
+static VzValue *catalog_row_alloc(VzStmt *stmt, VzResult *out, size_t n) {
+    VzValue *row = (VzValue *)calloc(n, sizeof(VzValue));
+    (void)out;
+    if (row == NULL)
+        diag_set(&stmt->diag, "HY001", 0, "out of memory");
+    return row;
 }
 
 SQLRETURN SQL_API SQLStatistics(SQLHSTMT statement_handle,
@@ -6003,11 +7139,118 @@ SQLRETURN SQL_API SQLStatistics(SQLHSTMT statement_handle,
                                 SQLSMALLINT name_length2, SQLCHAR *table_name,
                                 SQLSMALLINT name_length3,
                                 SQLUSMALLINT unique, SQLUSMALLINT reserved) {
-    (void)catalog_name; (void)name_length1; (void)schema_name;
-    (void)name_length2; (void)table_name; (void)name_length3;
-    (void)unique; (void)reserved;
-    return catalog_not_supported((VzStmt *)statement_handle,
-                                 "SQLStatistics");
+    static const char *const names[13] = {
+        "TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "NON_UNIQUE",
+        "INDEX_QUALIFIER", "INDEX_NAME", "TYPE", "ORDINAL_POSITION",
+        "COLUMN_NAME", "ASC_OR_DESC", "CARDINALITY", "PAGES",
+        "FILTER_CONDITION"
+    };
+    static const SQLSMALLINT types[13] = {
+        SQL_VARCHAR, SQL_VARCHAR, SQL_VARCHAR, SQL_SMALLINT,
+        SQL_VARCHAR, SQL_VARCHAR, SQL_SMALLINT, SQL_SMALLINT,
+        SQL_VARCHAR, SQL_VARCHAR, SQL_INTEGER, SQL_INTEGER, SQL_VARCHAR
+    };
+    VzStmt *stmt = (VzStmt *)statement_handle;
+    char *cat_pat, *schem_pat, *table_pat;
+    VzResult raw, out;
+    SQLRETURN rc;
+    size_t i;
+    (void)reserved;
+    if (stmt == NULL) return SQL_INVALID_HANDLE;
+    diag_clear(&stmt->diag);
+    cat_pat = input_string(catalog_name, name_length1);
+    schem_pat = input_string(schema_name, name_length2);
+    table_pat = input_string(table_name, name_length3);
+    result_init(&raw);
+    result_init(&out);
+    if (!result_set_columns(&out, names, types, 13)) {
+        diag_set(&stmt->diag, "HY001", 0, "out of memory");
+        rc = SQL_ERROR;
+        goto done;
+    }
+    /* SHOW INDEXES columns: table, index, unique, column, seq,
+     * expression, predicate, row_count (NULL until ANALYZE). */
+    rc = run_internal_query(stmt, "SHOW INDEXES", &raw);
+    if (rc != SQL_SUCCESS) goto done;
+    if (catalog_pattern_matches(cat_pat) &&
+        catalog_pattern_matches(schem_pat)) {
+        const char *stat_table = NULL;
+        for (i = 0; i < raw.n_rows; i++) {
+            VzValue *r = raw.rows[i];
+            const char *table, *index_name, *column, *predicate;
+            int is_unique;
+            VzValue *row;
+            if (raw.n_cols < 8) continue;
+            table = value_text_or_null(&r[0]);
+            index_name = value_text_or_null(&r[1]);
+            column = value_text_or_null(&r[3]);
+            predicate = value_text_or_null(&r[6]);
+            if (table == NULL || index_name == NULL) continue;
+            if (!pattern_match(table_pat, table)) continue;
+            is_unique = (r[2].tag == VZ_BOOL && r[2].i64);
+            if (unique == SQL_INDEX_UNIQUE && !is_unique) continue;
+            /* One SQL_TABLE_STAT row per table, only when ANALYZE
+             * statistics actually exist (row_count non-NULL). */
+            if (r[7].tag != VZ_NULL &&
+                (stat_table == NULL || strcmp(stat_table, table) != 0)) {
+                row = catalog_row_alloc(stmt, &out, 13);
+                if (row == NULL) { rc = SQL_ERROR; goto done; }
+                row[0] = make_null_value();
+                row[1] = make_null_value();
+                row[2] = make_text_value(table);
+                row[3] = make_null_value(); /* NON_UNIQUE */
+                row[4] = make_null_value(); /* INDEX_QUALIFIER */
+                row[5] = make_null_value(); /* INDEX_NAME */
+                row[6] = make_int_value(SQL_TABLE_STAT, VZ_INT16);
+                row[7] = make_int_value(0, VZ_INT16);
+                row[8] = make_null_value(); /* COLUMN_NAME */
+                row[9] = make_null_value(); /* ASC_OR_DESC */
+                row[10] = make_int_value(r[7].i64, VZ_INT32);
+                row[11] = make_null_value(); /* PAGES: not tracked */
+                row[12] = make_null_value(); /* FILTER_CONDITION */
+                if (!add_catalog_row(&out, row)) {
+                    diag_set(&stmt->diag, "HY001", 0, "out of memory");
+                    rc = SQL_ERROR;
+                    goto done;
+                }
+                stat_table = table;
+            }
+            row = catalog_row_alloc(stmt, &out, 13);
+            if (row == NULL) { rc = SQL_ERROR; goto done; }
+            row[0] = make_null_value();
+            row[1] = make_null_value();
+            row[2] = make_text_value(table);
+            row[3] = make_int_value(is_unique ? 0 : 1, VZ_INT16);
+            row[4] = make_null_value();
+            row[5] = make_text_value(index_name);
+            row[6] = make_int_value(SQL_INDEX_OTHER, VZ_INT16);
+            row[7] = make_int_value(r[4].i64, VZ_INT16);
+            /* NULL column = expression index (see SHOW INDEXES). */
+            row[8] = column ? make_text_value(column)
+                            : make_null_value();
+            row[9] = make_text_value("A");
+            row[10] = r[7].tag != VZ_NULL
+                          ? make_int_value(r[7].i64, VZ_INT32)
+                          : make_null_value();
+            row[11] = make_null_value();
+            row[12] = predicate ? make_text_value(predicate)
+                                : make_null_value();
+            if (!add_catalog_row(&out, row)) {
+                diag_set(&stmt->diag, "HY001", 0, "out of memory");
+                rc = SQL_ERROR;
+                goto done;
+            }
+        }
+    }
+    out.rows_affected = out.n_rows;
+    rc = stmt_adopt_result(stmt, &out);
+done:
+    result_clear(&raw);
+    result_clear(&out);
+    free(cat_pat);
+    free(schem_pat);
+    free(table_pat);
+    return rc;
 }
 
 SQLRETURN SQL_API SQLSpecialColumns(SQLHSTMT statement_handle,
@@ -6020,11 +7263,108 @@ SQLRETURN SQL_API SQLSpecialColumns(SQLHSTMT statement_handle,
                                     SQLSMALLINT name_length3,
                                     SQLUSMALLINT scope,
                                     SQLUSMALLINT nullable) {
-    (void)identifier_type; (void)catalog_name; (void)name_length1;
-    (void)schema_name; (void)name_length2; (void)table_name;
-    (void)name_length3; (void)scope; (void)nullable;
-    return catalog_not_supported((VzStmt *)statement_handle,
-                                 "SQLSpecialColumns");
+    static const char *const names[8] = {
+        "SCOPE", "COLUMN_NAME", "DATA_TYPE", "TYPE_NAME",
+        "COLUMN_SIZE", "BUFFER_LENGTH", "DECIMAL_DIGITS",
+        "PSEUDO_COLUMN"
+    };
+    static const SQLSMALLINT types[8] = {
+        SQL_SMALLINT, SQL_VARCHAR, SQL_SMALLINT, SQL_VARCHAR,
+        SQL_INTEGER, SQL_INTEGER, SQL_SMALLINT, SQL_SMALLINT
+    };
+    VzStmt *stmt = (VzStmt *)statement_handle;
+    char *table;
+    VzResult desc, out;
+    SQLRETURN rc;
+    size_t i;
+    (void)catalog_name; (void)name_length1;
+    (void)schema_name; (void)name_length2;
+    (void)scope; /* PK identity is valid for the whole session */
+    if (stmt == NULL) return SQL_INVALID_HANDLE;
+    diag_clear(&stmt->diag);
+    if (identifier_type != SQL_BEST_ROWID &&
+        identifier_type != SQL_ROWVER) {
+        diag_set(&stmt->diag, "HY097", 0,
+                 "invalid identifier type %u for SQLSpecialColumns",
+                 (unsigned)identifier_type);
+        return SQL_ERROR;
+    }
+    table = input_string(table_name, name_length3);
+    result_init(&desc);
+    result_init(&out);
+    if (!result_set_columns(&out, names, types, 8)) {
+        diag_set(&stmt->diag, "HY001", 0, "out of memory");
+        rc = SQL_ERROR;
+        goto done;
+    }
+    rc = describe_table(stmt, table, &desc);
+    if (rc != SQL_SUCCESS) goto done;
+    /* SQL_ROWVER: VAZI has no automatically-updated rowversion
+     * column, so the honest answer is zero rows. SQL_BEST_ROWID:
+     * the primary-key columns (stable for the session). */
+    if (identifier_type == SQL_BEST_ROWID) {
+        for (i = 0; i < desc.n_rows; i++) {
+            VzValue *drow = desc.rows[i];
+            VzColumn meta;
+            VzValue *row;
+            int col_nullable;
+            if (desc.n_cols < 7 || drow[0].tag != VZ_TEXT ||
+                drow[1].tag != VZ_TEXT)
+                continue;
+            if (!(drow[3].tag == VZ_BOOL && drow[3].i64)) continue;
+            col_nullable = (drow[2].tag == VZ_BOOL && drow[2].i64);
+            if (nullable == SQL_NO_NULLS && col_nullable) continue;
+            memset(&meta, 0, sizeof(meta));
+            meta.nullable = SQL_NULLABLE_UNKNOWN;
+            column_from_declared_type(&meta, drow[1].text);
+            row = catalog_row_alloc(stmt, &out, 8);
+            if (row == NULL) {
+                column_clear(&meta);
+                rc = SQL_ERROR;
+                goto done;
+            }
+            row[0] = make_int_value(SQL_SCOPE_SESSION, VZ_INT16);
+            row[1] = make_text_value(drow[0].text);
+            row[2] = make_int_value(meta.sql_type, VZ_INT16);
+            row[3] = make_text_value(meta.type_name);
+            row[4] = meta.column_size
+                         ? make_int_value((int64_t)meta.column_size,
+                                          VZ_INT32)
+                         : make_null_value();
+            row[5] = meta.octet_length
+                         ? make_int_value(meta.octet_length, VZ_INT32)
+                         : make_null_value();
+            row[6] = (meta.sql_type == SQL_DECIMAL ||
+                      meta.sql_type == SQL_NUMERIC ||
+                      meta.sql_type == SQL_TYPE_TIME ||
+                      meta.sql_type == SQL_TYPE_TIMESTAMP)
+                         ? make_int_value(meta.decimal_digits, VZ_INT16)
+                         : make_null_value();
+            row[7] = make_int_value(SQL_PC_NOT_PSEUDO, VZ_INT16);
+            column_clear(&meta);
+            if (!add_catalog_row(&out, row)) {
+                diag_set(&stmt->diag, "HY001", 0, "out of memory");
+                rc = SQL_ERROR;
+                goto done;
+            }
+        }
+    }
+    out.rows_affected = out.n_rows;
+    rc = stmt_adopt_result(stmt, &out);
+done:
+    result_clear(&desc);
+    result_clear(&out);
+    free(table);
+    return rc;
+}
+
+static int fk_action_code(const char *action) {
+    if (action == NULL) return SQL_NO_ACTION;
+    if (strcmp(action, "CASCADE") == 0) return SQL_CASCADE;
+    if (strcmp(action, "RESTRICT") == 0) return SQL_RESTRICT;
+    if (strcmp(action, "SET_NULL") == 0) return SQL_SET_NULL;
+    if (strcmp(action, "SET_DEFAULT") == 0) return SQL_SET_DEFAULT;
+    return SQL_NO_ACTION;
 }
 
 SQLRETURN SQL_API SQLForeignKeys(SQLHSTMT statement_handle,
@@ -6040,12 +7380,139 @@ SQLRETURN SQL_API SQLForeignKeys(SQLHSTMT statement_handle,
                                  SQLSMALLINT name_length5,
                                  SQLCHAR *fk_table_name,
                                  SQLSMALLINT name_length6) {
-    (void)pk_catalog_name; (void)name_length1; (void)pk_schema_name;
-    (void)name_length2; (void)pk_table_name; (void)name_length3;
-    (void)fk_catalog_name; (void)name_length4; (void)fk_schema_name;
-    (void)name_length5; (void)fk_table_name; (void)name_length6;
-    return catalog_not_supported((VzStmt *)statement_handle,
-                                 "SQLForeignKeys");
+    static const char *const names[14] = {
+        "PKTABLE_CAT", "PKTABLE_SCHEM", "PKTABLE_NAME",
+        "PKCOLUMN_NAME", "FKTABLE_CAT", "FKTABLE_SCHEM",
+        "FKTABLE_NAME", "FKCOLUMN_NAME", "KEY_SEQ", "UPDATE_RULE",
+        "DELETE_RULE", "FK_NAME", "PK_NAME", "DEFERRABILITY"
+    };
+    static const SQLSMALLINT types[14] = {
+        SQL_VARCHAR, SQL_VARCHAR, SQL_VARCHAR, SQL_VARCHAR,
+        SQL_VARCHAR, SQL_VARCHAR, SQL_VARCHAR, SQL_VARCHAR,
+        SQL_SMALLINT, SQL_SMALLINT, SQL_SMALLINT, SQL_VARCHAR,
+        SQL_VARCHAR, SQL_SMALLINT
+    };
+    VzStmt *stmt = (VzStmt *)statement_handle;
+    char *pk_cat, *pk_schem, *pk_table, *fk_cat, *fk_schem, *fk_table;
+    VzResult raw, out;
+    SQLRETURN rc;
+    size_t i;
+    if (stmt == NULL) return SQL_INVALID_HANDLE;
+    diag_clear(&stmt->diag);
+    pk_cat = input_string(pk_catalog_name, name_length1);
+    pk_schem = input_string(pk_schema_name, name_length2);
+    pk_table = input_string(pk_table_name, name_length3);
+    fk_cat = input_string(fk_catalog_name, name_length4);
+    fk_schem = input_string(fk_schema_name, name_length5);
+    fk_table = input_string(fk_table_name, name_length6);
+    result_init(&raw);
+    result_init(&out);
+    if (!result_set_columns(&out, names, types, 14)) {
+        diag_set(&stmt->diag, "HY001", 0, "out of memory");
+        rc = SQL_ERROR;
+        goto done;
+    }
+    /* SHOW FOREIGN KEYS columns: table, constraint, column, seq,
+     * ref_table, ref_column, on_delete, on_update. */
+    rc = run_internal_query(stmt, "SHOW FOREIGN KEYS", &raw);
+    if (rc != SQL_SUCCESS) goto done;
+    if (catalog_pattern_matches(pk_cat) &&
+        catalog_pattern_matches(pk_schem) &&
+        catalog_pattern_matches(fk_cat) &&
+        catalog_pattern_matches(fk_schem)) {
+        for (i = 0; i < raw.n_rows; i++) {
+            VzValue *r = raw.rows[i];
+            const char *ftable, *constraint, *fcolumn, *ptable,
+                *pcolumn;
+            VzValue *row;
+            if (raw.n_cols < 8) continue;
+            ftable = value_text_or_null(&r[0]);
+            constraint = value_text_or_null(&r[1]);
+            fcolumn = value_text_or_null(&r[2]);
+            ptable = value_text_or_null(&r[4]);
+            pcolumn = value_text_or_null(&r[5]);
+            if (ftable == NULL || ptable == NULL) continue;
+            if (!pattern_match(pk_table, ptable)) continue;
+            if (!pattern_match(fk_table, ftable)) continue;
+            row = catalog_row_alloc(stmt, &out, 14);
+            if (row == NULL) { rc = SQL_ERROR; goto done; }
+            row[0] = make_null_value();
+            row[1] = make_null_value();
+            row[2] = make_text_value(ptable);
+            row[3] = pcolumn ? make_text_value(pcolumn)
+                             : make_null_value();
+            row[4] = make_null_value();
+            row[5] = make_null_value();
+            row[6] = make_text_value(ftable);
+            row[7] = fcolumn ? make_text_value(fcolumn)
+                             : make_null_value();
+            row[8] = make_int_value(r[3].i64, VZ_INT16);
+            row[9] = make_int_value(
+                fk_action_code(value_text_or_null(&r[7])), VZ_INT16);
+            row[10] = make_int_value(
+                fk_action_code(value_text_or_null(&r[6])), VZ_INT16);
+            row[11] = constraint ? make_text_value(constraint)
+                                 : make_null_value();
+            row[12] = make_null_value(); /* PK constraint name */
+            row[13] = make_int_value(7, VZ_INT16); /* NOT DEFERRABLE */
+            if (!add_catalog_row(&out, row)) {
+                diag_set(&stmt->diag, "HY001", 0, "out of memory");
+                rc = SQL_ERROR;
+                goto done;
+            }
+        }
+    }
+    out.rows_affected = out.n_rows;
+    rc = stmt_adopt_result(stmt, &out);
+done:
+    result_clear(&raw);
+    result_clear(&out);
+    free(pk_cat); free(pk_schem); free(pk_table);
+    free(fk_cat); free(fk_schem); free(fk_table);
+    return rc;
+}
+
+/* Parse a SHOW FUNCTIONS argument list ("name TYPE, name2 TYPE2")
+ * into (name, type) pairs. Types may contain commas inside parens
+ * or quotes (DECIMAL(10,2), ENUM('a','b')). Returns count, or -1 on
+ * allocation failure. Caller frees with free_fn_args on both arrays. */
+static long parse_proc_args(const char *arg_text, char ***names_out,
+                            char ***types_out) {
+    char **pieces;
+    size_t count = 0, i;
+    char **names, **types;
+    *names_out = NULL;
+    *types_out = NULL;
+    pieces = split_fn_args(arg_text, &count);
+    if (pieces == NULL) return count == 0 ? 0 : -1;
+    names = (char **)calloc(count, sizeof(char *));
+    types = (char **)calloc(count, sizeof(char *));
+    if (names == NULL || types == NULL) {
+        free(names);
+        free(types);
+        free_fn_args(pieces, count);
+        return -1;
+    }
+    for (i = 0; i < count; i++) {
+        const char *p = pieces[i];
+        const char *space;
+        while (*p == ' ' || *p == '\t') p++;
+        space = p;
+        while (*space && *space != ' ' && *space != '\t') space++;
+        names[i] = vz_strndup(p, (size_t)(space - p));
+        while (*space == ' ' || *space == '\t') space++;
+        types[i] = vz_strdup(*space ? space : "TEXT");
+        if (names[i] == NULL || types[i] == NULL) {
+            free_fn_args(pieces, count);
+            free_fn_args(names, count);
+            free_fn_args(types, count);
+            return -1;
+        }
+    }
+    free_fn_args(pieces, count);
+    *names_out = names;
+    *types_out = types;
+    return (long)count;
 }
 
 SQLRETURN SQL_API SQLProcedures(SQLHSTMT statement_handle,
@@ -6054,10 +7521,86 @@ SQLRETURN SQL_API SQLProcedures(SQLHSTMT statement_handle,
                                 SQLCHAR *schema_name,
                                 SQLSMALLINT name_length2,
                                 SQLCHAR *proc_name, SQLSMALLINT name_length3) {
-    (void)catalog_name; (void)name_length1; (void)schema_name;
-    (void)name_length2; (void)proc_name; (void)name_length3;
-    return catalog_not_supported((VzStmt *)statement_handle,
-                                 "SQLProcedures");
+    static const char *const names[9] = {
+        "PROCEDURE_CAT", "PROCEDURE_SCHEM", "PROCEDURE_NAME",
+        "NUM_INPUT_PARAMS", "NUM_OUTPUT_PARAMS", "NUM_RESULT_SETS",
+        "REMARKS", "PROCEDURE_TYPE", "SPECIFIC_NAME"
+    };
+    static const SQLSMALLINT types[9] = {
+        SQL_VARCHAR, SQL_VARCHAR, SQL_VARCHAR, SQL_INTEGER,
+        SQL_INTEGER, SQL_INTEGER, SQL_VARCHAR, SQL_SMALLINT, SQL_VARCHAR
+    };
+    VzStmt *stmt = (VzStmt *)statement_handle;
+    char *cat_pat, *schem_pat, *proc_pat;
+    VzResult raw, out;
+    SQLRETURN rc;
+    size_t i;
+    if (stmt == NULL) return SQL_INVALID_HANDLE;
+    diag_clear(&stmt->diag);
+    cat_pat = input_string(catalog_name, name_length1);
+    schem_pat = input_string(schema_name, name_length2);
+    proc_pat = input_string(proc_name, name_length3);
+    result_init(&raw);
+    result_init(&out);
+    if (!result_set_columns(&out, names, types, 9)) {
+        diag_set(&stmt->diag, "HY001", 0, "out of memory");
+        rc = SQL_ERROR;
+        goto done;
+    }
+    /* SHOW FUNCTIONS columns: function, arguments, returns,
+     * volatility. Procedures are the rows with returns='procedure';
+     * scalar functions are not procedures and are not listed. */
+    rc = run_internal_query(stmt, "SHOW FUNCTIONS", &raw);
+    if (rc != SQL_SUCCESS) goto done;
+    if (catalog_pattern_matches(cat_pat) &&
+        catalog_pattern_matches(schem_pat)) {
+        for (i = 0; i < raw.n_rows; i++) {
+            VzValue *r = raw.rows[i];
+            const char *name, *arg_text, *returns;
+            char **arg_names = NULL, **arg_types = NULL;
+            long nargs;
+            VzValue *row;
+            if (raw.n_cols < 4) continue;
+            name = value_text_or_null(&r[0]);
+            arg_text = value_text_or_null(&r[1]);
+            returns = value_text_or_null(&r[2]);
+            if (name == NULL || returns == NULL) continue;
+            if (strcmp(returns, "procedure") != 0) continue;
+            if (!pattern_match(proc_pat, name)) continue;
+            nargs = parse_proc_args(arg_text ? arg_text : "",
+                                    &arg_names, &arg_types);
+            if (nargs < 0) {
+                diag_set(&stmt->diag, "HY001", 0, "out of memory");
+                rc = SQL_ERROR;
+                goto done;
+            }
+            free_fn_args(arg_names, (size_t)nargs);
+            free_fn_args(arg_types, (size_t)nargs);
+            row = catalog_row_alloc(stmt, &out, 9);
+            if (row == NULL) { rc = SQL_ERROR; goto done; }
+            row[0] = make_null_value();
+            row[1] = make_null_value();
+            row[2] = make_text_value(name);
+            row[3] = make_int_value(nargs, VZ_INT32);
+            row[4] = make_int_value(0, VZ_INT32); /* no OUT params */
+            row[5] = make_null_value(); /* result sets: unknown */
+            row[6] = make_null_value();
+            row[7] = make_int_value(SQL_PT_PROCEDURE, VZ_INT16);
+            row[8] = make_text_value(name);
+            if (!add_catalog_row(&out, row)) {
+                diag_set(&stmt->diag, "HY001", 0, "out of memory");
+                rc = SQL_ERROR;
+                goto done;
+            }
+        }
+    }
+    out.rows_affected = out.n_rows;
+    rc = stmt_adopt_result(stmt, &out);
+done:
+    result_clear(&raw);
+    result_clear(&out);
+    free(cat_pat); free(schem_pat); free(proc_pat);
+    return rc;
 }
 
 SQLRETURN SQL_API SQLProcedureColumns(SQLHSTMT statement_handle,
@@ -6069,12 +7612,166 @@ SQLRETURN SQL_API SQLProcedureColumns(SQLHSTMT statement_handle,
                                       SQLSMALLINT name_length3,
                                       SQLCHAR *column_name,
                                       SQLSMALLINT name_length4) {
-    (void)catalog_name; (void)name_length1; (void)schema_name;
-    (void)name_length2; (void)proc_name; (void)name_length3;
-    (void)column_name; (void)name_length4;
-    return catalog_not_supported((VzStmt *)statement_handle,
-                                 "SQLProcedureColumns");
+    static const char *const names[19] = {
+        "PROCEDURE_CAT", "PROCEDURE_SCHEM", "PROCEDURE_NAME",
+        "COLUMN_NAME", "COLUMN_TYPE", "DATA_TYPE", "TYPE_NAME",
+        "COLUMN_SIZE", "BUFFER_LENGTH", "DECIMAL_DIGITS",
+        "NUM_PREC_RADIX", "NULLABLE", "REMARKS", "COLUMN_DEF",
+        "SQL_DATA_TYPE", "SQL_DATETIME_SUB", "CHAR_OCTET_LENGTH",
+        "ORDINAL_POSITION", "IS_NULLABLE"
+    };
+    static const SQLSMALLINT types[19] = {
+        SQL_VARCHAR, SQL_VARCHAR, SQL_VARCHAR, SQL_VARCHAR,
+        SQL_SMALLINT, SQL_SMALLINT, SQL_VARCHAR, SQL_INTEGER,
+        SQL_INTEGER, SQL_SMALLINT, SQL_SMALLINT, SQL_SMALLINT,
+        SQL_VARCHAR, SQL_VARCHAR, SQL_SMALLINT, SQL_SMALLINT,
+        SQL_INTEGER, SQL_INTEGER, SQL_VARCHAR
+    };
+    VzStmt *stmt = (VzStmt *)statement_handle;
+    char *cat_pat, *schem_pat, *proc_pat, *column_pat;
+    VzResult raw, out;
+    SQLRETURN rc;
+    size_t i;
+    if (stmt == NULL) return SQL_INVALID_HANDLE;
+    diag_clear(&stmt->diag);
+    cat_pat = input_string(catalog_name, name_length1);
+    schem_pat = input_string(schema_name, name_length2);
+    proc_pat = input_string(proc_name, name_length3);
+    column_pat = input_string(column_name, name_length4);
+    result_init(&raw);
+    result_init(&out);
+    if (!result_set_columns(&out, names, types, 19)) {
+        diag_set(&stmt->diag, "HY001", 0, "out of memory");
+        rc = SQL_ERROR;
+        goto done;
+    }
+    rc = run_internal_query(stmt, "SHOW FUNCTIONS", &raw);
+    if (rc != SQL_SUCCESS) goto done;
+    if (catalog_pattern_matches(cat_pat) &&
+        catalog_pattern_matches(schem_pat)) {
+        for (i = 0; i < raw.n_rows; i++) {
+            VzValue *r = raw.rows[i];
+            const char *name, *arg_text, *returns;
+            char **arg_names = NULL, **arg_types = NULL;
+            long nargs, a;
+            if (raw.n_cols < 4) continue;
+            name = value_text_or_null(&r[0]);
+            arg_text = value_text_or_null(&r[1]);
+            returns = value_text_or_null(&r[2]);
+            if (name == NULL || returns == NULL) continue;
+            if (strcmp(returns, "procedure") != 0) continue;
+            if (!pattern_match(proc_pat, name)) continue;
+            nargs = parse_proc_args(arg_text ? arg_text : "",
+                                    &arg_names, &arg_types);
+            if (nargs < 0) {
+                diag_set(&stmt->diag, "HY001", 0, "out of memory");
+                rc = SQL_ERROR;
+                goto done;
+            }
+            for (a = 0; a < nargs; a++) {
+                VzColumn meta;
+                VzValue *row;
+                if (!pattern_match(column_pat, arg_names[a])) continue;
+                memset(&meta, 0, sizeof(meta));
+                meta.nullable = SQL_NULLABLE_UNKNOWN;
+                column_from_declared_type(&meta, arg_types[a]);
+                row = catalog_row_alloc(stmt, &out, 19);
+                if (row == NULL) {
+                    column_clear(&meta);
+                    free_fn_args(arg_names, (size_t)nargs);
+                    free_fn_args(arg_types, (size_t)nargs);
+                    rc = SQL_ERROR;
+                    goto done;
+                }
+                row[0] = make_null_value();
+                row[1] = make_null_value();
+                row[2] = make_text_value(name);
+                row[3] = make_text_value(arg_names[a]);
+                row[4] = make_int_value(SQL_PARAM_INPUT, VZ_INT16);
+                row[5] = make_int_value(meta.sql_type, VZ_INT16);
+                row[6] = make_text_value(meta.type_name);
+                row[7] = meta.column_size
+                             ? make_int_value((int64_t)meta.column_size,
+                                              VZ_INT32)
+                             : make_null_value();
+                row[8] = meta.octet_length
+                             ? make_int_value(meta.octet_length,
+                                              VZ_INT32)
+                             : make_null_value();
+                row[9] = (meta.sql_type == SQL_DECIMAL ||
+                          meta.sql_type == SQL_NUMERIC ||
+                          meta.sql_type == SQL_TYPE_TIME ||
+                          meta.sql_type == SQL_TYPE_TIMESTAMP)
+                             ? make_int_value(meta.decimal_digits,
+                                              VZ_INT16)
+                             : make_null_value();
+                row[10] = meta.num_prec_radix
+                              ? make_int_value(meta.num_prec_radix,
+                                               VZ_INT16)
+                              : make_null_value();
+                row[11] = make_int_value(SQL_NULLABLE_UNKNOWN,
+                                         VZ_INT16);
+                row[12] = make_null_value(); /* REMARKS */
+                row[13] = make_null_value(); /* COLUMN_DEF */
+                if (meta.sql_type == SQL_TYPE_DATE ||
+                    meta.sql_type == SQL_TYPE_TIME ||
+                    meta.sql_type == SQL_TYPE_TIMESTAMP) {
+                    row[14] = make_int_value(SQL_DATETIME, VZ_INT16);
+                    row[15] = make_int_value(
+                        meta.sql_type == SQL_TYPE_DATE ? SQL_CODE_DATE
+                        : meta.sql_type == SQL_TYPE_TIME
+                            ? SQL_CODE_TIME : SQL_CODE_TIMESTAMP,
+                        VZ_INT16);
+                } else {
+                    row[14] = make_int_value(meta.sql_type, VZ_INT16);
+                    row[15] = make_null_value();
+                }
+                row[16] = (meta.sql_type == SQL_CHAR ||
+                           meta.sql_type == SQL_VARCHAR ||
+                           meta.sql_type == SQL_LONGVARCHAR ||
+                           meta.sql_type == SQL_BINARY ||
+                           meta.sql_type == SQL_VARBINARY ||
+                           meta.sql_type == SQL_LONGVARBINARY)
+                              ? (meta.octet_length
+                                     ? make_int_value(meta.octet_length,
+                                                      VZ_INT32)
+                                     : make_null_value())
+                              : make_null_value();
+                row[17] = make_int_value(a + 1, VZ_INT32);
+                row[18] = make_text_value(""); /* nullability unknown */
+                column_clear(&meta);
+                if (!add_catalog_row(&out, row)) {
+                    free_fn_args(arg_names, (size_t)nargs);
+                    free_fn_args(arg_types, (size_t)nargs);
+                    diag_set(&stmt->diag, "HY001", 0, "out of memory");
+                    rc = SQL_ERROR;
+                    goto done;
+                }
+            }
+            free_fn_args(arg_names, (size_t)nargs);
+            free_fn_args(arg_types, (size_t)nargs);
+        }
+    }
+    out.rows_affected = out.n_rows;
+    rc = stmt_adopt_result(stmt, &out);
+done:
+    result_clear(&raw);
+    result_clear(&out);
+    free(cat_pat); free(schem_pat); free(proc_pat); free(column_pat);
+    return rc;
 }
+
+/* Privileges come from SHOW GRANTS, which reports the grants of the
+ * connected user plus PUBLIC grants (admins may see their own;
+ * other users' grants are not visible through it). Role-baseline
+ * access (admin/readwrite/readonly without explicit grants) has no
+ * grant rows and is therefore not represented here — see README.
+ * An "ALL" privilege is expanded to SELECT/INSERT/UPDATE/DELETE and
+ * a "*" table grant is expanded over the known tables. GRANTOR and
+ * IS_GRANTABLE are NULL (not tracked by the server). */
+static const char *const vz_all_privileges[4] = {
+    "SELECT", "INSERT", "UPDATE", "DELETE"
+};
 
 SQLRETURN SQL_API SQLTablePrivileges(SQLHSTMT statement_handle,
                                      SQLCHAR *catalog_name,
@@ -6083,10 +7780,92 @@ SQLRETURN SQL_API SQLTablePrivileges(SQLHSTMT statement_handle,
                                      SQLSMALLINT name_length2,
                                      SQLCHAR *table_name,
                                      SQLSMALLINT name_length3) {
-    (void)catalog_name; (void)name_length1; (void)schema_name;
-    (void)name_length2; (void)table_name; (void)name_length3;
-    return catalog_not_supported((VzStmt *)statement_handle,
-                                 "SQLTablePrivileges");
+    static const char *const names[7] = {
+        "TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "GRANTOR",
+        "GRANTEE", "PRIVILEGE", "IS_GRANTABLE"
+    };
+    static const SQLSMALLINT types[7] = {
+        SQL_VARCHAR, SQL_VARCHAR, SQL_VARCHAR, SQL_VARCHAR,
+        SQL_VARCHAR, SQL_VARCHAR, SQL_VARCHAR
+    };
+    VzStmt *stmt = (VzStmt *)statement_handle;
+    char *cat_pat, *schem_pat, *table_pat;
+    VzResult grants, tables, out;
+    SQLRETURN rc;
+    size_t i;
+    if (stmt == NULL) return SQL_INVALID_HANDLE;
+    diag_clear(&stmt->diag);
+    cat_pat = input_string(catalog_name, name_length1);
+    schem_pat = input_string(schema_name, name_length2);
+    table_pat = input_string(table_name, name_length3);
+    result_init(&grants);
+    result_init(&tables);
+    result_init(&out);
+    if (!result_set_columns(&out, names, types, 7)) {
+        diag_set(&stmt->diag, "HY001", 0, "out of memory");
+        rc = SQL_ERROR;
+        goto done;
+    }
+    /* SHOW GRANTS columns: grantee, table, privilege, columns,
+     * restricted. Table-level grants have columns='*'. */
+    rc = run_internal_query(stmt, "SHOW GRANTS", &grants);
+    if (rc != SQL_SUCCESS) goto done;
+    rc = run_internal_query(stmt, "SHOW TABLES", &tables);
+    if (rc != SQL_SUCCESS) goto done;
+    if (catalog_pattern_matches(cat_pat) &&
+        catalog_pattern_matches(schem_pat)) {
+        for (i = 0; i < grants.n_rows; i++) {
+            VzValue *r = grants.rows[i];
+            const char *grantee, *table, *privilege, *columns;
+            size_t ti;
+            int p, np;
+            if (grants.n_cols < 5) continue;
+            grantee = value_text_or_null(&r[0]);
+            table = value_text_or_null(&r[1]);
+            privilege = value_text_or_null(&r[2]);
+            columns = value_text_or_null(&r[3]);
+            if (grantee == NULL || table == NULL ||
+                privilege == NULL || columns == NULL)
+                continue;
+            if (strcmp(columns, "*") != 0) continue; /* column-level */
+            np = strcmp(privilege, "ALL") == 0 ? 4 : 1;
+            for (ti = 0; ti < tables.n_rows; ti++) {
+                const char *tname =
+                    value_text_or_null(&tables.rows[ti][0]);
+                if (tname == NULL) continue;
+                if (strcmp(table, "*") != 0 &&
+                    vz_strcasecmp(table, tname) != 0)
+                    continue;
+                if (!pattern_match(table_pat, tname)) continue;
+                for (p = 0; p < np; p++) {
+                    VzValue *row = catalog_row_alloc(stmt, &out, 7);
+                    if (row == NULL) { rc = SQL_ERROR; goto done; }
+                    row[0] = make_null_value();
+                    row[1] = make_null_value();
+                    row[2] = make_text_value(tname);
+                    row[3] = make_null_value(); /* GRANTOR */
+                    row[4] = make_text_value(grantee);
+                    row[5] = make_text_value(
+                        np == 4 ? vz_all_privileges[p] : privilege);
+                    row[6] = make_null_value(); /* IS_GRANTABLE */
+                    if (!add_catalog_row(&out, row)) {
+                        diag_set(&stmt->diag, "HY001", 0,
+                                 "out of memory");
+                        rc = SQL_ERROR;
+                        goto done;
+                    }
+                }
+            }
+        }
+    }
+    out.rows_affected = out.n_rows;
+    rc = stmt_adopt_result(stmt, &out);
+done:
+    result_clear(&grants);
+    result_clear(&tables);
+    result_clear(&out);
+    free(cat_pat); free(schem_pat); free(table_pat);
+    return rc;
 }
 
 SQLRETURN SQL_API SQLColumnPrivileges(SQLHSTMT statement_handle,
@@ -6098,11 +7877,148 @@ SQLRETURN SQL_API SQLColumnPrivileges(SQLHSTMT statement_handle,
                                       SQLSMALLINT name_length3,
                                       SQLCHAR *column_name,
                                       SQLSMALLINT name_length4) {
-    (void)catalog_name; (void)name_length1; (void)schema_name;
-    (void)name_length2; (void)table_name; (void)name_length3;
-    (void)column_name; (void)name_length4;
-    return catalog_not_supported((VzStmt *)statement_handle,
-                                 "SQLColumnPrivileges");
+    static const char *const names[8] = {
+        "TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "COLUMN_NAME",
+        "GRANTOR", "GRANTEE", "PRIVILEGE", "IS_GRANTABLE"
+    };
+    static const SQLSMALLINT types[8] = {
+        SQL_VARCHAR, SQL_VARCHAR, SQL_VARCHAR, SQL_VARCHAR,
+        SQL_VARCHAR, SQL_VARCHAR, SQL_VARCHAR, SQL_VARCHAR
+    };
+    VzStmt *stmt = (VzStmt *)statement_handle;
+    char *cat_pat, *schem_pat, *table_pat, *column_pat;
+    VzResult grants, tables, out;
+    SQLRETURN rc;
+    size_t i;
+    if (stmt == NULL) return SQL_INVALID_HANDLE;
+    diag_clear(&stmt->diag);
+    cat_pat = input_string(catalog_name, name_length1);
+    schem_pat = input_string(schema_name, name_length2);
+    table_pat = input_string(table_name, name_length3);
+    column_pat = input_string(column_name, name_length4);
+    result_init(&grants);
+    result_init(&tables);
+    result_init(&out);
+    if (!result_set_columns(&out, names, types, 8)) {
+        diag_set(&stmt->diag, "HY001", 0, "out of memory");
+        rc = SQL_ERROR;
+        goto done;
+    }
+    rc = run_internal_query(stmt, "SHOW GRANTS", &grants);
+    if (rc != SQL_SUCCESS) goto done;
+    rc = run_internal_query(stmt, "SHOW TABLES", &tables);
+    if (rc != SQL_SUCCESS) goto done;
+    if (catalog_pattern_matches(cat_pat) &&
+        catalog_pattern_matches(schem_pat)) {
+        for (i = 0; i < grants.n_rows; i++) {
+            VzValue *r = grants.rows[i];
+            const char *grantee, *table, *privilege, *columns;
+            size_t ti;
+            int p, np;
+            if (grants.n_cols < 5) continue;
+            grantee = value_text_or_null(&r[0]);
+            table = value_text_or_null(&r[1]);
+            privilege = value_text_or_null(&r[2]);
+            columns = value_text_or_null(&r[3]);
+            if (grantee == NULL || table == NULL ||
+                privilege == NULL || columns == NULL)
+                continue;
+            np = strcmp(privilege, "ALL") == 0 ? 4 : 1;
+            for (ti = 0; ti < tables.n_rows; ti++) {
+                const char *tname =
+                    value_text_or_null(&tables.rows[ti][0]);
+                char **col_names = NULL;
+                size_t ncols = 0, ci;
+                if (tname == NULL) continue;
+                if (strcmp(table, "*") != 0 &&
+                    vz_strcasecmp(table, tname) != 0)
+                    continue;
+                if (!pattern_match(table_pat, tname)) continue;
+                if (strcmp(columns, "*") == 0) {
+                    /* Table-level grant covers every column. */
+                    VzResult desc;
+                    size_t di;
+                    result_init(&desc);
+                    rc = describe_table(stmt, tname, &desc);
+                    if (rc != SQL_SUCCESS) {
+                        result_clear(&desc);
+                        goto done;
+                    }
+                    col_names = (char **)calloc(
+                        desc.n_rows ? desc.n_rows : 1, sizeof(char *));
+                    if (col_names == NULL) {
+                        result_clear(&desc);
+                        diag_set(&stmt->diag, "HY001", 0,
+                                 "out of memory");
+                        rc = SQL_ERROR;
+                        goto done;
+                    }
+                    for (di = 0; di < desc.n_rows; di++) {
+                        const char *cname = desc.n_cols >= 1
+                            ? value_text_or_null(&desc.rows[di][0])
+                            : NULL;
+                        if (cname != NULL)
+                            col_names[ncols++] = vz_strdup(cname);
+                    }
+                    result_clear(&desc);
+                } else {
+                    col_names = split_fn_args(columns, &ncols);
+                    if (col_names == NULL && ncols != 0) {
+                        diag_set(&stmt->diag, "HY001", 0,
+                                 "out of memory");
+                        rc = SQL_ERROR;
+                        goto done;
+                    }
+                }
+                for (ci = 0; ci < ncols; ci++) {
+                    if (col_names[ci] == NULL) continue;
+                    if (!pattern_match(column_pat, col_names[ci]))
+                        continue;
+                    for (p = 0; p < np; p++) {
+                        VzValue *row =
+                            catalog_row_alloc(stmt, &out, 8);
+                        if (row == NULL) {
+                            free_fn_args(col_names, ncols);
+                            rc = SQL_ERROR;
+                            goto done;
+                        }
+                        row[0] = make_null_value();
+                        row[1] = make_null_value();
+                        row[2] = make_text_value(tname);
+                        row[3] = make_text_value(col_names[ci]);
+                        row[4] = make_null_value();
+                        row[5] = make_text_value(grantee);
+                        row[6] = make_text_value(
+                            np == 4 ? vz_all_privileges[p] : privilege);
+                        row[7] = make_null_value();
+                        if (!add_catalog_row(&out, row)) {
+                            free_fn_args(col_names, ncols);
+                            diag_set(&stmt->diag, "HY001", 0,
+                                     "out of memory");
+                            rc = SQL_ERROR;
+                            goto done;
+                        }
+                    }
+                }
+                free_fn_args(col_names, ncols);
+            }
+        }
+    }
+    out.rows_affected = out.n_rows;
+    rc = stmt_adopt_result(stmt, &out);
+done:
+    result_clear(&grants);
+    result_clear(&tables);
+    result_clear(&out);
+    free(cat_pat); free(schem_pat); free(table_pat); free(column_pat);
+    return rc;
+}
+
+static SQLRETURN catalog_not_supported(VzStmt *stmt, const char *what) {
+    if (stmt == NULL) return SQL_INVALID_HANDLE;
+    diag_set(&stmt->diag, "0A000", 0,
+             "%s is not supported by the VAZI ODBC driver", what);
+    return SQL_ERROR;
 }
 
 SQLRETURN SQL_API SQLBulkOperations(SQLHSTMT statement_handle,
@@ -6568,7 +8484,7 @@ SQLRETURN SQL_API SQLGetInfo(SQLHDBC connection_handle,
             break;
         case SQL_ACCESSIBLE_TABLES:
         case SQL_ACCESSIBLE_PROCEDURES:
-            str_value = "N";
+            str_value = "Y";
             kind = 1;
             break;
         case SQL_EXPRESSIONS_IN_ORDERBY:
@@ -6738,18 +8654,57 @@ SQLRETURN SQL_API SQLGetInfo(SQLHDBC connection_handle,
             num_value = 0;
             kind = 2;
             break;
-        case SQL_CONVERT_FUNCTIONS:
-        case SQL_NUMERIC_FUNCTIONS:
         case SQL_STRING_FUNCTIONS:
+            num_value = SQL_FN_STR_CONCAT | SQL_FN_STR_INSERT |
+                        SQL_FN_STR_LEFT | SQL_FN_STR_LTRIM |
+                        SQL_FN_STR_LENGTH | SQL_FN_STR_LOCATE |
+                        SQL_FN_STR_LCASE | SQL_FN_STR_REPEAT |
+                        SQL_FN_STR_REPLACE | SQL_FN_STR_RIGHT |
+                        SQL_FN_STR_RTRIM | SQL_FN_STR_SUBSTRING |
+                        SQL_FN_STR_UCASE | SQL_FN_STR_SPACE;
+            kind = 2;
+            break;
+        case SQL_NUMERIC_FUNCTIONS:
+            num_value = SQL_FN_NUM_ABS | SQL_FN_NUM_CEILING |
+                        SQL_FN_NUM_EXP | SQL_FN_NUM_FLOOR |
+                        SQL_FN_NUM_LOG | SQL_FN_NUM_LOG10 |
+                        SQL_FN_NUM_MOD | SQL_FN_NUM_PI |
+                        SQL_FN_NUM_POWER | SQL_FN_NUM_ROUND |
+                        SQL_FN_NUM_SIGN | SQL_FN_NUM_SQRT |
+                        SQL_FN_NUM_TRUNCATE;
+            kind = 2;
+            break;
         case SQL_SYSTEM_FUNCTIONS:
+            num_value = SQL_FN_SYS_DBNAME | SQL_FN_SYS_IFNULL |
+                        SQL_FN_SYS_USERNAME;
+            kind = 2;
+            break;
         case SQL_TIMEDATE_FUNCTIONS:
+            num_value = SQL_FN_TD_CURDATE | SQL_FN_TD_CURTIME |
+                        SQL_FN_TD_DAYOFMONTH | SQL_FN_TD_DAYOFWEEK |
+                        SQL_FN_TD_DAYOFYEAR | SQL_FN_TD_HOUR |
+                        SQL_FN_TD_MINUTE | SQL_FN_TD_MONTH |
+                        SQL_FN_TD_NOW | SQL_FN_TD_QUARTER |
+                        SQL_FN_TD_SECOND | SQL_FN_TD_TIMESTAMPADD |
+                        SQL_FN_TD_TIMESTAMPDIFF | SQL_FN_TD_WEEK |
+                        SQL_FN_TD_YEAR;
+            kind = 2;
+            break;
         case SQL_TIMEDATE_ADD_INTERVALS:
         case SQL_TIMEDATE_DIFF_INTERVALS:
+            num_value = SQL_FN_TSI_SECOND | SQL_FN_TSI_MINUTE |
+                        SQL_FN_TSI_HOUR | SQL_FN_TSI_DAY |
+                        SQL_FN_TSI_WEEK | SQL_FN_TSI_MONTH |
+                        SQL_FN_TSI_QUARTER | SQL_FN_TSI_YEAR;
+            kind = 2;
+            break;
+        case SQL_CONVERT_FUNCTIONS:
+            num_value = SQL_FN_CVT_CONVERT;
+            kind = 2;
+            break;
         case SQL_OJ_CAPABILITIES:
-            /* Not enumerated: reporting 0 rather than claiming
-             * function support the driver has not verified. SQL
-             * functions are the server's, passed through as text. */
-            num_value = 0;
+            num_value = SQL_OJ_LEFT | SQL_OJ_RIGHT | SQL_OJ_FULL |
+                        SQL_OJ_INNER | SQL_OJ_ALL_COMPARISON_OPS;
             kind = 2;
             break;
         default:
@@ -6800,7 +8755,10 @@ static const SQLUSMALLINT vz_supported_functions[] = {
     SQL_API_SQLSETCONNECTOPTION, SQL_API_SQLSETSTMTOPTION,
     SQL_API_SQLTABLES, SQL_API_SQLCOLUMNS, SQL_API_SQLMORERESULTS,
     SQL_API_SQLNATIVESQL, SQL_API_SQLNUMPARAMS, SQL_API_SQLPRIMARYKEYS,
-    SQL_API_SQLDESCRIBEPARAM,
+    SQL_API_SQLDESCRIBEPARAM, SQL_API_SQLSTATISTICS,
+    SQL_API_SQLSPECIALCOLUMNS, SQL_API_SQLFOREIGNKEYS,
+    SQL_API_SQLPROCEDURES, SQL_API_SQLPROCEDURECOLUMNS,
+    SQL_API_SQLTABLEPRIVILEGES, SQL_API_SQLCOLUMNPRIVILEGES,
     SQL_API_SQLALLOCHANDLE, SQL_API_SQLBINDPARAMETER,
     SQL_API_SQLCLOSECURSOR, SQL_API_SQLCOLATTRIBUTE, SQL_API_SQLENDTRAN,
     SQL_API_SQLFETCHSCROLL, SQL_API_SQLFREEHANDLE,
@@ -7173,6 +9131,163 @@ SQLRETURN SQL_API SQLPrimaryKeysW(SQLHSTMT statement_handle,
     free(cat);
     free(schem);
     free(table);
+    return rc;
+}
+
+SQLRETURN SQL_API SQLStatisticsW(SQLHSTMT statement_handle,
+                                 SQLWCHAR *catalog_name,
+                                 SQLSMALLINT name_length1,
+                                 SQLWCHAR *schema_name,
+                                 SQLSMALLINT name_length2,
+                                 SQLWCHAR *table_name,
+                                 SQLSMALLINT name_length3,
+                                 SQLUSMALLINT unique, SQLUSMALLINT reserved) {
+    char *cat = input_wstring(catalog_name, name_length1);
+    char *schem = input_wstring(schema_name, name_length2);
+    char *table = input_wstring(table_name, name_length3);
+    SQLRETURN rc = SQLStatistics(statement_handle, (SQLCHAR *)cat, SQL_NTS,
+                                 (SQLCHAR *)schem, SQL_NTS,
+                                 (SQLCHAR *)table, SQL_NTS, unique,
+                                 reserved);
+    free(cat);
+    free(schem);
+    free(table);
+    return rc;
+}
+
+SQLRETURN SQL_API SQLSpecialColumnsW(SQLHSTMT statement_handle,
+                                     SQLUSMALLINT identifier_type,
+                                     SQLWCHAR *catalog_name,
+                                     SQLSMALLINT name_length1,
+                                     SQLWCHAR *schema_name,
+                                     SQLSMALLINT name_length2,
+                                     SQLWCHAR *table_name,
+                                     SQLSMALLINT name_length3,
+                                     SQLUSMALLINT scope,
+                                     SQLUSMALLINT nullable) {
+    char *cat = input_wstring(catalog_name, name_length1);
+    char *schem = input_wstring(schema_name, name_length2);
+    char *table = input_wstring(table_name, name_length3);
+    SQLRETURN rc = SQLSpecialColumns(
+        statement_handle, identifier_type, (SQLCHAR *)cat, SQL_NTS,
+        (SQLCHAR *)schem, SQL_NTS, (SQLCHAR *)table, SQL_NTS, scope,
+        nullable);
+    free(cat);
+    free(schem);
+    free(table);
+    return rc;
+}
+
+SQLRETURN SQL_API SQLForeignKeysW(SQLHSTMT statement_handle,
+                                  SQLWCHAR *pk_catalog_name,
+                                  SQLSMALLINT name_length1,
+                                  SQLWCHAR *pk_schema_name,
+                                  SQLSMALLINT name_length2,
+                                  SQLWCHAR *pk_table_name,
+                                  SQLSMALLINT name_length3,
+                                  SQLWCHAR *fk_catalog_name,
+                                  SQLSMALLINT name_length4,
+                                  SQLWCHAR *fk_schema_name,
+                                  SQLSMALLINT name_length5,
+                                  SQLWCHAR *fk_table_name,
+                                  SQLSMALLINT name_length6) {
+    char *pk_cat = input_wstring(pk_catalog_name, name_length1);
+    char *pk_schem = input_wstring(pk_schema_name, name_length2);
+    char *pk_table = input_wstring(pk_table_name, name_length3);
+    char *fk_cat = input_wstring(fk_catalog_name, name_length4);
+    char *fk_schem = input_wstring(fk_schema_name, name_length5);
+    char *fk_table = input_wstring(fk_table_name, name_length6);
+    SQLRETURN rc = SQLForeignKeys(
+        statement_handle, (SQLCHAR *)pk_cat, SQL_NTS,
+        (SQLCHAR *)pk_schem, SQL_NTS, (SQLCHAR *)pk_table, SQL_NTS,
+        (SQLCHAR *)fk_cat, SQL_NTS, (SQLCHAR *)fk_schem, SQL_NTS,
+        (SQLCHAR *)fk_table, SQL_NTS);
+    free(pk_cat); free(pk_schem); free(pk_table);
+    free(fk_cat); free(fk_schem); free(fk_table);
+    return rc;
+}
+
+SQLRETURN SQL_API SQLProceduresW(SQLHSTMT statement_handle,
+                                 SQLWCHAR *catalog_name,
+                                 SQLSMALLINT name_length1,
+                                 SQLWCHAR *schema_name,
+                                 SQLSMALLINT name_length2,
+                                 SQLWCHAR *proc_name,
+                                 SQLSMALLINT name_length3) {
+    char *cat = input_wstring(catalog_name, name_length1);
+    char *schem = input_wstring(schema_name, name_length2);
+    char *proc = input_wstring(proc_name, name_length3);
+    SQLRETURN rc = SQLProcedures(statement_handle, (SQLCHAR *)cat, SQL_NTS,
+                                 (SQLCHAR *)schem, SQL_NTS,
+                                 (SQLCHAR *)proc, SQL_NTS);
+    free(cat);
+    free(schem);
+    free(proc);
+    return rc;
+}
+
+SQLRETURN SQL_API SQLProcedureColumnsW(SQLHSTMT statement_handle,
+                                       SQLWCHAR *catalog_name,
+                                       SQLSMALLINT name_length1,
+                                       SQLWCHAR *schema_name,
+                                       SQLSMALLINT name_length2,
+                                       SQLWCHAR *proc_name,
+                                       SQLSMALLINT name_length3,
+                                       SQLWCHAR *column_name,
+                                       SQLSMALLINT name_length4) {
+    char *cat = input_wstring(catalog_name, name_length1);
+    char *schem = input_wstring(schema_name, name_length2);
+    char *proc = input_wstring(proc_name, name_length3);
+    char *column = input_wstring(column_name, name_length4);
+    SQLRETURN rc = SQLProcedureColumns(
+        statement_handle, (SQLCHAR *)cat, SQL_NTS, (SQLCHAR *)schem,
+        SQL_NTS, (SQLCHAR *)proc, SQL_NTS, (SQLCHAR *)column, SQL_NTS);
+    free(cat);
+    free(schem);
+    free(proc);
+    free(column);
+    return rc;
+}
+
+SQLRETURN SQL_API SQLTablePrivilegesW(SQLHSTMT statement_handle,
+                                      SQLWCHAR *catalog_name,
+                                      SQLSMALLINT name_length1,
+                                      SQLWCHAR *schema_name,
+                                      SQLSMALLINT name_length2,
+                                      SQLWCHAR *table_name,
+                                      SQLSMALLINT name_length3) {
+    char *cat = input_wstring(catalog_name, name_length1);
+    char *schem = input_wstring(schema_name, name_length2);
+    char *table = input_wstring(table_name, name_length3);
+    SQLRETURN rc = SQLTablePrivileges(
+        statement_handle, (SQLCHAR *)cat, SQL_NTS, (SQLCHAR *)schem,
+        SQL_NTS, (SQLCHAR *)table, SQL_NTS);
+    free(cat);
+    free(schem);
+    free(table);
+    return rc;
+}
+
+SQLRETURN SQL_API SQLColumnPrivilegesW(SQLHSTMT statement_handle,
+                                       SQLWCHAR *catalog_name,
+                                       SQLSMALLINT name_length1,
+                                       SQLWCHAR *schema_name,
+                                       SQLSMALLINT name_length2,
+                                       SQLWCHAR *table_name,
+                                       SQLSMALLINT name_length3,
+                                       SQLWCHAR *column_name,
+                                       SQLSMALLINT name_length4) {
+    char *cat = input_wstring(catalog_name, name_length1);
+    char *schem = input_wstring(schema_name, name_length2);
+    char *table = input_wstring(table_name, name_length3);
+    char *column = input_wstring(column_name, name_length4);
+    SQLRETURN rc = SQLColumnPrivileges(
+        statement_handle, (SQLCHAR *)cat, SQL_NTS, (SQLCHAR *)schem,
+        SQL_NTS, (SQLCHAR *)table, SQL_NTS, (SQLCHAR *)column, SQL_NTS);
+    free(cat);
+    free(schem);
+    free(table);
+    free(column);
     return rc;
 }
 

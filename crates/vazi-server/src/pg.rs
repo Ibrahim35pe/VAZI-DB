@@ -1925,6 +1925,8 @@ impl Prepared {
                     | Statement::ShowTriggers
                     | Statement::ShowGrants(_)
                     | Statement::ShowConfig(_)
+                    | Statement::ShowIndexes(_)
+                    | Statement::ShowForeignKeys(_)
                     | Statement::Describe(_)
                     | Statement::Explain { analyze: false, .. }
             ),
@@ -4201,6 +4203,26 @@ fn derive_row_desc(shared: &Shared, prepared: &Prepared) -> Option<Vec<ColDesc>>
                 derive_projections(returning, &[table_info], &view)
             }
             Statement::ShowTables => Some(vec![ColDesc::text("table", 25)]),
+            Statement::ShowIndexes(_) => Some(vec![
+                ColDesc::text("table", 25),
+                ColDesc::text("index", 25),
+                ColDesc::text("unique", 16),
+                ColDesc::text("column", 25),
+                ColDesc::text("seq", 20),
+                ColDesc::text("expression", 25),
+                ColDesc::text("predicate", 25),
+                ColDesc::text("row_count", 20),
+            ]),
+            Statement::ShowForeignKeys(_) => Some(vec![
+                ColDesc::text("table", 25),
+                ColDesc::text("constraint", 25),
+                ColDesc::text("column", 25),
+                ColDesc::text("seq", 20),
+                ColDesc::text("ref_table", 25),
+                ColDesc::text("ref_column", 25),
+                ColDesc::text("on_delete", 25),
+                ColDesc::text("on_update", 25),
+            ]),
             Statement::ShowTriggers => Some(vec![
                 ColDesc::text("trigger", 25),
                 ColDesc::text("table", 25),

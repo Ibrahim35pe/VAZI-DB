@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
-# Intended for crates.io once Ibrahim publishes (NOT PUBLISHED yet).
+# Published on crates.io.
 publish = true
 description = "Vazi DB core: identifiers, error model, CRC32, format constants"
 

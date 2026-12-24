@@ -376,7 +376,14 @@ CALL transfer(1, 2, 30);
 ## Optimizer statistics and plan cache
 
 `ANALYZE [table]` collects row/null/distinct counts; `SHOW STATS
-[table]` displays them (empty until the first `ANALYZE`). Each
+[table]` displays them (empty until the first `ANALYZE`).
+`SHOW INDEXES [ON table]` lists index metadata from the catalog
+(table, index, unique, column, seq, expression, predicate,
+row_count — NULL until `ANALYZE`), one row per key column, and
+`SHOW FOREIGN KEYS [ON table]` lists foreign keys (table,
+constraint, column, seq, ref_table, ref_column, on_delete,
+on_update); both back the ODBC driver's `SQLStatistics` /
+`SQLForeignKeys` and are usable from any client. Each
 session keeps a bounded parsed-statement cache (128 entries, cleared
 wholesale at capacity); `SHOW plan_cache` reports entries/hits/misses.
 This caches parsing, not execution plans or results.

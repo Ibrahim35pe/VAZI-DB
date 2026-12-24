@@ -956,6 +956,12 @@ pub enum Statement {
     },
     ShowFunctions,
     ShowStats(Option<String>),
+    /// SHOW INDEXES [ON table] — index metadata from the catalog
+    /// (added for ODBC SQLStatistics; one row per key column).
+    ShowIndexes(Option<String>),
+    /// SHOW FOREIGN KEYS [ON table] — FK metadata from the catalog
+    /// (added for ODBC SQLForeignKeys; one row per key column).
+    ShowForeignKeys(Option<String>),
     /// Only inside a trigger body: `SET NEW.col = expr` (BEFORE triggers).
     TriggerSetNew {
         column: String,
@@ -2305,6 +2311,23 @@ impl Parser {
             }
             if self.eat_kw("functions") {
                 return Ok(Statement::ShowFunctions);
+            }
+            if self.eat_kw("indexes") {
+                let table = if self.eat_kw("on") || matches!(self.peek(), Token::Ident(_)) {
+                    Some(self.qualified_ident()?)
+                } else {
+                    None
+                };
+                return Ok(Statement::ShowIndexes(table));
+            }
+            if self.eat_kw("foreign") {
+                self.expect_kw("keys")?;
+                let table = if self.eat_kw("on") || matches!(self.peek(), Token::Ident(_)) {
+                    Some(self.qualified_ident()?)
+                } else {
+                    None
+                };
+                return Ok(Statement::ShowForeignKeys(table));
             }
             if self.eat_kw("stats") {
                 let table = if matches!(self.peek(), Token::Ident(_)) {
