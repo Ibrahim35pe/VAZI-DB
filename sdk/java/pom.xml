@@ -4,13 +4,13 @@
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
   <modelVersion>4.0.0</modelVersion>
-  <groupId>io.vazi</groupId>
+  <groupId>io.github.ibrahim35pe</groupId>
   <artifactId>vazi-java</artifactId>
   <version>3.0.0</version>
   <packaging>jar</packaging>
   <name>Vazi DB Java SDK (UNTESTED-NO-TOOLCHAIN)</name>
-  <description>Vazi DB Java client SDK over VZP/1 (NOT PUBLISHED; UNTESTED-NO-TOOLCHAIN until CI runs it)</description>
-  <url>https://github.com/Ibrahim35pe/vazi</url>
+  <description>Vazi DB Java client SDK over VZP/1 (Published to Maven Central under io.github.ibrahim35pe)</description>
+  <url>https://github.com/Ibrahim35pe/VAZI-DB</url>
   <licenses>
     <license><name>Apache License, Version 2.0</name>
       <url>https://www.apache.org/licenses/LICENSE-2.0.txt</url></license>
@@ -19,9 +19,9 @@
     <developer><id>ibrahim</id><name>Ibrahim</name></developer>
   </developers>
   <scm>
-    <connection>scm:git:https://github.com/Ibrahim35pe/vazi.git</connection>
-    <developerConnection>scm:git:https://github.com/Ibrahim35pe/vazi.git</developerConnection>
-    <url>https://github.com/Ibrahim35pe/vazi</url>
+    <connection>scm:git:https://github.com/Ibrahim35pe/VAZI-DB.git</connection>
+    <developerConnection>scm:git:https://github.com/Ibrahim35pe/VAZI-DB.git</developerConnection>
+    <url>https://github.com/Ibrahim35pe/VAZI-DB</url>
   </scm>
   <properties>
     <maven.compiler.release>17</maven.compiler.release>
@@ -60,6 +60,33 @@
         <executions><execution><id>attach-javadocs</id>
           <goals><goal>jar</goal></goals></execution></executions>
         <configuration><doclint>none</doclint></configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.sonatype.central</groupId>
+        <artifactId>central-publishing-maven-plugin</artifactId>
+        <version>0.12.0</version>
+        <extensions>true</extensions>
+        <configuration>
+          <publishingServerId>central</publishingServerId>
+          <autoPublish>false</autoPublish>
+        </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-gpg-plugin</artifactId>
+        <version>3.2.4</version>
+        <executions>
+          <execution>
+            <id>sign-artifacts</id>
+            <phase>verify</phase>
+            <goals><goal>sign</goal></goals>
+          </execution>
+        </executions>
+        <configuration>
+          <gpgArguments>
+            <arg>--pinentry-mode</arg><arg>loopback</arg>
+          </gpgArguments>
+        </configuration>
       </plugin>
     </plugins>
   </build>
