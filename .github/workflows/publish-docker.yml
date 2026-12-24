@@ -1,0 +1,92 @@
+# Publish the Vazi DB server image to Docker Hub as
+# <DOCKERHUB_USERNAME>/vazi:<version> and :latest.
+# Runs automatically when this workflow file is uploaded to main,
+# and can also be started manually (workflow_dispatch).
+# Requires repository secrets DOCKERHUB_USERNAME and
+# DOCKERHUB_TOKEN (Docker Hub access token, Read & Write).
+# The image is smoke-tested (health + insert + select) before push.
+
+name: Publish Docker Hub
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-docker*.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-docker
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish vazi image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Read version
+        id: check
+        run: |
+          VERSION=$(grep -E '^version' Cargo.toml | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Publishing vazi image $VERSION."
+      - name: Build image
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          if [ -z "$DOCKERHUB_USERNAME" ]; then
+            echo "::error::DOCKERHUB_USERNAME secret is empty or missing."
+            exit 1
+          fi
+          docker build -t "$DOCKERHUB_USERNAME/vazi:$VERSION" -t "$DOCKERHUB_USERNAME/vazi:latest" .
+      - name: Smoke test (health + insert + select)
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          docker run -d --name vazi-smoke \
+            -e VAZI_ADMIN_PASSWORD=ci-smoke-password \
+            -p 127.0.0.1:17655:7655 \
+            "$DOCKERHUB_USERNAME/vazi:$VERSION"
+          for i in $(seq 1 100); do
+            if curl -fsS http://127.0.0.1:17655/v1/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:17655/v1/health
+          echo
+          curl -fsS -u admin:ci-smoke-password \
+            -H 'content-type: application/json' \
+            -d '{"sql":"CREATE TABLE ci_smoke (id BIGINT PRIMARY KEY, note TEXT)"}' \
+            http://127.0.0.1:17655/v1/query
+          echo
+          curl -fsS -u admin:ci-smoke-password \
+            -H 'content-type: application/json' \
+            -d '{"sql":"INSERT INTO ci_smoke VALUES (1, '\''docker works'\'')"}' \
+            http://127.0.0.1:17655/v1/query
+          echo
+          curl -fsS -u admin:ci-smoke-password \
+            -H 'content-type: application/json' \
+            -d '{"sql":"SELECT note FROM ci_smoke WHERE id = 1"}' \
+            http://127.0.0.1:17655/v1/query | grep -q 'docker works'
+      - name: Smoke logs on failure
+        if: failure()
+        run: docker logs vazi-smoke || true
+      - name: Login and push
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -z "$DOCKERHUB_TOKEN" ]; then
+            echo "::error::DOCKERHUB_TOKEN secret is empty or missing."
+            exit 1
+          fi
+          echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+          docker push "$DOCKERHUB_USERNAME/vazi:$VERSION"
+          docker push "$DOCKERHUB_USERNAME/vazi:latest"
