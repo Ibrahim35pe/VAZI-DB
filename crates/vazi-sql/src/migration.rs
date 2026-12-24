@@ -2019,26 +2019,32 @@ impl VaziDb {
         }
     }
 
-    /// DRAFT/FAILED/VALIDATED -> VALIDATING -> VALIDATED | FAILED.
-    pub fn validate_migration(&self, id: &str) -> Result<ValidationReport> {
-        // First transition + persist so VALIDATING is observable in history.
-        self.migration_mut_persist(id, |_meta, migration| {
-            transition(migration, MigrationState::Validating, "validation started")
-        })?;
-        let (manifest, planned_result) = {
+    /// Dry-run validation of manifest text against this database,
+    /// without creating or persisting a migration. This is what
+    /// `vazi migration validate <dir> <manifest-file>` runs: field
+    /// spellings/aliases, transform classification and head checks
+    /// are verified before anything is stored.
+    pub fn validate_manifest_text(&self, manifest_text: &str) -> Result<ValidationReport> {
+        let manifest = parse_manifest(manifest_text)?;
+        {
             let meta = self.meta.lock().unwrap();
-            let manifest = meta
-                .compat
-                .migration(id)
-                .map(|m| m.manifest.clone())
-                .ok_or_else(|| {
-                    VaziError::new(
-                        ErrorCode::RevisionNotFound,
-                        format!("migration {id} does not exist"),
-                    )
-                })?;
-            let planned = self.planned_for(&meta, &manifest);
-            (manifest, planned)
+            if meta.compat.migration(&manifest.id).is_some() {
+                return Err(VaziError::new(
+                    ErrorCode::SchemaConflict,
+                    format!(
+                        "migration {} already exists; validate it by id instead of by manifest file",
+                        manifest.id
+                    ),
+                ));
+            }
+        }
+        Ok(self.validation_report(&manifest, None))
+    }
+
+    fn validation_report(&self, manifest: &Manifest, self_id: Option<&str>) -> ValidationReport {
+        let planned_result = {
+            let meta = self.meta.lock().unwrap();
+            self.planned_for(&meta, manifest)
         };
         let mut report = match planned_result {
             Ok(planned) => planned.report,
@@ -2075,8 +2081,10 @@ impl VaziDb {
             }
             if let Some(to) = manifest.to_revision {
                 if meta.schema.revision(to).is_ok() {
-                    let staged_here =
-                        meta.compat.migration(id).and_then(|m| m.to_revision) == Some(to);
+                    let staged_here = self_id
+                        .and_then(|id| meta.compat.migration(id))
+                        .and_then(|m| m.to_revision)
+                        == Some(to);
                     if !staged_here {
                         report.errors.push(format!(
                             "to_revision {} already exists; staging creates a new revision",
@@ -2087,7 +2095,7 @@ impl VaziDb {
             }
             // Another migration already in flight from the same revision?
             for other in &meta.compat.migrations {
-                if other.manifest.id != id
+                if Some(other.manifest.id.as_str()) != self_id
                     && other.manifest.from_revision == manifest.from_revision
                     && matches!(
                         other.state,
@@ -2107,6 +2115,28 @@ impl VaziDb {
             }
         }
         report.ok = report.errors.is_empty();
+        report
+    }
+
+    /// DRAFT/FAILED/VALIDATED -> VALIDATING -> VALIDATED | FAILED.
+    pub fn validate_migration(&self, id: &str) -> Result<ValidationReport> {
+        // First transition + persist so VALIDATING is observable in history.
+        self.migration_mut_persist(id, |_meta, migration| {
+            transition(migration, MigrationState::Validating, "validation started")
+        })?;
+        let manifest = {
+            let meta = self.meta.lock().unwrap();
+            meta.compat
+                .migration(id)
+                .map(|m| m.manifest.clone())
+                .ok_or_else(|| {
+                    VaziError::new(
+                        ErrorCode::RevisionNotFound,
+                        format!("migration {id} does not exist"),
+                    )
+                })?
+        };
+        let report = self.validation_report(&manifest, Some(id));
         let report_clone = report.clone();
         self.migration_mut_persist(id, |_meta, migration| {
             migration.validation = Some(report_clone.clone());

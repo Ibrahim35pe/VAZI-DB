@@ -114,7 +114,11 @@ rollback:
 > an unknown currency) that only surfaces at stage time.
 
 Exact manifest field spellings/aliases are validated by
-`vazi migration validate` (errors name the problem); run
+`vazi migration validate <data-dir> <manifest-file>` — a dry run
+that checks the file against the database without creating the
+migration (errors name the problem). After `create`, the same
+command with the migration id (or no id, when only one exists)
+validates the stored migration. Run
 `vazi migration plan` for the dry-run classification and rollback
 feasibility before staging. Lossy operations (e.g. name concat) need an
 explicit `lossy_policy` (`old_readonly` / `retain_original` /

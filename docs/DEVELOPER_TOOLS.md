@@ -41,8 +41,14 @@ tests. Refuses to overwrite a non-empty directory.
 - `vazi schema list|inspect|diff|branch|merge`
 - `vazi schema generate <db-dir> [--revision N] [--out file]` —
   CREATE TABLE DDL for a revision, with FieldID comments.
+- `vazi sql <db-dir>` with no SQL argument opens an interactive
+  embedded session (one statement per line, `.quit` to exit);
+  transactions span lines there. A one-shot `vazi sql <db-dir>
+  "<sql>"` that ends inside a transaction rolls it back and
+  fails loudly instead of discarding it silently.
 - `vazi migration create|validate|plan|stage|activate|status|drain|
-  rollback|retire` plus `vazi migration check <db-dir>
+  rollback|retire` (`validate <db-dir> <manifest-file>` dry-runs a
+  manifest file without creating it) plus `vazi migration check <db-dir>
   [id] [--strict]` — lifecycle completeness verdict per migration
   (COMPLETE / NEEDS_VALIDATION / NEEDS_STAGE / NEEDS_ACTIVATE /
   SERVING_BOTH_REVISIONS / DRAINING_OLD_REVISION / BLOCKED).

@@ -78,7 +78,7 @@ fn run(args: &[String]) -> Result<(), String> {
                  vazi token create <data-dir> <name> <admin|readwrite|readonly> [--ttl-secs N]   (prints token once)\n  \
                  vazi token list <data-dir>\n  \
                  vazi token revoke <data-dir> <id-or-name>\n  \
-                 {}\n  {}\n  {}\n  {}\n  {}\n  usage:\n  vazi-cli sql <db-dir> <sql> [--revision N] [--client name] [--allow-retired]\n  \
+                 {}\n  {}\n  {}\n  {}\n  {}\n  usage:\n  vazi-cli sql <db-dir> [<sql>] [--revision N] [--client name] [--allow-retired]   (no <sql>: interactive session, transactions span lines)\n  \
                  vazi-cli put <db-dir> <text>\n  \
                  vazi-cli get <db-dir> <id>\n  \
                  vazi-cli count <db-dir>\n  \
@@ -150,11 +150,25 @@ fn run(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
-        [cmd, dir, sql, rest @ ..] if cmd == "sql" => {
+        [cmd, dir, rest @ ..] if cmd == "sql" => {
             let db = vazi_sql::VaziDb::open(Path::new(dir)).map_err(|e| e.to_string())?;
             let mut options = vazi_sql::ConnectOptions::new("vazi-cli", env!("CARGO_PKG_VERSION"));
+            let mut sql_arg: Option<&String> = None;
             let mut i = 0;
             while i < rest.len() {
+                // The SQL argument may itself start with "--"
+                // (a comment header, e.g. a logical export being
+                // replayed), so only the known flags are flags.
+                if sql_arg.is_none()
+                    && !matches!(
+                        rest[i].as_str(),
+                        "--revision" | "--client" | "--allow-retired"
+                    )
+                {
+                    sql_arg = Some(&rest[i]);
+                    i += 1;
+                    continue;
+                }
                 match rest[i].as_str() {
                     "--revision" => {
                         let id = rest.get(i + 1).ok_or("--revision needs a value")?;
@@ -174,22 +188,60 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
             }
             let mut session = db.connect(options).map_err(|e| e.to_string())?;
-            let result = session.execute(sql, &[]).map_err(|e| e.to_string())?;
-            if !result.columns.is_empty() {
-                println!("{}", result.columns.join(" | "));
-                for row in &result.rows {
-                    println!(
-                        "{}",
-                        row.iter()
-                            .map(vazi_sql::format_value)
-                            .collect::<Vec<_>>()
-                            .join(" | ")
+            // No SQL argument: interactive embedded session. One
+            // session for every line, so BEGIN ... COMMIT works
+            // across lines — unlike separate `vazi sql` invocations,
+            // which are separate sessions by construction.
+            let Some(sql) = sql_arg else {
+                eprintln!(
+                    "connected to {dir} (embedded); one SQL statement per line, .quit to exit"
+                );
+                let stdin = std::io::stdin();
+                loop {
+                    eprint!("vazi> ");
+                    let _ = std::io::stderr().flush();
+                    let mut line = String::new();
+                    if stdin
+                        .lock()
+                        .read_line(&mut line)
+                        .map_err(|e| e.to_string())?
+                        == 0
+                    {
+                        break;
+                    }
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if line == ".quit" || line == ".exit" {
+                        break;
+                    }
+                    match session.execute(line, &[]) {
+                        Ok(result) => print_sql_result(&result),
+                        Err(e) => eprintln!("{e}"),
+                    }
+                }
+                if session.in_transaction() {
+                    let _ = session.execute("ROLLBACK", &[]);
+                    eprintln!(
+                        "warning: session ended with an open transaction; it was rolled back"
                     );
                 }
-                println!("({} row(s))", result.rows.len());
-            }
-            if !result.message.is_empty() {
-                println!("{}", result.message);
+                return Ok(());
+            };
+            let result = session.execute(sql, &[]).map_err(|e| e.to_string())?;
+            print_sql_result(&result);
+            if session.in_transaction() {
+                // A one-shot command cannot carry a transaction into
+                // the next invocation; say so instead of silently
+                // discarding the uncommitted work on exit.
+                let _ = session.execute("ROLLBACK", &[]);
+                return Err(
+                    "transaction left open at end of command and was rolled back; \
+                     put BEGIN ... COMMIT in one command, or run `vazi sql <db-dir>` \
+                     with no SQL for an interactive session"
+                        .into(),
+                );
             }
             Ok(())
         }
@@ -339,6 +391,25 @@ fn run(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn print_sql_result(result: &vazi_sql::QueryResult) {
+    if !result.columns.is_empty() {
+        println!("{}", result.columns.join(" | "));
+        for row in &result.rows {
+            println!(
+                "{}",
+                row.iter()
+                    .map(vazi_sql::format_value)
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            );
+        }
+        println!("({} row(s))", result.rows.len());
+    }
+    if !result.message.is_empty() {
+        println!("{}", result.message);
+    }
+}
+
 fn parse_id(s: &str) -> Result<u64, String> {
     s.parse().map_err(|_| format!("invalid revision id: {s}"))
 }
@@ -359,6 +430,32 @@ fn migration_command(sub: &str, dir: &str, rest: &[String]) -> Result<(), String
             Ok(())
         }
         "validate" => {
+            // `validate <dir> <manifest-file>` dry-runs a manifest
+            // file without creating the migration (the documented
+            // way to check field spellings before create);
+            // `validate <dir> [id]` validates a created migration.
+            if let Some(arg) = positional.first() {
+                let path = Path::new(arg.as_str());
+                let looks_like_manifest = path.is_file()
+                    || arg.ends_with(".yaml")
+                    || arg.ends_with(".yml")
+                    || arg.ends_with(".json");
+                if looks_like_manifest {
+                    let text = std::fs::read_to_string(path).map_err(|e| {
+                        format!("cannot read manifest {}: {e}", path.display())
+                    })?;
+                    let report =
+                        db.validate_manifest_text(&text).map_err(|e| e.to_string())?;
+                    for line in report.describe() {
+                        println!("{line}");
+                    }
+                    if report.ok {
+                        println!("manifest {} is valid (not created)", path.display());
+                        return Ok(());
+                    }
+                    return Err(format!("manifest {} failed validation", path.display()));
+                }
+            }
             let id = migration_id(&db, &positional)?;
             let report = db.validate_migration(&id).map_err(|e| e.to_string())?;
             for line in report.describe() {
@@ -649,6 +746,21 @@ pub(crate) fn parse_pidfile_pid(info: &HashMap<String, String>) -> Result<i64, S
 fn pid_alive(pid: i64) -> bool {
     if pid <= 1 {
         return false;
+    }
+    // A zombie has already exited; only its parent has not reaped
+    // it yet. `kill -0` still succeeds on it, which made
+    // `server stop` report failure for a server that had stopped
+    // whenever the parent shell/process had not waited on it.
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        if let Some(state) = stat
+            .rsplit(')')
+            .next()
+            .and_then(|rest| rest.split_whitespace().next())
+        {
+            if state == "Z" || state == "X" || state == "x" {
+                return false;
+            }
+        }
     }
     std::process::Command::new("kill")
         .args(["-0", &pid.to_string()])
