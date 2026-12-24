@@ -1,0 +1,78 @@
+# Publish the vazi Dart package to pub.dev.
+# Runs automatically when this workflow file is uploaded to main,
+# and can also be started manually (workflow_dispatch).
+# Requires repository secret PUB_CREDENTIALS: the full contents of
+# ~/.config/dart/pub-credentials.json after `dart pub login`.
+# (pub.dev automated OIDC publishing only works for packages that
+# already exist, so the first publish uses these credentials; OIDC
+# can be enabled on pub.dev afterwards.)
+# Idempotent: if the version in sdk/dart/pubspec.yaml is already
+# on pub.dev, it is skipped.
+
+name: Publish pub.dev
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-pub*.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-pub
+  cancel-in-progress: false
+
+env:
+  # Throwaway CI-only admin password for live-conformance tests
+  # (same contract as ci.yml).
+  VAZI_PASSWORD: ci-only-throwaway-password
+
+jobs:
+  publish:
+    name: Publish vazi (Dart)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check whether this version is already published
+        id: check
+        run: |
+          VERSION=$(grep -E '^version:' sdk/dart/pubspec.yaml | awk '{print $2}')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if curl -fsS "https://pub.dev/api/packages/vazi/versions/$VERSION" >/dev/null 2>&1; then
+            echo "already=true" >> "$GITHUB_OUTPUT"
+            echo "vazi $VERSION already on pub.dev; skipping."
+          else
+            echo "already=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.check.outputs.already == 'false'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.check.outputs.already == 'false'
+      - uses: dart-lang/setup-dart@v1
+        if: steps.check.outputs.already == 'false'
+        with:
+          sdk: stable
+      - uses: ./.github/actions/start-vazi
+        if: steps.check.outputs.already == 'false'
+      - name: Analyze + test (incl. live conformance)
+        if: steps.check.outputs.already == 'false'
+        working-directory: sdk/dart
+        run: |
+          dart pub get
+          dart analyze
+          dart test
+      - name: Publish
+        if: steps.check.outputs.already == 'false'
+        working-directory: sdk/dart
+        env:
+          PUB_CREDENTIALS: ${{ secrets.PUB_CREDENTIALS }}
+        run: |
+          if [ -z "$PUB_CREDENTIALS" ]; then
+            echo "::error::PUB_CREDENTIALS secret is empty or missing."
+            exit 1
+          fi
+          mkdir -p "$HOME/.config/dart"
+          printf '%s' "$PUB_CREDENTIALS" > "$HOME/.config/dart/pub-credentials.json"
+          dart pub publish --force
