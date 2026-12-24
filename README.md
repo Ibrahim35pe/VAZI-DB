@@ -40,9 +40,11 @@ ChaCha20-Poly1305, rustls).
 **[Documentation](#documentation)**
 
 <p align="center">
-  <a href="docs/assets/vazi-promo.mp4"><img src="docs/assets/vazi-poster.png" alt="Watch the Vazi DB promo video (English)" width="49%"></a>
-  <a href="docs/assets/vazi-promo-ar.mp4"><img src="docs/assets/vazi-poster-ar.png" alt="شاهد فيديو Vazi DB بالعربية" width="49%"></a>
+  <a href="docs/assets/vazi-promo.mp4"><img src="docs/assets/previews/vazi-promo.gif" alt="Watch the Vazi DB promo video (English, 0:26)" width="49%"></a>
+  <a href="docs/assets/vazi-promo-ar.mp4"><img src="docs/assets/previews/vazi-promo-ar.gif" alt="شاهد فيديو Vazi DB بالعربية (0:26)" width="49%"></a>
 </p>
+
+<p align="center"><sub><b>The promo, 0:26.</b> The schema that evolves while old and new app versions keep running on the same data. English left, Arabic right; click a preview for the full video.</sub></p>
 
 ▶ [Promo video (English)](docs/assets/vazi-promo.mp4) ·
 ▶ [الفيديو التعريفي بالعربية](docs/assets/vazi-promo-ar.mp4)
@@ -113,9 +115,11 @@ verified before it ever serves:
 </p>
 
 <p align="center">
-  <a href="docs/assets/vazi-1-intro-en.mp4"><img src="docs/assets/vazi-1-intro-en-poster.jpg" alt="Vazi DB intro video (English, 0:30)" width="49%"></a>
-  <a href="docs/assets/vazi-1-intro-ar.mp4"><img src="docs/assets/vazi-1-intro-ar-poster.jpg" alt="فيديو تعريفي بقاعدة فازي (بالعربية، 0:30)" width="49%"></a>
+  <a href="docs/assets/vazi-1-intro-en.mp4"><img src="docs/assets/previews/vazi-1-intro-en.gif" alt="Vazi DB intro video (English, 0:30)" width="49%"></a>
+  <a href="docs/assets/vazi-1-intro-ar.mp4"><img src="docs/assets/previews/vazi-1-intro-ar.gif" alt="فيديو تعريفي بقاعدة فازي (بالعربية، 0:30)" width="49%"></a>
 </p>
+
+<p align="center"><sub><b>The intro, 0:30.</b> The problem in one screen (a game stores <code>score</code>; V2 wants <code>points</code> + a league), the idea, the engine built from scratch, and the compatibility fabric that keeps V1 and V2 clients on the same rows. English left, Arabic right. Full videos: <a href="docs/assets/vazi-1-intro-en.mp4">English MP4</a> · <a href="docs/assets/vazi-1-intro-ar.mp4">العربية MP4</a>.</sub></p>
 
 ## Who Vazi is for
 
@@ -144,9 +148,11 @@ built, and [docs/EXAMPLES.md](docs/EXAMPLES.md) to run something real.
 </p>
 
 <p align="center">
-  <a href="docs/assets/vazi-2-features-en.mp4"><img src="docs/assets/vazi-2-features-en-poster.jpg" alt="Vazi DB top features (English, 0:30)" width="49%"></a>
-  <a href="docs/assets/vazi-2-features-ar.mp4"><img src="docs/assets/vazi-2-features-ar-poster.jpg" alt="أهم مميزات قاعدة فازي (بالعربية، 0:30)" width="49%"></a>
+  <a href="docs/assets/vazi-2-features-en.mp4"><img src="docs/assets/previews/vazi-2-features-en.gif" alt="Vazi DB top features (English, 0:30)" width="49%"></a>
+  <a href="docs/assets/vazi-2-features-ar.mp4"><img src="docs/assets/previews/vazi-2-features-ar.gif" alt="أهم مميزات قاعدة فازي (بالعربية، 0:30)" width="49%"></a>
 </p>
+
+<p align="center"><sub><b>The feature tour, 0:30.</b> The privacy data twin for safe testing, the coordinator that serialises approvals and runs Raft consensus, and one database shipped to mobile and desktop. English left, Arabic right. Full videos: <a href="docs/assets/vazi-2-features-en.mp4">English MP4</a> · <a href="docs/assets/vazi-2-features-ar.mp4">العربية MP4</a>.</sub></p>
 
 ### Engine and storage
 
@@ -353,9 +359,11 @@ see [docs/UNIFIED_MULTIMODEL.md](docs/UNIFIED_MULTIMODEL.md):
 </p>
 
 <p align="center">
-  <a href="docs/assets/vazi-4-demo-en.mp4"><img src="docs/assets/vazi-4-demo-en-poster.jpg" alt="Try Vazi DB live demo (English, 0:30)" width="49%"></a>
-  <a href="docs/assets/vazi-4-demo-ar.mp4"><img src="docs/assets/vazi-4-demo-ar-poster.jpg" alt="جرّب قاعدة فازي بنفسك (بالعربية، 0:30)" width="49%"></a>
+  <a href="docs/assets/vazi-4-demo-en.mp4"><img src="docs/assets/previews/vazi-4-demo-en.gif" alt="Try Vazi DB live demo (English, 0:30)" width="49%"></a>
+  <a href="docs/assets/vazi-4-demo-ar.mp4"><img src="docs/assets/previews/vazi-4-demo-ar.gif" alt="جرّب قاعدة فازي بنفسك (بالعربية، 0:30)" width="49%"></a>
 </p>
+
+<p align="center"><sub><b>Try it live, 0:30.</b> Semantic types, Arabic search, time travel and branches, the live change feed, and the one-command <code>vazi demo</code>. English left, Arabic right. Full videos: <a href="docs/assets/vazi-4-demo-en.mp4">English MP4</a> · <a href="docs/assets/vazi-4-demo-ar.mp4">العربية MP4</a>.</sub></p>
 
 **Vazi v3.0.0 is published** — install the server or the SDK for your
 language straight from its registry:
@@ -480,9 +488,11 @@ stored dataset.**
 </p>
 
 <p align="center">
-  <a href="docs/assets/vazi-3-connect-en.mp4"><img src="docs/assets/vazi-3-connect-en-poster.jpg" alt="How to connect to Vazi DB (English, 0:30)" width="49%"></a>
-  <a href="docs/assets/vazi-3-connect-ar.mp4"><img src="docs/assets/vazi-3-connect-ar-poster.jpg" alt="طرق الربط بقاعدة فازي (بالعربية، 0:30)" width="49%"></a>
+  <a href="docs/assets/vazi-3-connect-en.mp4"><img src="docs/assets/previews/vazi-3-connect-en.gif" alt="How to connect to Vazi DB (English, 0:30)" width="49%"></a>
+  <a href="docs/assets/vazi-3-connect-ar.mp4"><img src="docs/assets/previews/vazi-3-connect-ar.gif" alt="طرق الربط بقاعدة فازي (بالعربية، 0:30)" width="49%"></a>
 </p>
+
+<p align="center"><sub><b>How it connects, 0:30.</b> GraphQL generated from the live catalog, the 10 official SDKs, and Arabic full-text search that folds hamza, ta-marbuta and diacritics. English left, Arabic right. Full videos: <a href="docs/assets/vazi-3-connect-en.mp4">English MP4</a> · <a href="docs/assets/vazi-3-connect-ar.mp4">العربية MP4</a>.</sub></p>
 
 ## Connect from code
 
