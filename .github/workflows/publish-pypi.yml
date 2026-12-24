@@ -1,0 +1,72 @@
+# Publish vazi-python to PyPI.
+# Runs automatically when this workflow file is uploaded to main,
+# and can also be started manually (workflow_dispatch).
+# Requires repository secret PYPI_API_TOKEN (account-scoped for the
+# first upload; can be narrowed to the project afterwards).
+# Idempotent: if the version in sdk/python/pyproject.toml is
+# already on PyPI, it is skipped.
+
+name: Publish PyPI
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-pypi*.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-pypi
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish vazi-python
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Check whether this version is already published
+        id: check
+        run: |
+          VERSION=$(python3 -c "import tomllib;print(tomllib.load(open('sdk/python/pyproject.toml','rb'))['project']['version'])")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if curl -fsS "https://pypi.org/pypi/vazi-python/$VERSION/json" >/dev/null 2>&1; then
+            echo "already=true" >> "$GITHUB_OUTPUT"
+            echo "vazi-python $VERSION already on PyPI; skipping."
+          else
+            echo "already=false" >> "$GITHUB_OUTPUT"
+          fi
+      # The SDK tests spawn target/debug/vazi-server and the vazi
+      # CLI themselves, so both binaries must exist before tests.
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.check.outputs.already == 'false'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.check.outputs.already == 'false'
+      - name: Build server + CLI (tests spawn them)
+        if: steps.check.outputs.already == 'false'
+        run: cargo build -p vazi-server -p vazi-cli
+      - name: Test
+        if: steps.check.outputs.already == 'false'
+        run: python3 -m unittest discover -s sdk/python/tests -v
+      - name: Build sdist + wheel
+        if: steps.check.outputs.already == 'false'
+        run: |
+          python3 -m pip install --upgrade build twine
+          python3 -m build sdk/python --outdir dist-pypi
+          python3 -m twine check dist-pypi/*
+      - name: Publish
+        if: steps.check.outputs.already == 'false'
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          if [ -z "$TWINE_PASSWORD" ]; then
+            echo "::error::PYPI_API_TOKEN secret is empty or missing."
+            exit 1
+          fi
+          python3 -m twine upload --non-interactive dist-pypi/*
