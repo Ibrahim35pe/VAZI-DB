@@ -808,12 +808,19 @@ impl VerifiedEvolutionGate {
         }
         let workload_micros_before = micros_before_rounds.into_iter().min().unwrap_or(0);
 
-        // Fork the CoW branch and apply there only.
+        // Fork the CoW branch and apply there only. The counter
+        // makes the directory unique even when two evaluations of
+        // the same request id start in the same microsecond on
+        // parallel threads — otherwise one evaluation could discard
+        // the other's branch mid-flight (session connect then fails
+        // with ENOENT on the vanished directory).
+        static BRANCH_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let branch_dir: PathBuf = std::env::temp_dir().join(format!(
-            "vazi-gate-{}-{}-{}",
+            "vazi-gate-{}-{}-{}-{}",
             request.id,
             std::process::id(),
-            now_micros()
+            now_micros(),
+            BRANCH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let mut apply_error: Option<String> = None;
         let mut branch_revision: Option<u64> = None;

@@ -1306,6 +1306,13 @@ impl VaziDb {
             if name_str == "data.vazi" || name_str == "wal.log" || name_str == BRANCH_MARKER {
                 continue;
             }
+            // Transient tmp files (lease/meta/state saves in flight
+            // on another thread) are not sidecars: copying one can
+            // fail with ENOENT when its writer renames it away, and
+            // a stale copy in the branch would be meaningless.
+            if name_str.contains(".tmp") {
+                continue;
+            }
             let from = entry.path();
             let to = dest.join(&name);
             if from.is_dir() {

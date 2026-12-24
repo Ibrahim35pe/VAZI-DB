@@ -1766,10 +1766,14 @@ impl VaziDb {
     /// before/after, then discard the branch. The source database is
     /// never modified.
     pub fn dry_run_migration(self: &Arc<Self>, manifest_text: &str) -> Result<DryRunReport> {
+        // Counter: parallel dry-runs starting in the same
+        // microsecond must not share (and discard) one branch dir.
+        static BRANCH_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let branch_dir = std::env::temp_dir().join(format!(
-            "vazi-dry-run-{}-{}",
+            "vazi-dry-run-{}-{}-{}",
             std::process::id(),
-            vazi_schema::now_micros()
+            vazi_schema::now_micros(),
+            BRANCH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let rows_of = |db: &Arc<VaziDb>| -> Vec<(String, u64)> {
             let catalog = db.catalog_snapshot();

@@ -179,9 +179,22 @@ fn ttl_background_sweeper() {
     })
     .unwrap();
     let stop = db.start_ttl_sweeper(std::time::Duration::from_millis(50));
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    // Poll instead of a fixed 400ms sleep: sweeper-thread scheduling
+    // on a loaded CI runner is not bounded by 400ms.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let mut s = db.session();
+        let r = s.execute("SELECT COUNT(*) FROM sessions", &[]).unwrap();
+        let count = int(&r.rows[0][0]);
+        drop(s);
+        if count == 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expired row not swept in background (count {count})"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     stop.store(true, Ordering::SeqCst);
-    let mut s = db.session();
-    let r = s.execute("SELECT COUNT(*) FROM sessions", &[]).unwrap();
-    assert_eq!(int(&r.rows[0][0]), 1, "expired row swept in background");
 }

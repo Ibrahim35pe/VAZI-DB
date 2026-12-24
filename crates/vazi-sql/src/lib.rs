@@ -260,13 +260,29 @@ impl LeaseRegistry {
 
 fn persist_leases_to(dir: &Path, registry: &LeaseRegistry) -> Result<()> {
     use std::io::Write;
-    let tmp = dir.join(format!("{LEASES_FILE}.tmp"));
-    {
+    // Unique tmp name (same pattern as phase_d/phase_f saves): the
+    // leases lock serializes persists from one VaziDb instance, but
+    // two instances/processes on the same directory must not share
+    // one tmp path — the first rename would pull it out from under
+    // the second writer, failing its connect with ENOENT.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = dir.join(format!(
+        "{LEASES_FILE}.tmp-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let write_result = (|| -> Result<()> {
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(registry.serialize().as_bytes())?;
         file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, dir.join(LEASES_FILE))?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, dir.join(LEASES_FILE))?;
+    write_result?;
     // fsync the directory so the rename itself is durable.
     #[cfg(unix)]
     {

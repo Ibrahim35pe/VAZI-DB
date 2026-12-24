@@ -372,10 +372,14 @@ pub fn verify_index_recommendation(
     let before = measure(db, workload, options.runs)?;
 
     // Shadow branch: the suggested index exists only there.
+    // Counter: parallel verifications starting in the same
+    // microsecond must not share (and remove) one branch directory.
+    static BRANCH_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let branch_dir = std::env::temp_dir().join(format!(
-        "vazi-advisor-verify-{}-{}",
+        "vazi-advisor-verify-{}-{}-{}",
         std::process::id(),
-        crate::now_micros()
+        crate::now_micros(),
+        BRANCH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let _ = std::fs::remove_dir_all(&branch_dir);
     db.fork_branch(&branch_dir)?;

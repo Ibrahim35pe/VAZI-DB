@@ -1869,11 +1869,15 @@ pub fn dry_run_plan_on(
     plan: &MigrationPlan,
     target: &vazi_schema::SchemaRevision,
 ) -> Result<PlanDryRunReport> {
+    // Counter: parallel dry-runs starting in the same microsecond
+    // must not share (and discard) one branch directory.
+    static BRANCH_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let branch_dir: PathBuf = std::env::temp_dir().join(format!(
-        "vazi-plan-dryrun-{}-{}-{}",
+        "vazi-plan-dryrun-{}-{}-{}-{}",
         plan.to_revision,
         std::process::id(),
-        now_micros()
+        now_micros(),
+        BRANCH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     db.fork_branch(&branch_dir)?;
     let result = (|| -> Result<PlanDryRunReport> {

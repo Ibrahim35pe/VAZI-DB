@@ -617,20 +617,23 @@ fn connect_contract_leases_and_expiry() {
         .is_err());
 
     // Lease registry + heartbeat renews, expiry sweeps and forces reconnect.
+    // TTL/sleeps scaled up from 250/120ms: on a loaded CI runner a
+    // scheduling stall between heartbeat and the alive-check could
+    // exceed a 250ms lease and flake this test.
     let mut options = ConnectOptions::new("short-lived", "1").revision(RevisionId(1));
-    options.lease_ttl_millis = Some(250);
+    options.lease_ttl_millis = Some(2000);
     let mut session = db.connect(options).unwrap();
     assert_eq!(db.list_sessions().len(), 1);
     assert_eq!(db.list_sessions()[0].client_name, "short-lived");
-    std::thread::sleep(std::time::Duration::from_millis(120));
+    std::thread::sleep(std::time::Duration::from_millis(1200));
     session.heartbeat().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(120));
+    std::thread::sleep(std::time::Duration::from_millis(1200));
     // Still alive thanks to the heartbeat.
     assert_eq!(
         scalar(&mut session, "SELECT price_cents FROM products"),
         Value::Int64(1050)
     );
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    std::thread::sleep(std::time::Duration::from_millis(2500));
     assert_eq!(db.sweep_expired_leases(), 1);
     assert!(db.list_sessions().is_empty());
     let err = session
