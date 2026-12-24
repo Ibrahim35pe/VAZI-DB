@@ -1,12 +1,9 @@
-# UNTESTED-NO-TOOLCHAIN: never resolved/built (no Dart SDK here).
-# NOT PUBLISHED to pub.dev. pub.dev requires a 60-180 character
-# description and a LICENSE file in the package (see LICENSE here).
 name: vazi
-description: Vazi DB Dart client SDK over VZP/1 - typed values, prepared statements, transactions (UNTESTED-NO-TOOLCHAIN).
+description: Vazi DB Dart client SDK over VZP/1 - typed values, prepared statements, transactions.
 version: 3.0.0
-homepage: https://github.com/Ibrahim35pe/vazi
-repository: https://github.com/Ibrahim35pe/vazi
-issue_tracker: https://github.com/Ibrahim35pe/vazi/issues
+homepage: https://github.com/Ibrahim35pe/VAZI-DB
+repository: https://github.com/Ibrahim35pe/VAZI-DB
+issue_tracker: https://github.com/Ibrahim35pe/VAZI-DB/issues
 topics:
   - database
   - sql

@@ -1,6 +1,6 @@
 {
   "name": "vazi/vazi-php",
-  "description": "Vazi DB PHP client SDK over VZP/1 (UNTESTED-NO-TOOLCHAIN)",
+  "description": "Vazi DB PHP client SDK over VZP/1",
   "license": "Apache-2.0",
   "version": "3.0.0",
   "require": {
@@ -19,7 +19,7 @@
       "Vazi\\Tests\\": "tests/"
     }
   },
-  "homepage": "https://github.com/Ibrahim35pe/vazi",
+  "homepage": "https://github.com/Ibrahim35pe/VAZI-DB",
   "keywords": [
     "database",
     "sql",
@@ -32,8 +32,8 @@
     }
   ],
   "support": {
-    "issues": "https://github.com/Ibrahim35pe/vazi/issues",
-    "source": "https://github.com/Ibrahim35pe/vazi"
+    "issues": "https://github.com/Ibrahim35pe/VAZI-DB/issues",
+    "source": "https://github.com/Ibrahim35pe/VAZI-DB"
   },
   "scripts": {
     "test": "phpunit"

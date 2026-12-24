@@ -20,9 +20,9 @@ requires-python = ">=3.9"
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/Ibrahim35pe/vazi"
-Repository = "https://github.com/Ibrahim35pe/vazi"
-Issues = "https://github.com/Ibrahim35pe/vazi/issues"
+Homepage = "https://github.com/Ibrahim35pe/VAZI-DB"
+Repository = "https://github.com/Ibrahim35pe/VAZI-DB"
+Issues = "https://github.com/Ibrahim35pe/VAZI-DB/issues"
 
 [tool.setuptools]
 packages = ["vazi"]
