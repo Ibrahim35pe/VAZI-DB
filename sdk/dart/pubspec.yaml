@@ -15,3 +15,9 @@ dependencies: {}
 
 dev_dependencies:
   test: ^1.24.0
+
+# test/tls_test.dart embeds a self-signed throwaway key pair used only
+# to exercise the TLS client against a local test server; pub's secret
+# scanner flags it, so it is declared here as a known false positive.
+false_secrets:
+  - /test/tls_test.dart
