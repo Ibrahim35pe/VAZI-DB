@@ -1898,6 +1898,34 @@ impl ServerHandle {
         if let Some(node_server) = self.shard_node_server.take() {
             node_server.shutdown();
         }
+        // Detached connection threads (client handlers, replication
+        // standby handlers) hold `Arc<Shared>` clones, and through
+        // them the database handle and its data-directory lock
+        // reference. They observe the shutdown flag on their next
+        // poll (tens of ms), but under load they may not be
+        // scheduled before this returns — and an immediate restart
+        // on the same data directory in this process then fails
+        // with a spurious "already open in this process" lock
+        // conflict (CI #96). Wait, bounded, for those threads to
+        // release the shared state so shutdown really means the
+        // directory is free. The bound keeps a genuinely stuck or
+        // idle connection from hanging shutdown forever; past it
+        // we proceed exactly as before.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&self.shared) > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if Arc::strong_count(&self.shared) > 1 {
+            log(
+                "warn",
+                "shutdown_threads_still_holding_shared",
+                &format!(
+                    "holders={} msg=\"connection threads still hold shared state after 5s; \
+                     proceeding with shutdown anyway\"",
+                    Arc::strong_count(&self.shared)
+                ),
+            );
+        }
         // Release the data-directory lock explicitly; the database
         // handle in this struct drops right after.
         drop(self._dir_lock.take());

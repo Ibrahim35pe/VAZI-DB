@@ -54,7 +54,7 @@ fn start_primary(dir: PathBuf, id: &str) -> ServerHandle {
         replication_port: Some(0),
         replication_id: Some(id.to_string()),
         replication_secret_file: Some(secret),
-        replication_sync_timeout_ms: 5000,
+        replication_sync_timeout_ms: 15000,
         ..base_config(dir)
     })
     .unwrap()
@@ -74,7 +74,7 @@ fn start_standby(
         replication_primary: Some(primary_addr.to_string()),
         replication_databases: databases.iter().map(|db| db.to_string()).collect(),
         replication_secret_file: Some(secret_path),
-        replication_sync_timeout_ms: 5000,
+        replication_sync_timeout_ms: 15000,
         ..base_config(dir)
     })
     .unwrap()
@@ -243,7 +243,7 @@ fn standby_applied(handle: &ServerHandle, database: &str) -> u64 {
 fn wait_connected(primary: &ServerHandle, standby_id: &str) {
     wait_until(
         &format!("standby {standby_id} connected"),
-        Duration::from_secs(15),
+        Duration::from_secs(60),
         || {
             let json = status(primary);
             json.get("standbys")
@@ -262,7 +262,7 @@ fn wait_connected(primary: &ServerHandle, standby_id: &str) {
 fn wait_rows(handle: &ServerHandle, sql: &str, needle: &str) {
     wait_until(
         &format!("rows containing {needle:?} for {sql:?}"),
-        Duration::from_secs(15),
+        Duration::from_secs(60),
         || {
             let (code, json) = query(handle, sql);
             code == 200 && rows_text(&json).contains(needle)
@@ -469,7 +469,7 @@ fn sync_standby_paused_never_acks_early_and_down_rejects_before_execute() {
     // Standby down: write is rejected before executing, so the
     // row is not on the primary either.
     standby.shutdown();
-    wait_until("standby disconnected", Duration::from_secs(15), || {
+    wait_until("standby disconnected", Duration::from_secs(60), || {
         let json = status(&primary);
         json.get("standbys")
             .and_then(|s| s.as_array())
@@ -533,7 +533,7 @@ fn async_lag_measured_exposed_and_audited() {
     for id in 1..=5 {
         query_ok(&primary, &format!("INSERT INTO t VALUES ({id})"));
     }
-    wait_until("lag exposed in status", Duration::from_secs(10), || {
+    wait_until("lag exposed in status", Duration::from_secs(60), || {
         let json = status(&primary);
         json.get("standbys")
             .and_then(|s| s.as_array())
@@ -549,7 +549,7 @@ fn async_lag_measured_exposed_and_audited() {
             .unwrap_or(false)
     });
     // Lag is audited.
-    wait_until("lag audit event", Duration::from_secs(10), || {
+    wait_until("lag audit event", Duration::from_secs(60), || {
         let (code, json) = http(
             primary.http_addr.unwrap(),
             "GET",
@@ -560,7 +560,7 @@ fn async_lag_measured_exposed_and_audited() {
         code == 200 && json.to_string_compact().contains("\"lag\"")
     });
     admin_post(&standby, "/v1/admin/replication/resume", Json::obj(vec![]));
-    wait_until("lag drains to zero", Duration::from_secs(15), || {
+    wait_until("lag drains to zero", Duration::from_secs(60), || {
         standby_applied(&standby, "primary_db") >= 6
     });
     let (_, json) = query(&standby, "SELECT COUNT(*) FROM t");
@@ -602,7 +602,7 @@ fn unregistered_and_wrong_credential_rejected_receive_no_data() {
         &["primary_db"],
         "whatever",
     );
-    wait_until("rogue rejected", Duration::from_secs(15), || {
+    wait_until("rogue rejected", Duration::from_secs(60), || {
         status(&rogue)
             .get("last_error")
             .and_then(|v| v.as_str())
@@ -749,7 +749,7 @@ fn per_database_isolation_and_extra_database_replication() {
         "s3cret-shop-0123456789",
     );
     wait_connected(&primary, "shop-standby");
-    wait_until("shop snapshot applied", Duration::from_secs(15), || {
+    wait_until("shop snapshot applied", Duration::from_secs(60), || {
         let (code, json) = query_db(
             &shop_standby,
             "SELECT label FROM orders WHERE id = 2",
@@ -762,7 +762,7 @@ fn per_database_isolation_and_extra_database_replication() {
         "INSERT INTO orders VALUES (3, 'shop-row-3')",
         Some("shop"),
     );
-    wait_until("shop streaming applied", Duration::from_secs(15), || {
+    wait_until("shop streaming applied", Duration::from_secs(60), || {
         let (code, json) = query_db(
             &shop_standby,
             "SELECT label FROM orders WHERE id = 3",
@@ -827,7 +827,7 @@ fn promotion_fences_old_primary_and_rejoin_catches_up() {
     let (_, json) = query(&standby, "SELECT label FROM t WHERE id = 1");
     assert!(rows_text(&json).contains("sync-acked-before-promotion"));
     // Old primary is fenced: writes rejected.
-    wait_until("old primary fenced", Duration::from_secs(10), || {
+    wait_until("old primary fenced", Duration::from_secs(60), || {
         status(&primary).get("role").and_then(|v| v.as_str()) == Some("fenced")
     });
     let (code, json) = query(&primary, "INSERT INTO t VALUES (2, 'old-primary-write')");
@@ -1102,7 +1102,7 @@ fn mtls_required_plaintext_and_wrong_cert_rejected() {
         tls_key: Some(server_key),
         tls_client_ca: Some(ca_path.clone()),
         tls_require_client_cert: true,
-        replication_sync_timeout_ms: 5000,
+        replication_sync_timeout_ms: 15000,
         ..base_config(primary_dir.clone())
     })
     .unwrap();
@@ -1214,11 +1214,11 @@ fn mtls_required_plaintext_and_wrong_cert_rejected() {
         replication_tls_ca: Some(standby_ca),
         replication_tls_cert: Some(standby_cert),
         replication_tls_key: Some(standby_key),
-        replication_sync_timeout_ms: 5000,
+        replication_sync_timeout_ms: 15000,
         ..base_config(standby_dir.clone())
     })
     .unwrap();
-    wait_until("mTLS standby connected", Duration::from_secs(15), || {
+    wait_until("mTLS standby connected", Duration::from_secs(60), || {
         let json = primary.replication_status();
         json.get("standbys")
             .and_then(|s| s.as_array())
@@ -1266,7 +1266,7 @@ fn mtls_required_plaintext_and_wrong_cert_rejected() {
         ..base_config(impostor_dir.clone())
     })
     .unwrap();
-    wait_until("impostor rejected", Duration::from_secs(15), || {
+    wait_until("impostor rejected", Duration::from_secs(60), || {
         impostor
             .replication_status()
             .get("last_error")

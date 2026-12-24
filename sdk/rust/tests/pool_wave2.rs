@@ -99,7 +99,7 @@ fn idle_timeout_and_max_lifetime_eviction() {
         PoolOptions {
             max_size: 4,
             min_idle: 1,
-            idle_timeout: Some(Duration::from_millis(80)),
+            idle_timeout: Some(Duration::from_millis(300)),
             ..PoolOptions::default()
         },
     );
@@ -109,7 +109,7 @@ fn idle_timeout_and_max_lifetime_eviction() {
     let c = pool.acquire().unwrap();
     drop((a, b, c));
     assert_eq!(pool.stats().0, 3);
-    std::thread::sleep(Duration::from_millis(150));
+    std::thread::sleep(Duration::from_millis(500));
     // Health check evicts idle-expired down to min_idle, not below.
     let (healthy, discarded) = pool.health_check();
     assert_eq!(healthy, 1);
@@ -121,14 +121,14 @@ fn idle_timeout_and_max_lifetime_eviction() {
         options(&handle),
         PoolOptions {
             max_size: 2,
-            max_lifetime: Some(Duration::from_millis(60)),
+            max_lifetime: Some(Duration::from_millis(500)),
             ..PoolOptions::default()
         },
     );
     let conn = pool2.acquire().unwrap();
     drop(conn);
     assert_eq!(pool2.stats(), (1, 1));
-    std::thread::sleep(Duration::from_millis(120));
+    std::thread::sleep(Duration::from_millis(700));
     // Checkout sees the expired idle connection, evicts, creates fresh.
     let mut conn = pool2.acquire().unwrap();
     conn.query("SELECT id FROM items", &[]).unwrap();

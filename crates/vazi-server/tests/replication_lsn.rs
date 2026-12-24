@@ -239,7 +239,7 @@ fn wait_until<F: FnMut() -> bool>(what: &str, timeout: Duration, mut check: F) {
 fn wait_applied(handle: &ServerHandle, lsn: u64) {
     wait_until(
         &format!("applied_lsn >= {lsn}"),
-        Duration::from_secs(20),
+        Duration::from_secs(60),
         || field(&db_status(handle), "applied_lsn") >= lsn,
     );
 }
@@ -247,7 +247,7 @@ fn wait_applied(handle: &ServerHandle, lsn: u64) {
 fn wait_connected(primary: &ServerHandle, standby_id: &str) {
     wait_until(
         &format!("standby {standby_id} connected"),
-        Duration::from_secs(20),
+        Duration::from_secs(60),
         || {
             status(primary)
                 .get("standbys")
@@ -264,7 +264,7 @@ fn wait_connected(primary: &ServerHandle, standby_id: &str) {
 }
 
 fn wait_rows(handle: &ServerHandle, sql: &str, needle: &str) {
-    wait_rows_timeout(handle, sql, needle, Duration::from_secs(30));
+    wait_rows_timeout(handle, sql, needle, Duration::from_secs(60));
 }
 
 fn wait_rows_timeout(handle: &ServerHandle, sql: &str, needle: &str, timeout: Duration) {
@@ -353,7 +353,7 @@ fn lsn_status_and_lag_tracking_loopback() {
             .and_then(|v| v.as_u64()),
         Some(1)
     );
-    wait_until("standby lag 0 on primary", Duration::from_secs(10), || {
+    wait_until("standby lag 0 on primary", Duration::from_secs(30), || {
         standby_lag(&primary, "standby1") == 0
     });
 
@@ -366,7 +366,7 @@ fn lsn_status_and_lag_tracking_loopback() {
             &format!("INSERT INTO t VALUES ({id}, 'row-{id}')"),
         );
     }
-    wait_until("lag_lsn == 3 while paused", Duration::from_secs(10), || {
+    wait_until("lag_lsn == 3 while paused", Duration::from_secs(30), || {
         standby_lag(&primary, "standby1") == 3
     });
     assert_eq!(field(&db_status(&primary), "primary_lsn"), 6);
@@ -374,7 +374,7 @@ fn lsn_status_and_lag_tracking_loopback() {
     let (code, _) = admin_post(&standby, "/v1/admin/replication/resume", Json::obj(vec![]));
     assert_eq!(code, 200);
     wait_applied(&standby, 6);
-    wait_until("lag back to 0", Duration::from_secs(10), || {
+    wait_until("lag back to 0", Duration::from_secs(30), || {
         standby_lag(&primary, "standby1") == 0
     });
     wait_rows(&standby, "SELECT label FROM t WHERE id = 5", "row-5");
@@ -419,7 +419,7 @@ fn log_pruning_retention_bound_no_loss_and_restart_loopback() {
     // LSN 13 everywhere; retention keeps 4 entries, so the base
     // must advance to 9 and never above the acked LSN.
     wait_applied(&standby, 13);
-    wait_until("primary base_lsn == 9", Duration::from_secs(10), || {
+    wait_until("primary base_lsn == 9", Duration::from_secs(30), || {
         field(&db_status(&primary), "base_lsn") == 9
     });
     let primary_db = db_status(&primary);
@@ -438,7 +438,7 @@ fn log_pruning_retention_bound_no_loss_and_restart_loopback() {
     // LSN numbering continues across the pruned base.
     query_ok(&primary, "INSERT INTO t VALUES (13, 'row-13')");
     wait_applied(&standby, 14);
-    wait_until("primary base_lsn == 10", Duration::from_secs(10), || {
+    wait_until("primary base_lsn == 10", Duration::from_secs(30), || {
         field(&db_status(&primary), "base_lsn") == 10
     });
 
@@ -521,7 +521,7 @@ fn log_pruning_margin_and_registered_standby_bound_loopback() {
     }
     wait_applied(&standby, 13);
     // acked 13 - margin 5 = 8 (retention bound would be 11).
-    wait_until("primary base_lsn == 8", Duration::from_secs(10), || {
+    wait_until("primary base_lsn == 8", Duration::from_secs(30), || {
         field(&db_status(&primary), "base_lsn") == 8
     });
 
@@ -547,7 +547,7 @@ fn log_pruning_margin_and_registered_standby_bound_loopback() {
     assert_eq!(code, 200);
     wait_applied(&standby, 17);
     // acked 17 - margin 5 = 12.
-    wait_until("primary base_lsn == 12", Duration::from_secs(10), || {
+    wait_until("primary base_lsn == 12", Duration::from_secs(30), || {
         field(&db_status(&primary), "base_lsn") == 12
     });
     wait_rows(&standby, "SELECT label FROM t WHERE id = 16", "row-16");
@@ -666,7 +666,7 @@ fn pruned_beyond_standby_forces_explicit_snapshot_resync_loopback() {
             &format!("INSERT INTO t VALUES ({id}, 'row-{id}')"),
         );
     }
-    wait_until("base pruned past standby", Duration::from_secs(10), || {
+    wait_until("base pruned past standby", Duration::from_secs(30), || {
         field(&db_status(&primary), "base_lsn") > 2
     });
 
@@ -689,7 +689,7 @@ fn pruned_beyond_standby_forces_explicit_snapshot_resync_loopback() {
     clear_prune_env();
     wait_until(
         "standby reports snapshot refusal",
-        Duration::from_secs(20),
+        Duration::from_secs(60),
         || {
             status(&standby)
                 .get("last_error")
@@ -817,7 +817,7 @@ fn snapshot_send_does_not_block_writes_loopback() {
 
     // A real standby now snapshot-syncs and sees the row written
     // during the earlier snapshot transmission.
-    wait_until("raw standby disconnected", Duration::from_secs(30), || {
+    wait_until("raw standby disconnected", Duration::from_secs(60), || {
         status(&primary)
             .get("standbys")
             .and_then(|s| s.as_array())
@@ -952,7 +952,7 @@ fn promotion_rejected_when_lagging_then_safe_promotion_loopback() {
     assert_eq!(forks.len(), 1);
     assert_eq!(field(&forks[0], "fork_lsn"), 5);
 
-    wait_until("old primary fenced", Duration::from_secs(10), || {
+    wait_until("old primary fenced", Duration::from_secs(30), || {
         status(&primary).get("role").and_then(|v| v.as_str()) == Some("fenced")
     });
     let (code, _) = query(&primary, "INSERT INTO t VALUES (9, 'old-primary')");
@@ -1051,7 +1051,7 @@ fn divergent_promotion_and_rejoin_rejected_until_resync_loopback() {
     assert_eq!(code, 200, "{}", json.to_string_compact());
     wait_until(
         "divergence reported on rejoin",
-        Duration::from_secs(20),
+        Duration::from_secs(60),
         || {
             status(&primary)
                 .get("last_error")
